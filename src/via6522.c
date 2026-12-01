@@ -35,6 +35,8 @@ void via_reset(via6522_t *via) {
     via->t1_running = false;
     via->t2_running = false;
     via->t1_oneshot_fired = false;
+    via->ca1_level = true;
+    via->pa_handshake = false;
 }
 
 uint8_t via_read(via6522_t *via, uint8_t reg) {
@@ -56,8 +58,11 @@ uint8_t via_read(via6522_t *via, uint8_t reg) {
              * When ddra=$FF (all outputs), reading returns ORA — calling the
              * read callback would consume data without delivering it to the CPU. */
             uint8_t ext = via->ira;
-            if (via->port_a_read && (~via->ddra) != 0)
+            if (via->port_a_read && (~via->ddra) != 0) {
+                via->pa_handshake = true;
                 ext = via->port_a_read(via->callback_ctx);
+                via->pa_handshake = false;
+            }
             return (via->ora & via->ddra) | (ext & ~via->ddra);
         }
         case VIA_DDRB: return via->ddrb;
@@ -119,8 +124,11 @@ void via_write(via6522_t *via, uint8_t reg, uint8_t val) {
              * but CA1 (peripheral input) is only cleared on ORA READ. */
             via->ifr &= ~VIA_IRQ_CA2;
             update_irq(via);
-            if (via->port_a_write)
+            if (via->port_a_write) {
+                via->pa_handshake = true;
                 via->port_a_write(val, via->ddra, via->callback_ctx);
+                via->pa_handshake = false;
+            }
             break;
 
         case VIA_DDRB: via->ddrb = val; break;
@@ -154,6 +162,13 @@ void via_write(via6522_t *via, uint8_t reg, uint8_t val) {
             via->t2_counter = ((uint16_t)val << 8) | via->t2_latch_low;
             via->t2_running = true;
             via->ifr &= ~VIA_IRQ_T2;
+            /* A zero count expires 1.5 clocks later — before the next CPU
+             * instruction. Apple's ProFile driver zeroes T2 and clears the
+             * flag in the very next instruction to kill the timer. */
+            if (via->t2_counter == 0 && !(via->acr & 0x20)) {
+                via->ifr |= VIA_IRQ_T2;
+                via->t2_running = false;
+            }
             update_irq(via);
             break;
 
@@ -190,10 +205,10 @@ void via_write(via6522_t *via, uint8_t reg, uint8_t val) {
 void via_tick(via6522_t *via, int cycles) {
     /* Timer 1 */
     if (via->t1_running) {
-        int old = via->t1_counter;
-        via->t1_counter -= cycles;
+        int remaining = (int)via->t1_counter - cycles;
+        via->t1_counter = (uint16_t)remaining;
 
-        if ((int16_t)via->t1_counter < 0 || via->t1_counter > (uint16_t)old) {
+        if (remaining < 0) {
             /* Timer 1 underflow */
             if (via->acr & 0x40) {
                 /* Free-running mode: reload and keep firing */
@@ -216,10 +231,10 @@ void via_tick(via6522_t *via, int cycles) {
 
     /* Timer 2 (one-shot only in timed mode) */
     if (via->t2_running && !(via->acr & 0x20)) {
-        int old = via->t2_counter;
-        via->t2_counter -= cycles;
+        int remaining = (int)via->t2_counter - cycles;
+        via->t2_counter = (uint16_t)remaining;
 
-        if ((int16_t)via->t2_counter < 0 || via->t2_counter > (uint16_t)old) {
+        if (remaining < 0) {
             via->ifr |= VIA_IRQ_T2;
             via->t2_running = false;
             update_irq(via);
@@ -233,6 +248,14 @@ void via_set_irb(via6522_t *via, uint8_t val) { via->irb = val; }
 void via_trigger_ca1(via6522_t *via) {
     via->ifr |= VIA_IRQ_CA1;
     update_irq(via);
+}
+
+void via_set_ca1(via6522_t *via, bool level) {
+    if (level == via->ca1_level) return;
+    via->ca1_level = level;
+    bool active_edge_is_rising = (via->pcr & 0x01) != 0;
+    if (level == active_edge_is_rising)
+        via_trigger_ca1(via);
 }
 
 void via_trigger_ca2(via6522_t *via) {

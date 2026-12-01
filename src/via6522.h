@@ -59,6 +59,9 @@ typedef struct {
     bool     t2_running;
     bool     t1_oneshot_fired;
 
+    bool     ca1_level;     /* Last level seen on the CA1 pin */
+    bool     pa_handshake;  /* During a port A callback: access was via ORA/IRA (reg 1), which strobes CA2 */
+
     /* Port callbacks */
     void (*port_b_write)(uint8_t val, uint8_t ddr, void *ctx);
     void (*port_a_write)(uint8_t val, uint8_t ddr, void *ctx);
@@ -86,6 +89,8 @@ void via_set_irb(via6522_t *via, uint8_t val);
 
 /* Trigger CA1/CA2/CB1/CB2 edges */
 void via_trigger_ca1(via6522_t *via);
+/* Drive the CA1 pin to a level; flags only on the edge PCR bit 0 selects. */
+void via_set_ca1(via6522_t *via, bool level);
 void via_trigger_ca2(via6522_t *via);
 void via_trigger_cb1(via6522_t *via);
 void via_trigger_cb2(via6522_t *via);

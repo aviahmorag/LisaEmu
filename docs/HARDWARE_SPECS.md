@@ -78,9 +78,14 @@ VIA registers are at **odd byte addresses**, spaced 2 bytes apart. Register N is
 - **IRQ**: Level 1 autovector
 - **Port A**: ProFile data bus (bidirectional 8-bit)
 - **Port B**: ProFile control signals
-  - PB0: OCD (device connected)
-  - PB1: BSY (device busy)
-  - PB2-PB7: Command/status lines
+  - PB0: OCD, input — low when a drive is connected
+  - PB1: BSY, input — low while the drive is busy; also wired to CA1
+  - PB2: DEN, output — low enables the port's data drivers
+  - PB3: R/W, output — high when the host reads
+  - PB4: CMD, output — low asserts
+- **CA2**: data strobe, pulsed by ORA/IRA accesses (not by the no-handshake register)
+- **CB2**: parity error
+- **Timer 2**: ProFile driver's disconnect/timeout poll
 - **Timer 1**: System millisecond timer (free-running, 20ms resolution)
 - **Shift Register**: Speaker waveform generation
 

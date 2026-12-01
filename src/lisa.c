@@ -1442,76 +1442,64 @@ static void io_write_cb(uint32_t offset, uint8_t val) {
 #define PROF_WRITING    3   /* Receiving data from host */
 #define PROF_STATUS     4   /* Sending status bytes */
 
-/* VIA1 port B: ProFile interface control signals
- *   Bit 0: OCD (device connected)
- *   Bit 1: BSY (device not busy when high)
- *   Bit 2: CMD strobe from host
- *   Bit 3: host direction (0=host writing, 1=host reading)
- */
-static uint8_t last_via1_orb = 0;
-static bool last_via1_bsy = false;
+/* VIA1 port B carries the ProFile control lines:
+ *   Bit 0: OCD, input  — low when a drive is cabled up
+ *   Bit 1: BSY, input  — low while the drive is busy; also wired to CA1
+ *   Bit 2: DEN, output — low enables the port's data drivers
+ *   Bit 3: R/W, output — high when the host reads
+ *   Bit 4: CMD, output — low asserts
+ * Polarities per SOURCE-PROFILEASM.TEXT (PROF_INIT, WAIT_BUSY, S1). */
+#define PROF_PB_OCD  0x01
+#define PROF_PB_BSY  0x02
+#define PROF_PB_DEN  0x04
+#define PROF_PB_CMD  0x10
+
+static void via1_sync_bsy(lisa_t *lisa) {
+    via_set_ca1(&lisa->via1, !profile_bsy(&lisa->prof));
+}
+
+/* An output pin only drives its line when DDRB makes it an output. */
+static bool via1_pb_low(const via6522_t *via, uint8_t bit) {
+    return (via->ddrb & bit) && !(via->orb & bit);
+}
+
 static void via1_portb_write(uint8_t val, uint8_t ddr, void *ctx) {
     lisa_t *lisa = (lisa_t *)ctx;
+    (void)val;
     (void)ddr;
-    /* Trace first 10 ORB writes */
-    {
-        DBGSTATIC(int, orb_trace_count, 0);
-        if (orb_trace_count < 10) {
-            fprintf(stderr, "VIA1_ORB_WRITE #%d: val=$%02X ddr=$%02X (CMD=%d DIR=%d)\n",
-                    ++orb_trace_count, val, ddr,
-                    (val >> 2) & 1, (val >> 3) & 1);
-        }
-    }
-    bool bsy_before = profile_bsy(&lisa->prof);
-    profile_orb_write(&lisa->prof, val, last_via1_orb);
-    bool bsy_after = profile_bsy(&lisa->prof);
-    /* P120: BSY transitions → CA1 edge. Route through via_trigger_ca1 so
-     * update_irq fires the callback chain (irq_via1 → CPU level 1).
-     * Pre-P120 this set IFR bit 2 directly, which left irq_via1 stuck at 0
-     * because update_irq never ran. */
-    if (bsy_after != bsy_before) {
-        via_trigger_ca1(&lisa->via1);
-    }
-    last_via1_bsy = bsy_after;
-    last_via1_orb = val;
+    profile_set_cmd(&lisa->prof, via1_pb_low(&lisa->via1, PROF_PB_CMD),
+                    lisa->via1.ora & lisa->via1.ddra);
+    via1_sync_bsy(lisa);
 }
 
 static uint8_t via1_portb_read(void *ctx) {
     lisa_t *lisa = (lisa_t *)ctx;
-    /* ProFile VIA1 Port B bits:
-     * Bit 0 (OCD): Open Cable Detect — 1 = cable connected
-     * Bit 1 (BSY): Busy — 1 = ProFile busy, 0 = ready
-     * Bit 2 (DEN): Data Enable
-     * Bit 3 (RRW): Read/Write direction
-     * Bit 4 (CMD): Command line
-     * Bit 5 (PARITY): Parity */
     uint8_t val = 0;
-
-    if (lisa->prof.mounted) {
-        val |= 0x01; /* OCD = 1: cable connected */
-        /* BSY: 0 = ready, 1 = busy. Don't set bit 1 when idle. */
-        if (profile_bsy(&lisa->prof))
-            val |= 0x02; /* BSY = 1: ProFile is busy */
-    }
-
+    if (!lisa->prof.mounted)
+        val |= PROF_PB_OCD;
+    if (!profile_bsy(&lisa->prof))
+        val |= PROF_PB_BSY;
     return val;
 }
 
 static void via1_porta_write(uint8_t val, uint8_t ddr, void *ctx) {
     lisa_t *lisa = (lisa_t *)ctx;
     (void)ddr;
-    bool bsy_before = profile_bsy(&lisa->prof);
-    profile_porta_write(&lisa->prof, val);
-    bool bsy_after = profile_bsy(&lisa->prof);
-    if (bsy_after != bsy_before) {
-        via_trigger_ca1(&lisa->via1);  /* P120: propagate through update_irq */
-    }
-    last_via1_bsy = bsy_after;
+    /* Only ORA writes pulse the strobe, and the drive only sees it with DEN low. */
+    if (!lisa->via1.pa_handshake || !via1_pb_low(&lisa->via1, PROF_PB_DEN))
+        return;
+    profile_strobe_write(&lisa->prof, val);
+    via1_sync_bsy(lisa);
 }
 
 static uint8_t via1_porta_read(void *ctx) {
     lisa_t *lisa = (lisa_t *)ctx;
-    return profile_porta_read(&lisa->prof);
+    if (!via1_pb_low(&lisa->via1, PROF_PB_DEN))
+        return 0xFF;
+    uint8_t val = lisa->via1.pa_handshake ? profile_strobe_read(&lisa->prof)
+                                          : profile_bus(&lisa->prof);
+    via1_sync_bsy(lisa);
+    return val;
 }
 
 /* VIA1 IRQ -> CPU IRQ level 1 */
@@ -2707,13 +2695,17 @@ int lisa_run_frame(lisa_t *lisa) {
             via_tick_accum -= via_cycles * 10;
         }
 
+        profile_tick(&lisa->prof, executed);
+        via1_sync_bsy(lisa);
+
         /* P120: Phase-5 IRQ-driven I/O completion.
          * When the ProFile state machine finishes a READ data-out or WRITE
          * data-in phase, it sets completion_pending. Real ProFile asserts
          * /IRQ → VIA1 CA1 at that point; emu mirrors it by driving CA1.
          * Propagates: update_irq → via1_irq callback → irq_via1 → CPU IRQ
          * level 1 → INT1V ($64) → our $3F4 sentinel (step-2). */
-        if (profile_check_irq(&lisa->prof)) {
+        /* Faithful mode gets CA1 from real BSY edges only (via1_sync_bsy). */
+        if (profile_check_irq(&lisa->prof) && !lisa->faithful_hw) {
             DBGSTATIC(int, ca1_log, 0);
             uint8_t ifr_pre = lisa->via1.ifr;
             via_trigger_ca1(&lisa->via1);

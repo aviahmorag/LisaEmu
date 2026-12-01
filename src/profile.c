@@ -1,296 +1,273 @@
 /*
  * LisaEm — ProFile Hard Disk Emulation
  *
- * Implements the VIA1 handshake protocol matching SOURCE-PROFILEASM.TEXT.
- *
- * Protocol for READ (matching OS driver states S1-S7):
- *   S1: Host asserts CMD (ORB bit 4 low) → device goes BSY
- *   S2: Host reads PORTA → gets 0x01 (ready). Host writes $55 (ack).
- *       Host deasserts CMD → device goes not-BSY.
- *   S3: Host asserts CMD, sends 6 command bytes on PORTA, deasserts CMD.
- *   S1A: Second handshake — device goes BSY.
- *   S200: Host reads PORTA → gets 0x02 (read ready). Host writes $55.
- *         Host deasserts CMD → device goes not-BSY.
- *   S6: Host reads 4 status bytes from PORTA.
- *   S7: Host reads 20 tag + 512 data bytes from PORTA.
- *
- * Protocol for WRITE is similar but S200 response is 0x03 and data
- * flows from host to device.
+ * See profile.h for the protocol. Anything the host does that the protocol
+ * does not allow is reported on stderr rather than tolerated silently.
  */
 
 #include "profile.h"
 #include <string.h>
 #include <stdio.h>
 
+#define PROFILE_LOG_BUDGET 40
+
+static void protocol_error(const profile_t *p, const char *what, unsigned val) {
+    static int budget = PROFILE_LOG_BUDGET;
+    if (budget <= 0) return;
+    budget--;
+    fprintf(stderr, "ProFile PROTOCOL ERROR: %s (value=$%02X phase=%d "
+            "handshaking=%d cmd_index=%d in_index=%d out_index=%d/%d)\n",
+            what, val, p->phase, p->handshaking, p->cmd_index, p->in_index,
+            p->out_index, p->out_len);
+}
+
 void profile_init(profile_t *p) {
     memset(p, 0, sizeof(profile_t));
-    p->state = PSTATE_IDLE;
-    p->busy = false;
+    p->phase = PPHASE_IDLE;
 }
 
 void profile_mount(profile_t *p, uint8_t *data, size_t size) {
+    profile_init(p);
     p->data = data;
     p->data_size = size;
     p->mounted = true;
-    p->state = PSTATE_IDLE;
-    p->busy = false;
 }
 
-static void profile_read_block(profile_t *p, uint32_t block) {
-    memset(p->sector_buf, 0, PROFILE_SECTOR_SIZE);
+static uint32_t profile_block_count(const profile_t *p) {
+    return (uint32_t)(p->data_size / PROFILE_SECTOR_SIZE);
+}
 
-    if (block == 0xFFFFFF) {
-        /* Spare table / device ID block — PROF_INIT reads this.
-         * Return a minimal valid spare table identifying a 5MB ProFile. */
-        p->sector_buf[20] = 0x00;  /* Device type: ProFile */
-        p->sector_buf[21] = 0x00;
-        p->sector_buf[22] = 0x00;
-        p->sector_buf[23] = 0x00;
-        /* Number of blocks (3 bytes, big-endian): 9728 = $2600 */
-        p->sector_buf[24] = 0x00;
-        p->sector_buf[25] = 0x26;
-        p->sector_buf[26] = 0x00;
-        /* Bytes per block: 532 (20 tag + 512 data) */
-        p->sector_buf[27] = 0x02;
-        p->sector_buf[28] = 0x14;
-        /* Number of spares allocated: 0 */
-        p->sector_buf[29] = 0x00;
-        p->sector_buf[30] = 0x00;
-        /* Number of spares used: 0 */
-        p->sector_buf[31] = 0x00;
-        p->sector_buf[32] = 0x00;
+/* The drive's identity block. The host reads it with no tag in front. */
+static void profile_fill_spare_table(const profile_t *p, uint8_t *buf) {
+    uint32_t blocks = profile_block_count(p);
+    memset(buf, 0, PROFILE_SECTOR_SIZE);
+    memcpy(buf, "PROFILE      ", 13);
+    /* Device number: $000000 is the 5 MB drive, $000010 the larger one.
+     * Byte 14 stays 0 — nonzero there means Widget to Apple's driver. */
+    buf[15] = (blocks > 9728) ? 0x10 : 0x00;
+    buf[16] = 0x03;                 /* firmware 3.98 */
+    buf[17] = 0x98;
+    buf[18] = (uint8_t)(blocks >> 16);
+    buf[19] = (uint8_t)(blocks >> 8);
+    buf[20] = (uint8_t)blocks;
+    buf[21] = 0x02;                 /* 532 bytes per block */
+    buf[22] = 0x14;
+    buf[23] = 32;                   /* spares available; none used, none bad */
+    buf[26] = 0xFF;                 /* end of (empty) spare list */
+    buf[27] = 0xFF;
+    buf[28] = 0xFF;
+}
+
+static bool profile_block_in_range(const profile_t *p, uint32_t block) {
+    return block < profile_block_count(p);
+}
+
+/* Queue status + block for the host to strobe out. */
+static void profile_do_read(profile_t *p) {
+    uint8_t *status = p->out_buf;
+    uint8_t *sector = p->out_buf + PROFILE_STATUS_SIZE;
+    memset(p->out_buf, 0, sizeof(p->out_buf));
+    p->out_len = PROFILE_STATUS_SIZE + PROFILE_SECTOR_SIZE;
+    p->out_index = 0;
+
+    if (p->block_num == PROFILE_SPARE_TABLE_BLOCK) {
+        profile_fill_spare_table(p, sector);
+    } else if (profile_block_in_range(p, p->block_num)) {
+        memcpy(sector, p->data + (size_t)p->block_num * PROFILE_SECTOR_SIZE,
+               PROFILE_SECTOR_SIZE);
+    } else {
+        protocol_error(p, "read of block beyond end of disk", p->block_num & 0xFF);
+        fprintf(stderr, "ProFile: block $%06X, disk has $%06X\n",
+                p->block_num, profile_block_count(p));
+        status[0] = 0x01;           /* operation failed */
+    }
+}
+
+/* Commit the received block and queue the status bytes. */
+static void profile_do_write(profile_t *p) {
+    memset(p->out_buf, 0, sizeof(p->out_buf));
+    p->out_len = PROFILE_STATUS_SIZE;
+    p->out_index = 0;
+
+    if (profile_block_in_range(p, p->block_num)) {
+        memcpy(p->data + (size_t)p->block_num * PROFILE_SECTOR_SIZE,
+               p->in_buf, PROFILE_SECTOR_SIZE);
+        p->completion_pending = true;
+    } else {
+        protocol_error(p, "write of block beyond end of disk", p->block_num & 0xFF);
+        fprintf(stderr, "ProFile: block $%06X, disk has $%06X\n",
+                p->block_num, profile_block_count(p));
+        p->out_buf[0] = 0x01;       /* operation failed */
+    }
+}
+
+static uint8_t profile_command_response(const profile_t *p) {
+    if (p->cmd_index != PROFILE_CMD_SIZE) return PROFILE_RSP_REJECT;
+    switch (p->command[0]) {
+        case PROFILE_CMD_READ:         return PROFILE_RSP_READ;
+        case PROFILE_CMD_WRITE:        return PROFILE_RSP_WRITE;
+        case PROFILE_CMD_WRITE_VERIFY: return PROFILE_RSP_WRITE_VERIFY;
+        default:                       return PROFILE_RSP_REJECT;
+    }
+}
+
+/* Host asserted CMD: say what we are ready to do next. */
+static void profile_cmd_asserted(profile_t *p) {
+    switch (p->phase) {
+        case PPHASE_RECV_CMD:
+            p->response = profile_command_response(p);
+            if (p->response == PROFILE_RSP_REJECT)
+                protocol_error(p, "incomplete or unknown command", p->command[0]);
+            break;
+        case PPHASE_RECV_DATA:
+            if (p->in_index == PROFILE_SECTOR_SIZE) {
+                p->response = PROFILE_RSP_COMMIT;
+            } else {
+                protocol_error(p, "CMD asserted before a full block was written",
+                               (unsigned)p->in_index & 0xFF);
+                p->phase = PPHASE_IDLE;
+                p->response = PROFILE_RSP_COMMAND;
+            }
+            break;
+        case PPHASE_IDLE:
+        case PPHASE_SEND:
+            /* Starting a new cycle; unread bytes of the last one are dropped. */
+            p->phase = PPHASE_IDLE;
+            p->response = PROFILE_RSP_COMMAND;
+            break;
+    }
+    p->handshaking = true;
+    p->busy = true;
+    p->busy_cycles = 0;
+}
+
+/* Host released CMD with its reply on the bus. */
+static void profile_cmd_released(profile_t *p, uint8_t reply) {
+    if (!p->handshaking) return;
+    p->handshaking = false;
+    p->busy = false;
+
+    if (reply != PROFILE_REPLY_GO) {
+        /* Apple's driver deliberately declines a response it did not expect. */
+        p->phase = PPHASE_IDLE;
         return;
     }
 
-    /* Normal block: read from disk image (tag + data = 532 bytes per block) */
-    size_t offset = (size_t)block * PROFILE_SECTOR_SIZE;
-    if (offset + PROFILE_SECTOR_SIZE <= p->data_size) {
-        memcpy(p->sector_buf, p->data + offset, PROFILE_SECTOR_SIZE);
-    }
-}
-
-static void profile_write_block(profile_t *p, uint32_t block) {
-    size_t offset = (size_t)block * PROFILE_SECTOR_SIZE;
-    if (offset + PROFILE_SECTOR_SIZE <= p->data_size) {
-        memcpy(p->data + offset, p->sector_buf, PROFILE_SECTOR_SIZE);
-    }
-}
-
-/* Called when host writes to VIA1 ORB.
- * Bit 3 = DIR (1=host reading from device)
- * Bit 4 = CMD (0=asserted, active low) */
-void profile_orb_write(profile_t *p, uint8_t orb, uint8_t old_orb) {
-    if (!p->mounted) return;
-
-    bool cmd_now = !(orb & 0x10);   /* CMD active low */
-    bool cmd_was = !(old_orb & 0x10);
-
-    static int orb_log = 0;
-    if (orb_log < 20 && (cmd_now != cmd_was)) {
-        fprintf(stderr, "ProFile ORB: $%02X→$%02X CMD=%d→%d state=%d BSY=%d\n",
-                old_orb, orb, cmd_was, cmd_now, p->state, p->busy);
-        orb_log++;
-    }
-
-    /* CMD falling edge (host asserting CMD) */
-    if (cmd_now && !cmd_was) {
-        switch (p->state) {
-            case PSTATE_IDLE:
-                /* First handshake: device goes busy */
-                p->state = PSTATE_GOT_CMD;
-                p->busy = true;
-                p->response_byte = 0x01;  /* Response: ready for command */
-                break;
-
-            case PSTATE_RECV_CMD:
-                /* Host re-asserts CMD for command byte phase — expected */
-                break;
-
-            case PSTATE_HANDSHAKE2:
-                /* Second handshake after command: device goes busy */
-                p->busy = true;
-                /* Response depends on command type:
-                 * 0x02 = read data ready, 0x03 = write data ready */
-                p->response_byte = (p->command[0] == 0x00) ? 0x02 : 0x03;
-                p->state = PSTATE_GOT_CMD2;
-                break;
-
-            default:
-                break;
-        }
-    }
-
-    /* CMD rising edge (host deasserting CMD) */
-    if (!cmd_now && cmd_was) {
-        switch (p->state) {
-            case PSTATE_WAIT_CMD_DEASSERT:
-                /* After host sent $55 ack, CMD deasserted.
-                 * Device goes not-busy, ready for command bytes. */
-                p->busy = false;
-                p->state = PSTATE_RECV_CMD;
-                p->cmd_index = 0;
-                break;
-
-            case PSTATE_RECV_CMD:
-                /* Host deasserts CMD after sending command bytes.
-                 * Transition to second handshake. */
-                if (p->cmd_index >= 6) {
-                    p->state = PSTATE_HANDSHAKE2;
-                    p->busy = true;
-                    /* Process command now */
-                    uint8_t cmd = p->command[0];
-                    p->block_num = ((uint32_t)p->command[1] << 16) |
-                                   ((uint32_t)p->command[2] << 8) |
-                                   (uint32_t)p->command[3];
-
-                    if (cmd == 0x00) {
-                        /* READ — read block into buffer */
-                        static int read_count = 0;
-                        if (read_count++ < 20)
-                            fprintf(stderr, "ProFile READ block $%06X\n", p->block_num);
-                        profile_read_block(p, p->block_num);
-                        p->status[0] = 0;
-                        p->status[1] = 0;
-                        p->status[2] = 0;
-                        p->status[3] = 0;
-                    } else if (cmd == 0x01) {
-                        /* WRITE — will receive data after second handshake */
-                        p->status[0] = 0;
-                        p->status[1] = 0;
-                        p->status[2] = 0;
-                        p->status[3] = 0;
-                    } else {
-                        /* Unknown command */
-                        static int unk_count = 0;
-                        if (unk_count++ < 5)
-                            fprintf(stderr, "ProFile UNKNOWN cmd $%02X block $%06X\n",
-                                    cmd, p->block_num);
-                        p->status[0] = 0xFF;
-                        p->status[1] = 0;
-                        p->status[2] = 0;
-                        p->status[3] = 0;
-                    }
-                }
-                break;
-
-            case PSTATE_WAIT_CMD_DEASSERT2:
-                /* After second $55 ack, CMD deasserted.
-                 * Device goes not-busy, ready for status/data transfer. */
-                p->busy = false;
-                if (p->command[0] == 0x00) {
-                    /* READ: send status then data */
-                    p->state = PSTATE_SEND_STATUS;
-                } else if (p->command[0] == 0x01) {
-                    /* WRITE: send status first, then receive data */
-                    p->state = PSTATE_SEND_STATUS;
-                } else {
-                    p->state = PSTATE_SEND_STATUS;
-                }
-                p->byte_index = 0;
-                break;
-
-            default:
-                break;
-        }
-    }
-}
-
-/* Called when host writes to VIA1 PORTA/ORA */
-void profile_porta_write(profile_t *p, uint8_t val) {
-    if (!p->mounted) return;
-
-    switch (p->state) {
-        case PSTATE_GOT_CMD:
-            /* Host sends $55 acknowledge after reading response byte */
-            if (val == 0x55) {
-                p->state = PSTATE_WAIT_CMD_DEASSERT;
-                /* Stay busy until CMD deasserts */
-            }
+    switch (p->response) {
+        case PROFILE_RSP_COMMAND:
+            p->phase = PPHASE_RECV_CMD;
+            p->cmd_index = 0;
             break;
 
-        case PSTATE_GOT_CMD2:
-            /* Second handshake: host sends $55 after reading response */
-            if (val == 0x55) {
-                p->state = PSTATE_WAIT_CMD_DEASSERT2;
-            }
+        case PROFILE_RSP_READ:
+            p->block_num = ((uint32_t)p->command[1] << 16) |
+                           ((uint32_t)p->command[2] << 8) | p->command[3];
+            profile_do_read(p);
+            p->phase = PPHASE_SEND;
+            p->busy = true;
+            p->busy_cycles = PROFILE_SEEK_CYCLES;
             break;
 
-        case PSTATE_RECV_CMD:
-            /* Accumulate command bytes */
-            if (p->cmd_index < 6) {
+        case PROFILE_RSP_WRITE:
+        case PROFILE_RSP_WRITE_VERIFY:
+            p->block_num = ((uint32_t)p->command[1] << 16) |
+                           ((uint32_t)p->command[2] << 8) | p->command[3];
+            p->phase = PPHASE_RECV_DATA;
+            p->in_index = 0;
+            break;
+
+        case PROFILE_RSP_COMMIT:
+            profile_do_write(p);
+            p->phase = PPHASE_SEND;
+            p->busy = true;
+            p->busy_cycles = PROFILE_SEEK_CYCLES;
+            break;
+
+        default:
+            p->phase = PPHASE_IDLE;
+            break;
+    }
+}
+
+void profile_set_cmd(profile_t *p, bool asserted, uint8_t host_bus) {
+    if (!p->mounted || asserted == p->cmd_line) return;
+    p->cmd_line = asserted;
+    if (asserted)
+        profile_cmd_asserted(p);
+    else
+        profile_cmd_released(p, host_bus);
+}
+
+void profile_strobe_write(profile_t *p, uint8_t val) {
+    if (!p->mounted) return;
+    if (p->handshaking || p->busy) {
+        protocol_error(p, "byte strobed out while drive is busy", val);
+        return;
+    }
+
+    switch (p->phase) {
+        case PPHASE_RECV_CMD:
+            if (p->cmd_index < PROFILE_CMD_SIZE)
                 p->command[p->cmd_index++] = val;
-            }
+            else
+                protocol_error(p, "more than 6 command bytes", val);
             break;
 
-        case PSTATE_RECV_DATA:
-            /* Accumulate write data (20 tag + 512 data) */
-            if (p->byte_index < PROFILE_SECTOR_SIZE) {
-                p->sector_buf[p->byte_index++] = val;
-            }
-            if (p->byte_index >= PROFILE_SECTOR_SIZE) {
-                static int write_count = 0;
-                if (write_count++ < 10)
-                    fprintf(stderr, "ProFile WRITE block $%06X\n", p->block_num);
-                profile_write_block(p, p->block_num);
-                p->state = PSTATE_IDLE;
-                p->busy = false;
-                p->completion_pending = true;  /* P120: fire CA1 */
-            }
+        case PPHASE_RECV_DATA:
+            if (p->in_index < PROFILE_SECTOR_SIZE)
+                p->in_buf[p->in_index++] = val;
+            else
+                protocol_error(p, "more than 532 block bytes written", val);
             break;
 
-        default:
+        case PPHASE_SEND:
+            protocol_error(p, "byte strobed out while drive is sending", val);
+            break;
+
+        case PPHASE_IDLE:
+            /* The port doubles as the Lisa's general parallel port, so bytes
+             * outside a command cycle are not ours. */
             break;
     }
 }
 
-/* Called when host reads from VIA1 PORTA/IRA */
-uint8_t profile_porta_read(profile_t *p) {
+uint8_t profile_bus(const profile_t *p) {
     if (!p->mounted) return 0xFF;
+    if (p->handshaking) return p->response;
+    if (p->phase == PPHASE_SEND && !p->busy && p->out_index < p->out_len)
+        return p->out_buf[p->out_index];
+    return 0xFF;
+}
 
-    switch (p->state) {
-        case PSTATE_GOT_CMD:
-        case PSTATE_GOT_CMD2:
-            /* Host reading response byte */
-            return p->response_byte;
+uint8_t profile_strobe_read(profile_t *p) {
+    if (!p->mounted) return 0xFF;
+    uint8_t val = profile_bus(p);
+    if (p->handshaking) return val;
 
-        case PSTATE_SEND_STATUS:
-            if (p->byte_index < 4) {
-                return p->status[p->byte_index++];
-            }
-            /* Status done — switch to data phase */
-            if (p->command[0] == 0x00) {
-                /* READ: send data */
-                p->state = PSTATE_SEND_DATA;
-                p->byte_index = 0;
-                return p->sector_buf[p->byte_index++];
-            } else if (p->command[0] == 0x01) {
-                /* WRITE: receive data */
-                p->state = PSTATE_RECV_DATA;
-                p->byte_index = 0;
-                return 0;
-            }
-            p->state = PSTATE_IDLE;
-            return 0xFF;
+    if (p->phase != PPHASE_SEND || p->busy) {
+        protocol_error(p, "byte strobed in with nothing to send", 0);
+        return val;
+    }
+    if (p->out_index >= p->out_len) {
+        protocol_error(p, "read past end of status/block", 0);
+        return val;
+    }
+    p->out_index++;
+    if (p->out_index == p->out_len && p->out_len > PROFILE_STATUS_SIZE)
+        p->completion_pending = true;
+    return val;
+}
 
-        case PSTATE_SEND_DATA:
-            if (p->byte_index < PROFILE_SECTOR_SIZE) {
-                uint8_t val = p->sector_buf[p->byte_index++];
-                if (p->byte_index >= PROFILE_SECTOR_SIZE) {
-                    p->state = PSTATE_IDLE;
-                    p->busy = false;
-                    p->completion_pending = true;  /* P120: fire CA1 */
-                }
-                return val;
-            }
-            p->state = PSTATE_IDLE;
-            return 0xFF;
-
-        default:
-            return 0xFF;
+void profile_tick(profile_t *p, int cpu_cycles) {
+    if (p->busy_cycles <= 0) return;
+    p->busy_cycles -= cpu_cycles;
+    if (p->busy_cycles <= 0) {
+        p->busy_cycles = 0;
+        if (!p->handshaking) p->busy = false;
     }
 }
 
-bool profile_bsy(profile_t *p) {
+bool profile_bsy(const profile_t *p) {
     return p->busy;
 }
 

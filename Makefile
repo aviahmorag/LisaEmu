@@ -119,5 +119,11 @@ TEST_NESTED_RECOVER = $(BUILDDIR)/test_nested_recover
 $(TEST_NESTED_RECOVER): $(TOOLDIR)/test_nested_recover.c $(TOOLDIR)/pascal_lexer.c $(TOOLDIR)/pascal_parser.c $(TOOLDIR)/pascal_codegen.c | $(BUILDDIR)
 	$(CC) $(CFLAGS) -o $@ $^
 
-test: $(TEST_NESTED_RECOVER)
+TEST_PROFILE = $(BUILDDIR)/test_profile
+
+$(TEST_PROFILE): $(SRCDIR)/test_profile.c $(SRCDIR)/profile.c $(SRCDIR)/via6522.c $(SRCDIR)/profile.h $(SRCDIR)/via6522.h | $(BUILDDIR)
+	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
+
+test: $(TEST_NESTED_RECOVER) $(TEST_PROFILE)
 	@./$(TEST_NESTED_RECOVER)
+	@./$(TEST_PROFILE)
