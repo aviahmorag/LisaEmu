@@ -221,7 +221,49 @@ int main(int argc, char *argv[]) {
             key_script += used;
             if (*key_script == ',') key_script++;
         }
+        /* LISA_MOUSE="<frame>:m<dx>/<dy>,<frame>:d,<frame>:u,..." moves the
+         * mouse by a relative amount (fed in small per-frame steps), or
+         * presses (d) / releases (u) the button. */
+        enum { MAX_MOUSE_EVENTS = 64, MOUSE_STEP = 8 };
+        struct { int frame; char kind; int dx, dy; } mouse_ev[MAX_MOUSE_EVENTS];
+        int num_mouse = 0, pend_dx = 0, pend_dy = 0;
+        const char *mouse_script = getenv("LISA_MOUSE");
+        while (mouse_script && *mouse_script) {
+            int mf, used = 0, dx = 0, dy = 0;
+            char kind = 0;
+            if (num_mouse == MAX_MOUSE_EVENTS ||
+                sscanf(mouse_script, "%d:%c%n", &mf, &kind, &used) != 2 ||
+                (kind != 'm' && kind != 'd' && kind != 'u')) {
+                fprintf(stderr, "LISA_MOUSE: cannot parse at '%s'\n", mouse_script);
+                return 1;
+            }
+            mouse_script += used;
+            if (kind == 'm') {
+                if (sscanf(mouse_script, "%d/%d%n", &dx, &dy, &used) != 2) {
+                    fprintf(stderr, "LISA_MOUSE: bad move at '%s'\n", mouse_script);
+                    return 1;
+                }
+                mouse_script += used;
+            }
+            mouse_ev[num_mouse].frame = mf;
+            mouse_ev[num_mouse].kind = kind;
+            mouse_ev[num_mouse].dx = dx;
+            mouse_ev[num_mouse++].dy = dy;
+            if (*mouse_script == ',') mouse_script++;
+        }
         for (int f = 0; f < headless_frames; f++) {
+            for (int m = 0; m < num_mouse; m++) {
+                if (f != mouse_ev[m].frame) continue;
+                if (mouse_ev[m].kind == 'm') { pend_dx += mouse_ev[m].dx; pend_dy += mouse_ev[m].dy; }
+                else lisa_mouse_button(&lisa, mouse_ev[m].kind == 'd');
+            }
+            if (pend_dx || pend_dy) {
+                int sx = pend_dx > MOUSE_STEP ? MOUSE_STEP : pend_dx < -MOUSE_STEP ? -MOUSE_STEP : pend_dx;
+                int sy = pend_dy > MOUSE_STEP ? MOUSE_STEP : pend_dy < -MOUSE_STEP ? -MOUSE_STEP : pend_dy;
+                lisa_mouse_move(&lisa, sx, sy);
+                pend_dx -= sx;
+                pend_dy -= sy;
+            }
             for (int k = 0; k < num_keys; k++) {
                 if (f == key_frame[k]) lisa_key_down(&lisa, key_code[k]);
                 if (f == key_frame[k] + KEY_HOLD_FRAMES) lisa_key_up(&lisa, key_code[k]);

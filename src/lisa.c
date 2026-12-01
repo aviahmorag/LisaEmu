@@ -3353,12 +3353,12 @@ void lisa_mouse_move(lisa_t *lisa, int dx, int dy) {
 }
 
 void lisa_mouse_button(lisa_t *lisa, bool pressed) {
+    if (lisa->mouse_button == pressed) return;
     lisa->mouse_button = pressed;
-    /* Mouse button state is read through VIA2 port */
-    if (pressed)
-        lisa->via2.irb &= ~0x04;  /* Button down */
-    else
-        lisa->via2.irb |= 0x04;   /* Button up */
+    /* COPS reports the mouse button as physical key $06 (LIBHW keycode table). */
+    enum { COPS_KEY_MOUSE_BUTTON = 0x06 };
+    cops_enqueue(&lisa->cops_rx, (uint8_t)(COPS_KEY_MOUSE_BUTTON | (pressed ? 0x80 : 0x00)));
+    via_trigger_ca1(&lisa->via2);
 }
 
 const uint32_t *lisa_get_framebuffer(lisa_t *lisa) {
