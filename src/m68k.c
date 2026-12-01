@@ -2899,7 +2899,7 @@ static void execute_one(m68k_t *cpu) {
             break;
 
         case 0x8:
-            if ((op & 0x01C0) == 0x0100) {
+            if ((op & 0x01F0) == 0x0100) {
                 op_sbcd(cpu);
             } else if ((op & 0x00C0) == 0x00C0) {
                 op_divu(cpu);
@@ -2927,7 +2927,7 @@ static void execute_one(m68k_t *cpu) {
             break;
 
         case 0xC:
-            if ((op & 0x01C0) == 0x0100) {
+            if ((op & 0x01F0) == 0x0100) {
                 op_abcd(cpu);
             } else if ((op & 0x00C0) == 0x00C0) {
                 op_mulu(cpu);

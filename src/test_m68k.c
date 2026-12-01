@@ -265,6 +265,70 @@ static void test_legacy_cpu_has_no_group0(void) {
     CHECK(cpu.pc == CODE + 6 && !(cpu.sr & SR_SUPERVISOR), "legacy mode must not raise bus errors");
 }
 
+/* Lisa Pascal stores a packed-array element with AND.B Dn,(An) / OR.B Dn,(An);
+ * these share their top bits with ABCD/SBCD, which exist only for Dn and -(An). */
+static void test_byte_logic_to_memory_is_not_bcd(void) {
+    static const uint16_t store[] = { 0xC110, 0x8310 };   /* AND.B D0,(A0) ; OR.B D1,(A0) */
+    start(false, store, 2);
+    cpu.a[0] = 0x3000;
+    cpu.d[0] = 0xFFFFFFFE;
+    cpu.d[1] = 0x00000010;
+    ram[0x3000] = 0x0F;
+    step();
+    CHECK(ram[0x3000] == 0x0E, "AND.B D0,(A0): memory (got $%02X)", ram[0x3000]);
+    CHECK(cpu.a[0] == 0x3000, "AND.B D0,(A0): A0 must not change (got $%X)", cpu.a[0]);
+    step();
+    CHECK(ram[0x3000] == 0x1E, "OR.B D1,(A0): memory (got $%02X)", ram[0x3000]);
+    CHECK(cpu.a[0] == 0x3000 && cpu.a[1] == 0, "OR.B D1,(A0): address registers must not change");
+
+    static const uint16_t modes[] = {
+        0xC118,           /* AND.B D0,(A0)+ */
+        0x8320,           /* OR.B  D1,-(A0) */
+        0xC128, 0x0004,   /* AND.B D0,4(A0) */
+        0x8330, 0x2000,   /* OR.B  D1,0(A0,D2.W) */
+        0xC138, 0x3010,   /* AND.B D0,$3010.W */
+    };
+    start(false, modes, 8);
+    cpu.a[0] = 0x3000;
+    cpu.d[0] = 0x000000F0;
+    cpu.d[1] = 0x00000001;
+    cpu.d[2] = 8;
+    ram[0x3000] = 0xFF; ram[0x3004] = 0x3C; ram[0x3008] = 0x80; ram[0x3010] = 0x5A;
+    step();
+    CHECK(ram[0x3000] == 0xF0 && cpu.a[0] == 0x3001, "AND.B D0,(A0)+ (mem $%02X, A0 $%X)", ram[0x3000], cpu.a[0]);
+    step();
+    CHECK(ram[0x3000] == 0xF1 && cpu.a[0] == 0x3000, "OR.B D1,-(A0) (mem $%02X, A0 $%X)", ram[0x3000], cpu.a[0]);
+    step();
+    CHECK(ram[0x3004] == 0x30, "AND.B D0,4(A0) (got $%02X)", ram[0x3004]);
+    step();
+    CHECK(ram[0x3008] == 0x81, "OR.B D1,0(A0,D2.W) (got $%02X)", ram[0x3008]);
+    step();
+    CHECK(ram[0x3010] == 0x50, "AND.B D0,$3010.W (got $%02X)", ram[0x3010]);
+    CHECK(cpu.pc == CODE + 16, "byte logic ops must consume their extension words (PC=$%X)", cpu.pc);
+}
+
+static void test_bcd_still_decodes(void) {
+    static const uint16_t code[] = {
+        0xC101,   /* ABCD D1,D0 */
+        0x8101,   /* SBCD D1,D0 */
+        0xC109,   /* ABCD -(A1),-(A0) */
+        0x8109,   /* SBCD -(A1),-(A0) */
+    };
+    start(false, code, 4);
+    cpu.d[0] = 0x19; cpu.d[1] = 0x03;
+    cpu.a[0] = 0x3002; cpu.a[1] = 0x3012;
+    ram[0x3001] = 0x45; ram[0x3011] = 0x38;
+    ram[0x3000] = 0x50; ram[0x3010] = 0x25;
+    step();
+    CHECK((cpu.d[0] & 0xFF) == 0x22, "ABCD D1,D0: 19+03 (got $%02X)", cpu.d[0] & 0xFF);
+    step();
+    CHECK((cpu.d[0] & 0xFF) == 0x19, "SBCD D1,D0: 22-03 (got $%02X)", cpu.d[0] & 0xFF);
+    step();
+    CHECK(ram[0x3001] == 0x83 && cpu.a[0] == 0x3001 && cpu.a[1] == 0x3011, "ABCD -(A1),-(A0): 45+38 (got $%02X)", ram[0x3001]);
+    step();
+    CHECK(ram[0x3000] == 0x25 && cpu.a[0] == 0x3000 && cpu.a[1] == 0x3010, "SBCD -(A1),-(A0): 50-25 (got $%02X)", ram[0x3000]);
+}
+
 int main(void) {
     /* m68k.c traces every exception on both streams; keep test output readable. */
     out = fdopen(dup(STDOUT_FILENO), "w");
@@ -283,10 +347,12 @@ int main(void) {
     test_address_error();
     test_double_fault_halts();
     test_legacy_cpu_has_no_group0();
+    test_byte_logic_to_memory_is_not_bcd();
+    test_bcd_still_decodes();
     if (failures) {
         fprintf(out, "%d FAILED\n", failures);
         return 1;
     }
-    fprintf(out, "CPU fault tests passed\n");
+    fprintf(out, "CPU tests passed\n");
     return 0;
 }
