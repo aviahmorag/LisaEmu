@@ -971,6 +971,37 @@ static void mem_write32_cb(uint32_t addr, uint32_t val) {
  * I/O space handler
  * ======================================================================== */
 
+/* The retrace signal stays active for the vertical blanking interval;
+ * roughly a tenth of the frame. */
+#define VRETRACE_ACTIVE_CYCLES (LISA_CYCLES_PER_FRAME / 10)
+
+static void vretrace_latch_set(lisa_t *lisa) {
+    lisa->mem.vretrace_irq = true;
+    lisa->irq_vretrace = 1;
+    m68k_set_irq(&lisa->cpu, lisa->irq_via2 ? 2 : 1);
+}
+
+/* $E018 (VTIRDIS) resets and disables the retrace interrupt; $E01A
+ * (VTIRENB) re-enables it. Any access, read or write, triggers the latch.
+ * The latch is level-sensitive: re-enabling while the retrace is still in
+ * progress sets it again at once. LisaBug's startup check depends on this
+ * (an instantly-clearing bit makes it halt). */
+static void vretrace_latch_access(lisa_t *lisa, uint32_t offset) {
+    if (offset <= 0xE019) {
+        lisa->mem.vretrace_enabled = false;
+        lisa->mem.vretrace_irq = false;
+        lisa->irq_vretrace = 0;
+        int level = 0;
+        if (lisa->irq_via1) level = 1;
+        if (lisa->irq_via2) level = 2;
+        m68k_set_irq(&lisa->cpu, level);
+    } else {
+        lisa->mem.vretrace_enabled = true;
+        if ((uint32_t)lisa->cpu.total_cycles - lisa->vretrace_start_cycle < VRETRACE_ACTIVE_CYCLES)
+            vretrace_latch_set(lisa);
+    }
+}
+
 static uint8_t io_read_cb(uint32_t offset) {
     {
         DBGSTATIC(int, io_trace, 0);
@@ -1007,6 +1038,11 @@ static uint8_t io_read_cb(uint32_t offset) {
         return val;
     }
 
+    if (lisa->faithful_hw && offset >= 0xE018 && offset <= 0xE01B) {
+        vretrace_latch_access(lisa, offset);
+        return 0xFF;
+    }
+
     /* Vertical retrace acknowledge — reading clears the IRQ */
     if (offset >= 0xE018 && offset <= 0xE019) {
         lisa->mem.vretrace_irq = false;
@@ -1041,7 +1077,11 @@ static uint8_t io_read_cb(uint32_t offset) {
          * ACTIVE LOW. BTST #2/BEQ waits with "BEQ vretrace-occurred", so
          * bit=0 means in retrace. Default high (not retrace), clear for
          * the last 10% of the frame. */
-        {
+        if (lisa->faithful_hw) {
+            /* Bit 2 is the latched retrace interrupt, active low; LIBHW's
+             * Level1 handler loops on it until its VertReset write lands. */
+            if (!lisa->mem.vretrace_irq) status |= 0x04;
+        } else {
             uint64_t pos = lisa->cpu.total_cycles % (uint64_t)LISA_CYCLES_PER_FRAME;
             if (pos < (uint64_t)(LISA_CYCLES_PER_FRAME * 9 / 10))
                 status |= 0x04;  /* NOT in vretrace (first 90% of frame) */
@@ -1164,6 +1204,11 @@ static void io_write_cb(uint32_t offset, uint8_t val) {
     if (offset >= 0xDC00 && offset < 0xE000) {
         uint8_t reg = (offset >> 1) & 0xF;
         via_write(&lisa->via2, reg, val);
+        return;
+    }
+
+    if (lisa->faithful_hw && offset >= 0xE018 && offset <= 0xE01B) {
+        vretrace_latch_access(lisa, offset);
         return;
     }
 
@@ -1734,6 +1779,8 @@ void lisa_reset(lisa_t *lisa) {
     lisa->mem.setup_mode = true;  /* ROM visible at address 0 */
     via_reset(&lisa->via1);
     via_reset(&lisa->via2);
+    /* Real hardware powers up with the retrace interrupt disabled. */
+    if (lisa->faithful_hw) lisa->mem.vretrace_enabled = false;
 
     /* Cold reset: clear video RAM (both framebuffer pages) and the
      * rendered framebuffer so the display goes blank instead of
@@ -2584,8 +2631,10 @@ int lisa_run_frame(lisa_t *lisa) {
     int via_tick_accum = 0;
 
     /* Clear any stale vretrace IRQ from previous frame BEFORE executing */
-    lisa->mem.vretrace_irq = false;
-    lisa->irq_vretrace = 0;
+    if (!lisa->faithful_hw) {
+        lisa->mem.vretrace_irq = false;
+        lisa->irq_vretrace = 0;
+    }
 
     /* Simple sparse PC histogram (page-level) for diag frames.
      * Uses a small closed hash table — good enough for rough location. */
@@ -3138,7 +3187,11 @@ int lisa_run_frame(lisa_t *lisa) {
     /* Vertical retrace: pulse the IRQ for one instruction only.
      * Only enable after the OS has initialized interrupt handlers
      * (frame_count > 200 gives INITSYS time to complete). */
-    if (lisa->mem.vretrace_enabled && frame_count > 200) {
+    if (lisa->faithful_hw) {
+        /* Retrace latches and holds level 1 until software resets it. */
+        lisa->vretrace_start_cycle = (uint32_t)lisa->cpu.total_cycles;
+        if (lisa->mem.vretrace_enabled) vretrace_latch_set(lisa);
+    } else if (lisa->mem.vretrace_enabled && frame_count > 200) {
         lisa->mem.vretrace_irq = true;
         lisa->irq_vretrace = 1;
         int level = 1;  /* vretrace is IRQ level 1 on Lisa */

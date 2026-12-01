@@ -149,6 +149,7 @@ int main(int argc, char *argv[]) {
         /* No HLE addresses — the pre-built OS has unknown symbol locations.
          * We'll detect SYSTEM_ERROR by exception vector pattern later. */
         fprintf(stderr, "HLE: disabled for pre-built image (no symbol table)\n");
+        lisa.faithful_hw = true;
     } else if (toolchain_validate_source(argv[1])) {
         /* Build from source */
         printf("Building from source: %s\n", argv[1]);
@@ -195,12 +196,36 @@ int main(int argc, char *argv[]) {
      * to build/LisaOS.lisa/linked.map; fall back to the legacy path
      * build/lisa_linked.map if the bundle path doesn't exist (e.g. --image
      * mode with no build). */
-    if (!boot_progress_init("build/LisaOS.lisa/linked.map"))
+    /* Our symbol map describes our own build; applying it to a foreign
+     * image would fire address-keyed probes and HLEs on unrelated code. */
+    if (!lisa.faithful_hw &&
+        !boot_progress_init("build/LisaOS.lisa/linked.map"))
         boot_progress_init("build/lisa_linked.map");
 
     if (headless) {
         lisa_reset(&lisa);
+        /* LISA_KEYS="<frame>:<lisa keycode hex>,..." presses each key at
+         * its frame and releases it three frames later. */
+        enum { MAX_SCRIPT_KEYS = 64, KEY_HOLD_FRAMES = 3 };
+        int key_frame[MAX_SCRIPT_KEYS], key_code[MAX_SCRIPT_KEYS], num_keys = 0;
+        const char *key_script = getenv("LISA_KEYS");
+        while (key_script && *key_script) {
+            int kf, kc, used;
+            if (num_keys == MAX_SCRIPT_KEYS ||
+                sscanf(key_script, "%d:%x%n", &kf, &kc, &used) != 2) {
+                fprintf(stderr, "LISA_KEYS: cannot parse at '%s'\n", key_script);
+                return 1;
+            }
+            key_frame[num_keys] = kf;
+            key_code[num_keys++] = kc;
+            key_script += used;
+            if (*key_script == ',') key_script++;
+        }
         for (int f = 0; f < headless_frames; f++) {
+            for (int k = 0; k < num_keys; k++) {
+                if (f == key_frame[k]) lisa_key_down(&lisa, key_code[k]);
+                if (f == key_frame[k] + KEY_HOLD_FRAMES) lisa_key_up(&lisa, key_code[k]);
+            }
             lisa_run_frame(&lisa);
             if (f % 50 == 0) {
                 printf("[frame %4d] PC=$%06X SR=$%04X A7=$%06X\n",
@@ -209,6 +234,34 @@ int main(int argc, char *argv[]) {
             }
         }
         printf("headless: ran %d frames cleanly\n", headless_frames);
+        printf("final: PC=$%06X SR=$%04X stopped=%d\n  code @PC-96:", lisa.cpu.pc, lisa.cpu.sr, lisa.cpu.stopped);
+        for (int i = -96; i < 32; i += 2) {
+            if (i == 0) printf(" |");
+            printf(" %04X", lisa_mem_read16(&lisa.mem, (lisa.cpu.pc + i) & 0xFFFFFF));
+        }
+        /* LISA_DUMP_SEG=<path> saves the 128 KB logical segment holding PC. */
+        const char *dump_path = getenv("LISA_DUMP_SEG");
+        if (dump_path) {
+            FILE *df = fopen(dump_path, "wb");
+            if (!df) { perror(dump_path); return 1; }
+            uint32_t base = lisa.cpu.pc & 0xFE0000;
+            for (uint32_t a = 0; a < 0x20000; a++)
+                fputc(lisa_mem_read8(&lisa.mem, base + a), df);
+            fclose(df);
+        }
+        /* LISA_DUMP_RAM=<path> saves all physical RAM. */
+        const char *ram_path = getenv("LISA_DUMP_RAM");
+        if (ram_path) {
+            FILE *rf = fopen(ram_path, "wb");
+            if (!rf) { perror(ram_path); return 1; }
+            fwrite(lisa.mem.ram, 1, sizeof(lisa.mem.ram), rf);
+            fclose(rf);
+        }
+        printf("\n  regs:");
+        for (int i = 0; i < 8; i++) printf(" D%d=%08X", i, lisa.cpu.d[i]);
+        printf("\n       ");
+        for (int i = 0; i < 8; i++) printf(" A%d=%08X", i, lisa.cpu.a[i]);
+        printf("\n");
         boot_progress_report(stderr);
         return 0;
     }

@@ -92,6 +92,13 @@ typedef struct {
     int          irq_via2;
     int          irq_vretrace;
 
+    /* Accurate hardware behavior for booting real Apple-built images.
+     * The from-source path still relies on the legacy approximations. */
+    bool         faithful_hw;
+    /* CPU cycle count when the current vertical retrace began. 32-bit to
+     * match cpu.total_cycles, so elapsed-time math survives its wraparound. */
+    uint32_t     vretrace_start_cycle;
+
     /* Display state - pixel buffer for rendering */
     uint32_t     framebuffer[LISA_SCREEN_WIDTH * LISA_SCREEN_HEIGHT];
     bool         display_dirty;
