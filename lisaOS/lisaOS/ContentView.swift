@@ -91,36 +91,13 @@ struct ContentView: View {
         .toolbar {
             ToolbarItem(placement: .automatic) {
                 Button {
-                    pickerMode = .source
-                    showingFilePicker = true
-                } label: {
-                    Label("Build from Source", systemImage: "hammer")
-                        .labelStyle(.titleAndIcon)
-                }
-                .help("Select Lisa_Source folder to compile Lisa OS")
-                .disabled(viewModel.isBuilding)
-            }
-
-            ToolbarItem(placement: .automatic) {
-                Button {
-                    pickerMode = .image
-                    showingFilePicker = true
-                } label: {
-                    Label("Open System", systemImage: "doc")
-                        .labelStyle(.titleAndIcon)
-                }
-                .help("Open a .lisa system bundle (built with Build from Source)")
-            }
-
-            ToolbarItem(placement: .automatic) {
-                Button {
                     pickerMode = .diskImage
                     showingFilePicker = true
                 } label: {
                     Label("Open Disk Image", systemImage: "externaldrive")
                         .labelStyle(.titleAndIcon)
                 }
-                .help("Open a Lisa ProFile hard disk image")
+                .help("Choose a Lisa hard disk image to start from")
                 .disabled(viewModel.isRunning)
             }
 
@@ -138,46 +115,49 @@ struct ContentView: View {
                     )
                     .labelStyle(.titleAndIcon)
                 }
-                // Power On requires an image to be loaded (either from
-                // "Build from Source" or "Open Image"). Disable otherwise —
-                // no point firing up the CPU with nothing to run.
                 .disabled(!viewModel.isRunning && !viewModel.buildComplete)
                 .help(viewModel.isRunning
-                      ? "Power off the Lisa"
+                      ? "Turn the Lisa off"
                       : (viewModel.buildComplete
-                         ? "Power on the Lisa"
-                         : "Build from Source or Open Image first"))
+                         ? "Turn the Lisa on"
+                         : "Open a disk image first"))
             }
 
             ToolbarItem(placement: .automatic) {
                 Button {
                     viewModel.reset()
                 } label: {
-                    Label("Reset", systemImage: "arrow.counterclockwise")
+                    Label("Restart", systemImage: "arrow.counterclockwise")
                         .labelStyle(.titleAndIcon)
                 }
-                .help("Reset the Lisa")
+                .help("Restart the Lisa")
                 .disabled(!viewModel.isRunning)
             }
 
             ToolbarItem(placement: .automatic) {
-                Button {
-                    viewModel.showDebugger.toggle()
+                Menu {
+                    Button("Build from Source…") {
+                        pickerMode = .source
+                        showingFilePicker = true
+                    }
+                    .disabled(viewModel.isBuilding || viewModel.isRunning)
+                    Button("Open Built System…") {
+                        pickerMode = .image
+                        showingFilePicker = true
+                    }
+                    .disabled(viewModel.isRunning)
+                    Divider()
+                    Button("CPU Debugger") {
+                        viewModel.showDebugger.toggle()
+                    }
+                    Button(viewModel.showLogs ? "Hide Logs" : "Show Logs") {
+                        viewModel.showLogs.toggle()
+                    }
                 } label: {
-                    Label("Debug", systemImage: "terminal")
+                    Label("Developer", systemImage: "wrench.and.screwdriver")
                         .labelStyle(.titleAndIcon)
                 }
-                .help("CPU debugger")
-            }
-
-            ToolbarItem(placement: .automatic) {
-                Button {
-                    viewModel.showLogs.toggle()
-                } label: {
-                    Label("Logs", systemImage: "doc.text")
-                        .labelStyle(.titleAndIcon)
-                }
-                .help("Show build and emulation logs")
+                .help("Build Lisa OS from source, and debugging tools")
             }
         }
         .fileImporter(
