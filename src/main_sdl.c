@@ -12,6 +12,8 @@
 #include <SDL.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 
 #define WINDOW_SCALE 2
@@ -21,6 +23,171 @@ static lisa_t lisa;
 /* Map SDL scancodes to Lisa keycodes */
 /* Lisa physical keycodes from Lisa_Source/LISA_OS/LIBS/LIBHW/LIBHW-LEGENDS.TEXT
  * (Final US layout, Primary section, keycodes $20-$7F). */
+/* ---- Developer trace for a kernel we linked ourselves -------------------
+ * LISA_KMAP=<segments.map> names the code; LISA_KTRACE=<file> then saves
+ * the last routine entries and exceptions of the run. Observation only:
+ * nothing here feeds back into the emulated machine. */
+enum { KT_FIRST_SEG_ADDR = 17 * 0x20000, KT_MAX_SEGS = 48, KT_RING = 16384 };
+static struct { uint32_t addr; char name[44]; } *kt_syms;
+static int kt_num_syms;
+static int32_t *kt_sym_at;                  /* [(addr - first) / 2] -> symbol index + 1 */
+static struct { uint32_t pc, sp, fault; int16_t vector; int32_t sym; uint32_t args[4]; bool has_args; uint8_t pointee[176]; } kt_ring[KT_RING];
+/* LISA_KARGS=name,name: routines whose stacked arguments are recorded on entry. */
+static const char *kt_args_list;
+static unsigned kt_ring_next;
+static int32_t kt_last_sym = -1;
+/* Events still to record once a fatal-looking exception was seen (-1 = unlimited),
+ * so the error report that follows does not push the cause out of the ring. */
+static int kt_budget = -1;
+static bool kt_keep_all;
+
+static int kt_nearest(uint32_t addr) {
+    int best = -1;
+    for (int i = 0; i < kt_num_syms; i++)
+        if (kt_syms[i].addr <= addr && (best < 0 || kt_syms[i].addr > kt_syms[best].addr)) best = i;
+    return best;
+}
+
+static void kt_describe(FILE *f, uint32_t addr) {
+    int i = kt_nearest(addr);
+    if (i >= 0 && (kt_syms[i].addr & 0xFE0000) == (addr & 0xFE0000))
+        fprintf(f, "$%06X %s+$%X", addr, kt_syms[i].name, addr - kt_syms[i].addr);
+    else
+        fprintf(f, "$%06X", addr);
+}
+
+/* LISA_LDRTRACE=1 logs every call a kernel makes back into the boot loader
+ * (ENTER_LOADER -> the entry at low-memory $204), with the file name of an
+ * open. The loader is the same binary whichever kernel runs, so this
+ * compares our kernel with Apple's without needing symbols. */
+static bool kt_loader_trace;
+static uint32_t kt_loader_entry;
+
+static void kt_loader_call(m68k_t *cpu) {
+    enum { OPCODE = 2, PATH = 30 };     /* fake_parms in SOURCE-CD.TEXT, Apple's layout */
+    uint32_t parms = cpu->d[2] & 0xFFFFFF;
+    unsigned opcode = lisa_mem_read16(&lisa.mem, parms + OPCODE);
+    fprintf(stderr, "LDR-CALL opcode=%u", opcode);
+    if (opcode == 0) {
+        unsigned len = lisa_mem_read8(&lisa.mem, parms + PATH);
+        fprintf(stderr, " open '");
+        for (unsigned i = 1; i <= len && i <= 40; i++)
+            fputc(lisa_mem_read8(&lisa.mem, parms + PATH + i), stderr);
+        fputc('\'', stderr);
+    }
+    fputc('\n', stderr);
+}
+
+static void kt_insn(m68k_t *cpu) {
+    uint32_t pc = cpu->pc & 0xFFFFFF;
+    if (kt_loader_trace && pc == kt_loader_entry && (cpu->sr & 0x2000)) kt_loader_call(cpu);
+    if (!kt_sym_at) return;
+    if (pc < KT_FIRST_SEG_ADDR || pc >= KT_FIRST_SEG_ADDR + KT_MAX_SEGS * 0x20000u) return;
+    int32_t sym = kt_sym_at[(pc - KT_FIRST_SEG_ADDR) >> 1];
+    if (sym == 0 || sym == kt_last_sym || kt_budget == 0) return;
+    if (kt_budget > 0) kt_budget--;
+    else if (!kt_keep_all && strcmp(kt_syms[sym - 1].name, "SYSTEM_ERROR") == 0) kt_budget = 400;
+    kt_last_sym = sym;
+    kt_ring[kt_ring_next % KT_RING].pc = pc;
+    kt_ring[kt_ring_next % KT_RING].sp = cpu->a[7];
+    kt_ring[kt_ring_next % KT_RING].vector = -1;
+    kt_ring[kt_ring_next % KT_RING].sym = sym - 1;
+    kt_ring[kt_ring_next % KT_RING].has_args = false;
+    if (kt_args_list) {
+        const char *name = kt_syms[sym - 1].name;
+        size_t len = strlen(name);
+        for (const char *p = kt_args_list; p && *p; p = strchr(p, ',') ? strchr(p, ',') + 1 : NULL) {
+            if (strncasecmp(p, name, len) != 0 || (p[len] != ',' && p[len] != '\0')) continue;
+            /* The 16 bytes above the return address: the last arguments pushed. */
+            for (int i = 0; i < 4; i++)
+                kt_ring[kt_ring_next % KT_RING].args[i] = lisa_mem_read32(&lisa.mem, (cpu->a[7] + 4 + 4 * (uint32_t)i) & 0xFFFFFF);
+            kt_ring[kt_ring_next % KT_RING].has_args = true;
+            /* What the last-pushed argument points at, should it be a pointer. */
+            for (unsigned i = 0; i < sizeof(kt_ring[0].pointee); i++)
+                kt_ring[kt_ring_next % KT_RING].pointee[i] =
+                    lisa_mem_read8(&lisa.mem, (kt_ring[kt_ring_next % KT_RING].args[0] + i) & 0xFFFFFF);
+            break;
+        }
+    }
+    kt_ring_next++;
+}
+
+static void kt_exception(m68k_t *cpu, int vector) {
+    /* ENTER_LOADER raises TRAP #7 just before it calls through $204. */
+    if (kt_loader_trace && vector == 39) kt_loader_entry = lisa_mem_read32(&lisa.mem, 0x204) & 0xFFFFFF;
+    if (!kt_sym_at) return;
+    /* TRAP instructions (hardware-interface calls, mode switches) would drown the rest. */
+    if (kt_budget == 0 || (!kt_keep_all && vector >= 32 && vector <= 47)) return;
+    if (kt_budget > 0) kt_budget--;
+    else if (!kt_keep_all && vector >= 2 && vector <= 11) kt_budget = 400;
+    kt_ring[kt_ring_next % KT_RING].pc = cpu->pc & 0xFFFFFF;
+    kt_ring[kt_ring_next % KT_RING].sp = cpu->a[7];
+    kt_ring[kt_ring_next % KT_RING].vector = (int16_t)vector;
+    kt_ring[kt_ring_next % KT_RING].fault = cpu->fault_addr;
+    kt_ring[kt_ring_next % KT_RING].sym = -1;
+    kt_ring_next++;
+    kt_last_sym = -1;
+}
+
+static bool kt_load(const char *map_path) {
+    FILE *f = fopen(map_path, "r");
+    if (!f) { perror(map_path); return false; }
+    int cap = 4096;
+    kt_syms = malloc((size_t)cap * sizeof(kt_syms[0]));
+    kt_sym_at = calloc(KT_MAX_SEGS * 0x10000u, sizeof(int32_t));
+    if (!kt_syms || !kt_sym_at) { fclose(f); return false; }
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        int seg;
+        unsigned off;
+        char name[64];
+        if (sscanf(line, "%d %x %63s", &seg, &off, name) != 3) continue;   /* SEG and JT lines */
+        if (seg < 1 || seg > KT_MAX_SEGS || off >= 0x20000 - 8) continue;
+        if (kt_num_syms == cap) {
+            cap *= 2;
+            void *grown = realloc(kt_syms, (size_t)cap * sizeof(kt_syms[0]));
+            if (!grown) { fclose(f); return false; }
+            kt_syms = grown;
+        }
+        /* Code offset 0 of segment n runs at MMU segment 16+n, past the 8-byte block header. */
+        kt_syms[kt_num_syms].addr = (uint32_t)(16 + seg) * 0x20000 + 8 + off;
+        snprintf(kt_syms[kt_num_syms].name, sizeof(kt_syms[0].name), "%s", name);
+        kt_sym_at[(kt_syms[kt_num_syms].addr - KT_FIRST_SEG_ADDR) >> 1] = kt_num_syms + 1;
+        kt_num_syms++;
+    }
+    fclose(f);
+    fprintf(stderr, "KTRACE: %d symbols from %s\n", kt_num_syms, map_path);
+    return kt_num_syms > 0;
+}
+
+static bool kt_save(const char *path) {
+    FILE *f = fopen(path, "w");
+    if (!f) { perror(path); return false; }
+    unsigned count = kt_ring_next < KT_RING ? kt_ring_next : KT_RING;
+    for (unsigned i = kt_ring_next - count; i != kt_ring_next; i++) {
+        if (kt_ring[i % KT_RING].vector >= 0) {
+            fprintf(f, "  EXC v=%d at ", kt_ring[i % KT_RING].vector);
+            kt_describe(f, kt_ring[i % KT_RING].pc);
+            fprintf(f, " SP=$%06X", kt_ring[i % KT_RING].sp);
+            if (kt_ring[i % KT_RING].vector == 2 || kt_ring[i % KT_RING].vector == 3)
+                fprintf(f, " access=$%06X", kt_ring[i % KT_RING].fault);
+            fprintf(f, "\n");
+        } else {
+            fprintf(f, "%s SP=$%06X", kt_syms[kt_ring[i % KT_RING].sym].name, kt_ring[i % KT_RING].sp);
+            if (kt_ring[i % KT_RING].has_args)
+                fprintf(f, " stack: %08X %08X %08X %08X", kt_ring[i % KT_RING].args[0], kt_ring[i % KT_RING].args[1],
+                        kt_ring[i % KT_RING].args[2], kt_ring[i % KT_RING].args[3]);
+            if (kt_ring[i % KT_RING].has_args) {
+                fprintf(f, "\n    (%06X):", kt_ring[i % KT_RING].args[0] & 0xFFFFFF);
+                for (unsigned b = 0; b < sizeof(kt_ring[0].pointee); b++)
+                    fprintf(f, "%s%02X", b % 2 ? "" : " ", kt_ring[i % KT_RING].pointee[b]);
+            }
+            fprintf(f, "\n");
+        }
+    }
+    return fclose(f) == 0;
+}
+
 static int sdl_to_lisa_key(SDL_Scancode sc) {
     switch (sc) {
         case SDL_SCANCODE_A: return 0x70;
@@ -202,6 +369,25 @@ int main(int argc, char *argv[]) {
         !boot_progress_init("build/LisaOS.lisa/linked.map"))
         boot_progress_init("build/lisa_linked.map");
 
+    const char *kmap_path = getenv("LISA_KMAP");
+    const char *ktrace_path = getenv("LISA_KTRACE");
+    if (ktrace_path && !kmap_path) {
+        fprintf(stderr, "LISA_KTRACE needs LISA_KMAP=<segments.map>\n");
+        return 1;
+    }
+    kt_loader_trace = getenv("LISA_LDRTRACE") != NULL;
+    if (kt_loader_trace && !kmap_path) {
+        m68k_trace_insn_hook = kt_insn;
+        m68k_trace_exception_hook = kt_exception;
+    }
+    if (kmap_path) {
+        if (!kt_load(kmap_path)) return 1;
+        kt_keep_all = getenv("LISA_KTRACE_ALL") != NULL;
+        kt_args_list = getenv("LISA_KARGS");
+        m68k_trace_insn_hook = kt_insn;
+        m68k_trace_exception_hook = kt_exception;
+    }
+
     if (headless) {
         lisa_reset(&lisa);
         /* LISA_KEYS="<frame>:<lisa keycode hex>,..." presses each key at
@@ -310,6 +496,11 @@ int main(int argc, char *argv[]) {
                 return 1;
             }
             fclose(kf);
+        }
+        if (kmap_path) {
+            printf("\n  PC is ");
+            kt_describe(stdout, lisa.cpu.pc & 0xFFFFFF);
+            if (ktrace_path && !kt_save(ktrace_path)) return 1;
         }
         printf("\n  regs:");
         for (int i = 0; i < 8; i++) printf(" D%d=%08X", i, lisa.cpu.d[i]);

@@ -30,6 +30,15 @@ typedef enum {
     LSYM_EXTERN,     /* External reference (imported) */
 } link_sym_type_t;
 
+/* One contiguous range of a module's code, placed as a unit. */
+typedef struct link_piece {
+    uint32_t start, end;     /* module offsets, end exclusive */
+    char seg[16];            /* segment name ("" = blank segment) */
+    int seg_idx;             /* index into linker_t.out_segs once linked */
+    uint32_t addr;           /* offset within its segment's code */
+    bool live;
+} link_piece_t;
+
 /* Symbol in the linker's global table */
 typedef struct {
     char name[64];
@@ -76,6 +85,14 @@ typedef struct {
     /* Assigned base address after layout */
     uint32_t base_addr;
     int segment;             /* Which segment this belongs to */
+
+    /* Segmented link: the module's code as contiguous pieces, one per
+     * top-level routine (Pascal) or .SEG range (assembly). Set with
+     * linker_set_module_pieces(); the gaps become blank-segment pieces. */
+    struct link_piece *pieces;
+    int num_pieces;
+    /* Offset of the PROGRAM's entry point within the module, or -1. */
+    int32_t program_entry_off;
 } link_module_t;
 
 /* Segment descriptor */
@@ -116,6 +133,22 @@ typedef struct {
     /* Position-independent link: offset of the main program's entry. */
     uint32_t program_entry;
 
+    /* Segmented link (needs position_independent): place code by segment
+     * name, join segments through a jump table addressed off A5, the way
+     * Apple's linker builds system.os. `segment_order` is a NULL-terminated
+     * list of segment names in output order; a name not on it is an error. */
+    bool segmented;
+    const char *const *segment_order;
+    struct {
+        char name[16];
+        uint8_t *code;
+        uint32_t size;
+    } out_segs[LINK_MAX_SEGMENTS];
+    int num_out_segs;
+    /* Jump table: entry 0 is the main program. */
+    struct { int seg; uint32_t offset; } *jt;
+    int num_jt;
+
     /* Error tracking */
     int num_errors;
     char errors[100][256];
@@ -133,6 +166,18 @@ bool linker_load_codegen(linker_t *lk, const char *name,
                          const uint8_t *code, uint32_t code_size,
                          const void *symbols, int num_symbols,
                          const void *relocs, int num_relocs);
+
+/* Segmented link: describe module `mod_idx` as code ranges by segment.
+ * Ranges must be ascending and non-overlapping; uncovered code goes to
+ * the blank segment. */
+bool linker_set_module_pieces(linker_t *lk, int mod_idx, const link_piece_t *pieces, int num_pieces);
+
+/* Segmented link: A5 offset of jump-table entry `index` in a program of
+ * `num_segments` segments (see LOADER.TEXT BUILD_SYSGLOBAL). */
+int32_t linker_jt_a5_offset(int num_segments, int index);
+
+/* Segmented link: write "seg:offset name" lines for every placed symbol. */
+bool linker_write_segment_map(linker_t *lk, const char *filename);
 
 /* Perform linking: resolve symbols and apply relocations */
 bool linker_link(linker_t *lk);

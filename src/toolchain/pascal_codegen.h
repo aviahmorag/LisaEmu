@@ -133,6 +133,11 @@ typedef struct {
     bool is_const;          /* CONST declaration — offset holds value, not address */
     char str_const[CODEGEN_MAX_STR_CONST + 1]; /* Apple ABI: value of a string CONST */
     bool is_str_const;
+    /* Apple ABI: a unit-level VAR. `var_unit` is the declaring unit's id
+     * (0 = not such a variable); `var_private` marks one declared in the
+     * IMPLEMENTATION part, invisible to other units. */
+    int var_unit;
+    bool var_private;
 } cg_symbol_t;
 
 /* Local scope for variables */
@@ -313,6 +318,17 @@ typedef struct {
     struct { char seg[16]; uint32_t start, end; } seg_extents[CODEGEN_MAX_SEG_EXTENTS];
     int num_seg_extents;
     char decl_segment[16];
+    /* Apple ABI: unit-level VARs are allocated downward from A5 in
+     * declaration order, unit after unit. `apple_global_top` is the
+     * target-wide count of bytes allocated so far (owned by the caller);
+     * `apple_unit_id` identifies this unit across its two compile passes. */
+    int *apple_global_top;
+    int apple_unit_id;
+    bool apple_decl_private;
+    /* Apple ABI: the PROGRAM is really entered (a kernel, not a driver):
+     * give it Apple's main-program preamble and record where it starts. */
+    bool apple_main_program;
+    int32_t program_entry;      /* code offset of the preamble, or -1 */
     /* Apple ABI: source of cg_scope_t.id. */
     int next_scope_id;
     /* Apple ABI: bytes of FOR limits and CASE selectors the current

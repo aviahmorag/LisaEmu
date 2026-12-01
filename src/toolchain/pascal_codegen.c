@@ -280,6 +280,17 @@ void codegen_set_apple_abi(codegen_t *cg) {
 static type_desc_t *apple_packed_elem(codegen_t *cg, type_desc_t *t) {
     if (cg->apple_abi && t && t->kind == TK_CHAR && t->size == 2)
         return find_type(cg, APPLE_PACKED_CHAR);
+    /* An unpacked 0..255 is a word; packed, it is one unsigned byte (the
+     * loader's smtent, `packed record origin: integer; access: -128..127;
+     * limit: 0..255 end`, is the 4 bytes PASCALDEFS' SMTESIZE shifts by). */
+    if (cg->apple_abi && t && t->kind == TK_SUBRANGE && t->size == 2 &&
+        t->range_low >= 0 && t->range_high <= 255) {
+        type_desc_t *byte = add_type(cg, "", TK_SUBRANGE, 1);
+        if (!byte) return t;
+        byte->range_low = t->range_low;
+        byte->range_high = t->range_high;
+        return byte;
+    }
     return t;
 }
 
@@ -605,7 +616,12 @@ static type_desc_t *resolve_type(codegen_t *cg, ast_node_t *node) {
                 if (str_len <= 0) apple_unsupported(cg, node->line, "string length constant", node->name);
                 if (str_len <= 0) str_len = 255;  /* Fallback to max string */
             }
-            type_desc_t *t = add_type(cg, "", TK_STRING, str_len + 1);
+            /* Apple's compiler gives a string an even size: SYSTEM.CDD holds
+             * TypeConnect = string[32] records of sizeof = 34 bytes, and the
+             * loader copies into such variables with word moves. */
+            int str_bytes = str_len + 1;
+            if (cg->apple_abi && (str_bytes & 1)) str_bytes++;
+            type_desc_t *t = add_type(cg, "", TK_STRING, str_bytes);
             t->max_length = str_len;
             return t;
         }
@@ -1288,24 +1304,33 @@ static void pop_scope(codegen_t *cg) {
 /* Find local variable and return its scope depth.
  * out_depth is set to the scope level where the variable was found
  * (0 = innermost/current, 1 = one level up, etc.) */
+/* Apple ABI: Lisa Pascal identifiers are significant to 8 characters
+ * (HDISK.TEXT declares left_sort_ptr and also writes left_sort_pointer). */
+static bool apple_same_ident(codegen_t *cg, const char *a, const char *b) {
+    return cg->apple_abi && strlen(a) >= 8 && strlen(b) >= 8 && ident_eq8(a, b);
+}
+
+/* The local `name` in scope `sc`: an exact match, else an 8-character one. */
+static cg_symbol_t *find_in_scope(codegen_t *cg, cg_scope_t *sc, const char *name) {
+    for (int i = 0; i < sc->num_locals; i++)
+        if (str_eq_nocase(sc->locals[i].name, name)) return &sc->locals[i];
+    for (int i = 0; i < sc->num_locals; i++)
+        if (apple_same_ident(cg, sc->locals[i].name, name)) return &sc->locals[i];
+    return NULL;
+}
+
 static cg_symbol_t *find_local(codegen_t *cg, const char *name) {
     for (int d = cg->scope_depth - 1; d >= 0; d--) {
-        cg_scope_t *sc = &cg->scopes[d];
-        for (int i = 0; i < sc->num_locals; i++) {
-            if (str_eq_nocase(sc->locals[i].name, name))
-                return &sc->locals[i];
-        }
+        cg_symbol_t *s = find_in_scope(cg, &cg->scopes[d], name);
+        if (s) return s;
     }
     return NULL;
 }
 
 static int find_local_depth(codegen_t *cg, const char *name) {
     for (int d = cg->scope_depth - 1; d >= 0; d--) {
-        cg_scope_t *sc = &cg->scopes[d];
-        for (int i = 0; i < sc->num_locals; i++) {
-            if (str_eq_nocase(sc->locals[i].name, name))
-                return (cg->scope_depth - 1) - d;  /* 0=current, 1=parent, etc. */
-        }
+        if (find_in_scope(cg, &cg->scopes[d], name))
+            return (cg->scope_depth - 1) - d;  /* 0=current, 1=parent, etc. */
     }
     return -1;
 }
@@ -1377,14 +1402,25 @@ static cg_symbol_t *find_global(codegen_t *cg, const char *name) {
         if (str_eq_nocase(cg->globals[i].name, name))
             return &cg->globals[i];
     }
+    for (int i = 0; i < cg->num_globals; i++)
+        if (apple_same_ident(cg, cg->globals[i].name, name)) return &cg->globals[i];
     return NULL;
 }
 
 static cg_symbol_t *find_imported(codegen_t *cg, const char *name) {
     if (!cg->imported_globals) return NULL;
     for (int i = 0; i < cg->imported_globals_count; i++) {
-        if (str_eq_nocase(cg->imported_globals[i].name, name))
-            return &cg->imported_globals[i];
+        if (!str_eq_nocase(cg->imported_globals[i].name, name)) continue;
+        /* Apple ABI: another unit's IMPLEMENTATION variable is not visible. */
+        if (cg->imported_globals[i].var_private && cg->imported_globals[i].var_unit != cg->apple_unit_id)
+            continue;
+        return &cg->imported_globals[i];
+    }
+    for (int i = 0; i < cg->imported_globals_count; i++) {
+        cg_symbol_t *g = &cg->imported_globals[i];
+        if (!apple_same_ident(cg, g->name, name)) continue;
+        if (g->var_private && g->var_unit != cg->apple_unit_id) continue;
+        return g;
     }
     return NULL;
 }
@@ -3091,6 +3127,118 @@ static void gen_lvalue_addr(codegen_t *cg, ast_node_t *node) {
 }
 
 /* Generate code that leaves expression result in D0 */
+static void emit_jsr_symbol(codegen_t *cg, cg_proc_sig_t *sig, const char *name);
+static bool apple_operand_is_boolean(codegen_t *cg, ast_node_t *n);
+
+/* Apple ABI: 32-bit multiply, divide and remainder are calls to PASMATH
+ * (%I_MUL4, %I_DIV4, %I_MOD4), as in Apple's compiled code: both longs
+ * on the stack, left operand first, result left in their place. The
+ * routines are signed and save every register. Operands: D0 op D1. */
+static void apple_long_math(codegen_t *cg, const char *routine) {
+    emit16(cg, 0x2F00);                 /* MOVE.L D0,-(SP) */
+    emit16(cg, 0x2F01);                 /* MOVE.L D1,-(SP) */
+    emit_jsr_symbol(cg, NULL, routine);
+    emit16(cg, 0x201F);                 /* MOVE.L (SP)+,D0 */
+}
+
+static bool apple_op_is_compare(int op) {
+    return op == TOK_EQ || op == TOK_NE || op == TOK_LT || op == TOK_LE || op == TOK_GT || op == TOK_GE;
+}
+
+/* Apple ABI size: `D0 op constant` without loading the constant into a
+ * register. The left operand is already in D0. Returns false when the
+ * general path must be used; *cmp_done reports that only the flags of a
+ * comparison were produced (the caller still materializes the boolean). */
+static bool apple_binop_direct(codegen_t *cg, ast_node_t *node, bool use_long, bool *cmp_done) {
+    int op = node->op;
+    bool cmp = apple_op_is_compare(op);
+    if (!cmp && op != TOK_PLUS && op != TOK_MINUS) return false;
+    long c;
+    if (!apple_const_eval(cg, node->children[1], &c)) return false;
+    if (c < -32768 || c > 32767) return false;
+    if (op == TOK_MINUS) { c = -c; op = TOK_PLUS; }
+    if (cmp) {
+        if (c == 0) {
+            emit16(cg, use_long ? 0x4A80 : 0x4A40);             /* TST.L/W D0 */
+        } else if (!use_long) {
+            emit16(cg, 0x0C40); emit16(cg, (uint16_t)c);        /* CMPI.W #c,D0 */
+        } else if (c >= -128 && c <= 127) {
+            emit16(cg, (uint16_t)(0x7200 | (c & 0xFF)));        /* MOVEQ #c,D1 */
+            emit16(cg, 0xB081);                                 /* CMP.L D1,D0 */
+        } else {
+            emit16(cg, 0x0C80); emit32(cg, (uint32_t)c);        /* CMPI.L #c,D0 */
+        }
+        *cmp_done = true;
+        return true;
+    }
+    if (c == 0) return true;
+    if (c >= 1 && c <= 8) {
+        emit16(cg, (uint16_t)((use_long ? 0x5080 : 0x5040) | ((c & 7) << 9)));   /* ADDQ #c,D0 */
+    } else if (c >= -8 && c <= -1) {
+        emit16(cg, (uint16_t)((use_long ? 0x5180 : 0x5140) | ((-c & 7) << 9)));  /* SUBQ #-c,D0 */
+    } else if (!use_long) {
+        emit16(cg, 0x0640); emit16(cg, (uint16_t)c);            /* ADDI.W #c,D0 */
+    } else if (c >= -128 && c <= 127) {
+        emit16(cg, (uint16_t)(0x7200 | (c & 0xFF)));            /* MOVEQ #c,D1 */
+        emit16(cg, 0xD081);                                     /* ADD.L D1,D0 */
+    } else {
+        emit16(cg, 0x0680); emit32(cg, (uint32_t)c);            /* ADDI.L #c,D0 */
+    }
+    return true;
+}
+
+/* Apple ABI size: the right operand was just loaded by one
+ * `MOVE.x d16(A6|A5),D0` of the operation's own width. Take back that
+ * load and the `MOVE D0,D2` before it and operate on memory instead. */
+static bool apple_binop_from_memory(codegen_t *cg, int op, bool use_long,
+                                    uint32_t save_at, uint32_t rhs_at, bool *cmp_done) {
+    uint16_t base;
+    bool cmp = apple_op_is_compare(op);
+    if (cmp) base = 0xB040;
+    else if (op == TOK_PLUS) base = 0xD040;
+    else if (op == TOK_MINUS) base = 0x9040;
+    else if (op == TOK_AND) base = 0xC040;
+    else if (op == TOK_OR) base = 0x8040;
+    else return false;
+    if (rhs_at != save_at + 2) return false;
+    /* A word load may come with an EXT.L, which a word operation ignores. */
+    bool with_ext = !use_long && cg->code_size == rhs_at + 6 &&
+                    cg->code[rhs_at + 4] == 0x48 && cg->code[rhs_at + 5] == 0xC0;
+    if (cg->code_size != rhs_at + 4 && !with_ext) return false;
+    uint16_t load = (uint16_t)((cg->code[rhs_at] << 8) | cg->code[rhs_at + 1]);
+    uint16_t want = use_long ? 0x2028 : 0x3028;                 /* MOVE.L/W d16(An),D0 */
+    if (load != (want | 6) && load != (want | 5)) return false;
+    uint16_t disp = (uint16_t)((cg->code[rhs_at + 2] << 8) | cg->code[rhs_at + 3]);
+    cg->code_size = save_at;
+    cg->peep_read_end = 0;
+    cg->peep_adda_end = 0;
+    cg->peep_scc_end = 0;
+    emit16(cg, (uint16_t)((base + (use_long ? 0x0040 : 0)) | (load & 0x3F)));  /* op.W/L d16(An),D0 */
+    emit16(cg, disp);
+    if (cmp) *cmp_done = true;
+    return true;
+}
+
+/* Apple ABI: a record or array of at most 4 bytes passed by value travels
+ * on the stack itself, not behind a pointer (Apple's CHAIN_FORWARD reads
+ * `current.fwd_link` of its 4-byte `linkage` parameter at 8(A6) and pops 4
+ * bytes). Larger ones are passed by address. Returns false if `arg` is not
+ * such a parameter. */
+static bool apple_push_small_aggregate(codegen_t *cg, cg_proc_sig_t *sig, int i, ast_node_t *arg) {
+    if (!cg->apple_abi || !sig || i >= sig->num_params || sig->param_is_var[i]) return false;
+    /* The kind recorded when the signature was registered is the reliable
+     * one; the type itself is looked up again by name for its size. */
+    int kind = sig->param_type_kind[i];
+    if (kind != TK_RECORD && kind != TK_ARRAY) return false;
+    type_desc_t *pt = sig->param_type_name[i][0] ? find_type(cg, sig->param_type_name[i]) : sig->param_type[i];
+    if (!pt || (int)pt->kind != kind || pt->size > 4 || pt->size < 1) return false;
+    gen_lvalue_addr(cg, arg);
+    if (pt->size == 1) emit16(cg, 0x1F10);          /* MOVE.B (A0),-(SP) */
+    else if (pt->size == 2) emit16(cg, 0x3F10);     /* MOVE.W (A0),-(SP) */
+    else emit16(cg, 0x2F10);                        /* MOVE.L (A0),-(SP) */
+    return true;
+}
+
 static void gen_expression(codegen_t *cg, ast_node_t *node) {
     if (!node) return;
 
@@ -3392,6 +3540,9 @@ static void gen_expression(codegen_t *cg, ast_node_t *node) {
                  * Bitwise NOT for integer/longint operands (Pascal BIT operations). */
                 bool is_boolean = false;
                 ast_node_t *child = node->children[0];
+                /* Apple ABI: go by the operand's static type, so an array
+                 * element (`not done[i]`) or a p^ is negated logically too. */
+                if (cg->apple_abi && apple_operand_is_boolean(cg, child)) is_boolean = true;
                 if (child->type == AST_FUNC_CALL || child->type == AST_BINARY_OP)
                     is_boolean = true;  /* function results and comparisons are boolean */
                 if (child->type == AST_IDENT_EXPR) {
@@ -3575,6 +3726,12 @@ static void gen_expression(codegen_t *cg, ast_node_t *node) {
             if (use_long && expr_size(cg, node->children[0]) <= 2 &&
                 !rhs_has_wide_operand(cg, node->children[0]))
                 emit16(cg, 0x48C0);  /* EXT.L D0 */
+            /* Apple ABI: the comparison below already has its flags. */
+            bool cmp_done = false;
+            if (cg->apple_abi && apple_binop_direct(cg, node, use_long, &cmp_done)) {
+                if (!cmp_done) break;
+                goto apple_operands_done;
+            }
             /* Save left result for later.
              * If the right operand is complex (binary op, function call,
              * unary op), it will use D2 internally and clobber our saved
@@ -3587,16 +3744,23 @@ static void gen_expression(codegen_t *cg, ast_node_t *node) {
                 /* The left operand may wait in D2 only while the right
                  * one is computed without calls or nested operators. */
                 if (cg->apple_abi) rhs_complex = !apple_expr_keeps_d2(cg, rhs);
+                uint32_t save_at = cg->code_size;
                 if (rhs_complex) {
                     emit16(cg, 0x2F00);  /* MOVE.L D0,-(SP) — save left on stack */
                 } else {
                     emit16(cg, use_long ? 0x2400 : 0x3400);  /* MOVE.L/W D0,D2 */
                 }
+                uint32_t rhs_at = cg->code_size;
                 gen_expression(cg, rhs);
                 /* Same for right operand */
                 if (use_long && expr_size(cg, rhs) <= 2 &&
                     !rhs_has_wide_operand(cg, rhs))
                     emit16(cg, 0x48C0);  /* EXT.L D0 */
+                if (cg->apple_abi && !rhs_complex &&
+                    apple_binop_from_memory(cg, node->op, use_long, save_at, rhs_at, &cmp_done)) {
+                    if (!cmp_done) break;
+                    goto apple_operands_done;
+                }
                 /* D0 = right, restore left from D2 or stack */
                 emit16(cg, use_long ? 0x2200 : 0x3200);  /* MOVE.L/W D0,D1 (right → D1) */
                 if (rhs_complex) {
@@ -3606,6 +3770,7 @@ static void gen_expression(codegen_t *cg, ast_node_t *node) {
                 }
             }
 
+        apple_operands_done:
             switch (node->op) {
                 case TOK_PLUS:
                     emit16(cg, use_long ? 0xD081 : 0xD041);  /* ADD.L/W D1,D0 */
@@ -3614,7 +3779,9 @@ static void gen_expression(codegen_t *cg, ast_node_t *node) {
                     emit16(cg, use_long ? 0x9081 : 0x9041);  /* SUB.L/W D1,D0 */
                     break;
                 case TOK_STAR:
-                    if (use_long) {
+                    if (use_long && cg->apple_abi) {
+                        apple_long_math(cg, "%I_MUL4");
+                    } else if (use_long) {
                         /* 32-bit multiply: D0.L * D1.L → D0.L
                          * M68000 only has 16×16→32 MULU/MULS.
                          * Algorithm: result = A_lo*B_lo + (A_hi*B_lo + A_lo*B_hi)<<16
@@ -3637,7 +3804,9 @@ static void gen_expression(codegen_t *cg, ast_node_t *node) {
                     break;
                 case TOK_SLASH:
                 case TOK_DIV:
-                    if (use_long) {
+                    if (use_long && cg->apple_abi) {
+                        apple_long_math(cg, "%I_DIV4");
+                    } else if (use_long) {
                         /* 32-bit unsigned division: D0.L / D1.L → D0.L
                          * Uses binary long division (shift-and-subtract).
                          * D0=dividend → quotient, D2=remainder, D3=counter */
@@ -3661,7 +3830,9 @@ static void gen_expression(codegen_t *cg, ast_node_t *node) {
                     }
                     break;
                 case TOK_MOD:
-                    if (use_long) {
+                    if (use_long && cg->apple_abi) {
+                        apple_long_math(cg, "%I_MOD4");
+                    } else if (use_long) {
                         /* 32-bit unsigned modulo: D0.L mod D1.L → D0.L
                          * Same algorithm as division, result is remainder in D2 */
                         if (cg->apple_abi) emit16(cg, 0x2F03);  /* MOVE.L D3,-(SP) — callee-saved */
@@ -3711,7 +3882,7 @@ static void gen_expression(codegen_t *cg, ast_node_t *node) {
                  * longints can be widened (ord(a <> b) into a longint)
                  * without the left operand's high word leaking through. */
                 #define EMIT_CMP_SCC(scc) \
-                    emit16(cg, use_long ? 0xB081 : 0xB041); \
+                    if (!cmp_done) emit16(cg, use_long ? 0xB081 : 0xB041); \
                     emit16(cg, scc); \
                     emit16(cg, 0x4400); \
                     if (cg->apple_abi) { \
@@ -4221,7 +4392,9 @@ static void gen_expression(codegen_t *cg, ast_node_t *node) {
                         (pkind == TK_CHAR || pkind == TK_BOOLEAN ||
                          pkind == TK_ENUM || pkind == TK_BYTE ||
                          pkind == TK_SUBRANGE);
-                    if (is_var_arg || by_ref) {
+                    if (apple_push_small_aggregate(cg, sig, i, node->children[i])) {
+                        continue;
+                    } else if (is_var_arg || by_ref) {
                         gen_lvalue_addr(cg, node->children[i]);
                         emit16(cg, 0x2F08);  /* MOVE.L A0,-(SP) */
                     } else if (is_byte_param) {
@@ -4659,6 +4832,10 @@ static write_kind_t apple_write_kind(codegen_t *cg, ast_node_t *n) {
         case TK_STRING: return WK_STRING;
         default: return WK_UNKNOWN;
     }
+}
+
+static bool apple_operand_is_boolean(codegen_t *cg, ast_node_t *n) {
+    return apple_write_kind(cg, n) == WK_BOOL;
 }
 
 static void apple_gen_write(codegen_t *cg, ast_node_t *node, bool newline) {
@@ -5511,7 +5688,9 @@ static void gen_statement(codegen_t *cg, ast_node_t *node) {
                             (pkind == TK_CHAR || pkind == TK_BOOLEAN ||
                              pkind == TK_ENUM || pkind == TK_BYTE ||
                              pkind == TK_SUBRANGE);
-                        if (is_var_arg || by_ref) {
+                        if (apple_push_small_aggregate(cg, call_sig, a, node->children[a])) {
+                            continue;
+                        } else if (is_var_arg || by_ref) {
                             gen_lvalue_addr(cg, node->children[a]);
                             emit16(cg, 0x2F08);
                         } else if (is_byte_param) {
@@ -6211,6 +6390,50 @@ static void gen_statement(codegen_t *cg, ast_node_t *node) {
  * Declaration processing
  * ======================================================================== */
 
+/* Apple ABI: place a unit-level VAR. Apple's compiler allocates downward
+ * from A5 in declaration order; a one-byte variable takes the next byte,
+ * anything larger starts on an even address (PASCALDEFS records the
+ * resulting SYSGLOBAL offsets, e.g. Invoke_sched at -215 between
+ * b_syslocal_ptr at -214 and param_mem ending at -217). */
+static void apple_alloc_unit_var(codegen_t *cg, const char *name, type_desc_t *type, int sz, int line) {
+    if (sz <= 0) {
+        cg_error(cg, line, "variable '%s' has no size", name);
+        return;
+    }
+    if (find_global(cg, name)) {
+        cg_error(cg, line, "duplicate unit-level identifier '%s'", name);
+        return;
+    }
+    cg_symbol_t *s = add_global_sym(cg, name, type);
+    if (!s) {
+        cg_error(cg, line, "too many global symbols");
+        return;
+    }
+    s->var_unit = cg->apple_unit_id;
+    s->var_private = cg->apple_decl_private;
+    /* The first compile pass of this unit already placed it. */
+    for (int i = 0; i < cg->imported_globals_count; i++) {
+        cg_symbol_t *g = &cg->imported_globals[i];
+        if (g->var_unit == cg->apple_unit_id && str_eq_nocase(g->name, name)) {
+            s->offset = g->offset;
+            return;
+        }
+    }
+    if (!cg->apple_global_top || cg->apple_unit_id == 0) {
+        cg_error(cg, line, "no global data allocator for '%s'", name);
+        return;
+    }
+    int top = *cg->apple_global_top;
+    if (sz >= 2 && (top & 1)) top++;
+    top += sz;
+    if (top > 32768) {
+        cg_error(cg, line, "unit-level variables exceed 32K below A5 at '%s'", name);
+        return;
+    }
+    *cg->apple_global_top = top;
+    s->offset = -top;
+}
+
 static void process_var_decl(codegen_t *cg, ast_node_t *node, bool is_global) {
     type_desc_t *type = (node->num_children > 0) ? resolve_type(cg, node->children[0]) : find_type(cg, "integer");
     /* If type wasn't found, default to 4 bytes (longint/pointer).
@@ -6226,6 +6449,26 @@ static void process_var_decl(codegen_t *cg, ast_node_t *node, bool is_global) {
     /* Handle multiple names: "a,b,c" */
     char names[256];
     strncpy(names, node->name, sizeof(names) - 1);
+    names[sizeof(names) - 1] = '\0';
+    if (cg->apple_abi && strchr(names, ',')) {
+        /* Apple's compiler places the names of one declaration last name
+         * first: in its kernel, `himem,lomem : absptr` (parms.text) has
+         * lomem at -$CA and himem at -$CE of INITSYS's frame. The loader
+         * hands that block over byte for byte, so the order is ABI. */
+        char reversed[256];
+        size_t out = 0;
+        for (char *end = names + strlen(names); end > names;) {
+            char *start = end;
+            while (start > names && start[-1] != ',') start--;
+            size_t len = (size_t)(end - start);
+            if (out) reversed[out++] = ',';
+            memcpy(reversed + out, start, len);
+            out += len;
+            end = start > names ? start - 1 : names;
+        }
+        reversed[out] = '\0';
+        memcpy(names, reversed, out + 1);
+    }
     /* P39 structural: PASCALDEFS-pinned globals. When a Pascal VAR name
      * matches one of these names (case-insensitive), force its A5-relative
      * offset to the PASCALDEFS-hardcoded value. This retires a whole class
@@ -6283,7 +6526,9 @@ static void process_var_decl(codegen_t *cg, ast_node_t *node, bool is_global) {
     while (tok) {
         while (*tok == ' ') tok++;
         int sz = type_size(type);
-        if (is_global) {
+        if (is_global && cg->apple_abi) {
+            apple_alloc_unit_var(cg, tok, type, sz, node->line);
+        } else if (is_global) {
             /* Check if this global was already defined in a previously compiled
              * unit (imported). If so, reuse its offset to avoid double-allocation
              * of the shared A5-relative global data area. All OS kernel units share
@@ -7307,7 +7552,9 @@ static void gen_unit(codegen_t *cg, ast_node_t *unit) {
     for (int i = 0; i < unit->num_children; i++) {
         if (unit->children[i]->type == AST_IMPLEMENTATION) {
             ast_node_t *impl = unit->children[i];
+            cg->apple_decl_private = true;
             process_declarations(cg, impl, true);
+            cg->apple_decl_private = false;
 
             /* Count and log IMPLEMENTATION functions */
             int impl_funcs = 0;
@@ -7345,9 +7592,12 @@ static void gen_program(codegen_t *cg, ast_node_t *prog) {
     /* Emit a BRA.W forward to the main body — nested procs come first
      * but the entry point must be at offset 0 for the boot ROM.
      * BRA.W uses PC-relative displacement, no relocation needed. */
+    bool apple_main = cg->apple_abi && cg->apple_main_program;
     uint32_t bra_fixup = cg->code_size;
-    emit16(cg, 0x6000);  /* BRA.W */
-    emit16(cg, 0x0000);  /* Placeholder displacement — patched below */
+    if (!apple_main) {
+        emit16(cg, 0x6000);  /* BRA.W */
+        emit16(cg, 0x0000);  /* Placeholder displacement — patched below */
+    }
 
     /* Generate code for all procedures/functions */
     for (int i = 0; i < prog->num_children; i++) {
@@ -7371,19 +7621,41 @@ static void gen_program(codegen_t *cg, ast_node_t *prog) {
      * BRA.W: target = PC + displacement, where PC = BRA_addr + 2.
      * So displacement = body_offset - (bra_fixup + 2). */
     uint32_t body_offset = cg->code_size;
-    int16_t displacement = (int16_t)(body_offset - (bra_fixup + 2));
-    if (strcasestr(cg->current_file, "STARTUP")) {
-        fprintf(stderr, "STARTUP BRA.W: bra_fixup=%u body_offset=%u displacement=%d (0x%04X) target_odd=%d\n",
-                bra_fixup, body_offset, displacement, (uint16_t)displacement, body_offset & 1);
+    if (apple_main) {
+        /* The preamble %_INIT documents (source-osintpaslib) and Apple's
+         * kernel main program has: the loader enters here with the eight
+         * A5-link longs on the stack; LINK A5 makes them 0..28(A5). */
+        cg->program_entry = (int32_t)body_offset;
+        emit_jsr_symbol(cg, NULL, "%_BEGIN");
+        emit16(cg, 0x4E56); emit16(cg, 0);      /* LINK A6,#0 */
+        emit16(cg, 0x2C5F);                     /* MOVEA.L (SP)+,A6 */
+        emit16(cg, 0x4E55); emit16(cg, 0);      /* LINK A5,#0 */
+        emit16(cg, 0x9FED); emit16(cg, 0x0010); /* SUBA.L 16(A5),SP — unit globals */
+        emit_jsr_symbol(cg, NULL, "%_INIT");
+    } else {
+        int16_t displacement = (int16_t)(body_offset - (bra_fixup + 2));
+        if (strcasestr(cg->current_file, "STARTUP")) {
+            fprintf(stderr, "STARTUP BRA.W: bra_fixup=%u body_offset=%u displacement=%d (0x%04X) target_odd=%d\n",
+                    bra_fixup, body_offset, displacement, (uint16_t)displacement, body_offset & 1);
+        }
+        cg->code[bra_fixup + 2] = (displacement >> 8) & 0xFF;
+        cg->code[bra_fixup + 3] = displacement & 0xFF;
     }
-    cg->code[bra_fixup + 2] = (displacement >> 8) & 0xFF;
-    cg->code[bra_fixup + 3] = displacement & 0xFF;
 
     /* Generate the main body (BEGIN...END block) */
     for (int i = 0; i < prog->num_children; i++) {
         if (prog->children[i]->type == AST_BLOCK) {
             gen_statement(cg, prog->children[i]);
         }
+    }
+    if (apple_main) {
+        emit_jsr_symbol(cg, NULL, "%_TERM");
+        emit16(cg, 0x4E5D);                     /* UNLK A5 */
+        emit_jsr_symbol(cg, NULL, "%_END");
+        emit16(cg, 0x4E75);                     /* RTS */
+        emit16(cg, 0x4E5E);                     /* UNLK A6 */
+        emit16(cg, 0x4E75);                     /* RTS */
+        return;
     }
 
     /* RTS at end of program (if there was executable code) */
@@ -7398,6 +7670,7 @@ static void gen_program(codegen_t *cg, ast_node_t *prog) {
 
 void codegen_init(codegen_t *cg) {
     memset(cg, 0, sizeof(codegen_t));
+    cg->program_entry = -1;
     cg->proc_sigs = calloc(CODEGEN_MAX_PROC_SIGS, sizeof(cg_proc_sig_t));
     init_builtin_types(cg);
 }

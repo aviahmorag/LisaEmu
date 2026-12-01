@@ -124,6 +124,9 @@ static bool load_pascal(linker_t *lk, const char *name, const char *src) {
     codegen_t *cg = calloc(1, sizeof(codegen_t));
     codegen_init(cg);
     codegen_set_apple_abi(cg);
+    int global_top = 0;
+    cg->apple_global_top = &global_top;
+    cg->apple_unit_id = 1;
     strncpy(cg->current_file, name, sizeof(cg->current_file) - 1);
     codegen_generate(cg, ast);
     bool ok = cg->num_errors == 0;
@@ -140,13 +143,75 @@ static bool load_pascal(linker_t *lk, const char *name, const char *src) {
     return ok;
 }
 
+/* Stand-in for PASMATH's 32-bit helpers, same convention: both longs on
+ * the stack (left operand pushed first), result left in their place, every
+ * register preserved, signed with a truncating quotient. */
+static const char *RUNTIME_ASM =
+    "        .PROC   RUNTIME\n"
+    "        .DEF    %I_MUL4,%I_DIV4,%I_MOD4\n"
+    "%I_MUL4 MOVEM.L D0-D2,-(SP)\n"
+    "        MOVE.L  20(SP),D0\n"
+    "        MOVE.L  16(SP),D1\n"
+    "        MOVE.W  D0,D2\n"
+    "        MULU    D1,D2\n"
+    "        SWAP    D0\n"
+    "        MULU    D1,D0\n"
+    "        SWAP    D1\n"
+    "        MULU    22(SP),D1\n"
+    "        ADD.W   D1,D0\n"
+    "        SWAP    D0\n"
+    "        CLR.W   D0\n"
+    "        ADD.L   D2,D0\n"
+    "        MOVE.L  D0,20(SP)\n"
+    "        BRA.S   MATHRET\n"
+    "%I_DIV4 MOVEM.L D0-D2,-(SP)\n"
+    "        MOVE.L  20(SP),D0\n"
+    "        MOVE.L  16(SP),D1\n"
+    "        BSR.S   DIVMOD\n"
+    "        MOVE.L  D0,20(SP)\n"
+    "        BRA.S   MATHRET\n"
+    "%I_MOD4 MOVEM.L D0-D2,-(SP)\n"
+    "        MOVE.L  20(SP),D0\n"
+    "        MOVE.L  16(SP),D1\n"
+    "        BSR.S   DIVMOD\n"
+    "        MOVE.L  D2,20(SP)\n"
+    "MATHRET MOVEM.L (SP)+,D0-D2\n"
+    "        MOVE.L  (SP),4(SP)\n"
+    "        ADDQ.L  #4,SP\n"
+    "        RTS\n"
+    "DIVMOD  MOVEM.L D3-D5,-(SP)\n"
+    "        MOVE.L  D0,D4\n"
+    "        BPL.S   DM1\n"
+    "        NEG.L   D0\n"
+    "DM1     MOVE.L  D1,D5\n"
+    "        BPL.S   DM2\n"
+    "        NEG.L   D1\n"
+    "DM2     CLR.L   D2\n"
+    "        MOVEQ   #31,D3\n"
+    "DM3     ADD.L   D0,D0\n"
+    "        ADDX.L  D2,D2\n"
+    "        CMP.L   D1,D2\n"
+    "        BCS.S   DM4\n"
+    "        SUB.L   D1,D2\n"
+    "        ADDQ.L  #1,D0\n"
+    "DM4     DBRA    D3,DM3\n"
+    "        TST.L   D4\n"
+    "        BPL.S   DM5\n"
+    "        NEG.L   D2\n"
+    "DM5     EOR.L   D5,D4\n"
+    "        BPL.S   DM6\n"
+    "        NEG.L   D0\n"
+    "DM6     MOVEM.L (SP)+,D3-D5\n"
+    "        RTS\n"
+    "        .END\n";
+
 /* Harness (module 0) + Pascal unit, linked position-independent. */
 static linker_t *build(const char *harness, const char *pascal) {
     linker_t *lk = calloc(1, sizeof(linker_t));
     linker_init(lk);
     lk->position_independent = true;
     if (!load_asm(lk, "harness", harness, true) || !load_pascal(lk, "unit", pascal) ||
-        !linker_link(lk)) {
+        !load_asm(lk, "runtime", RUNTIME_ASM, true) || !linker_link(lk)) {
         CHECK(false, "build failed (%d link errors)", linker_get_error_count(lk));
         linker_free(lk);
         free(lk);
@@ -773,12 +838,20 @@ static bool code_has(const codegen_t *cg, const uint8_t *seq, size_t n) {
     return false;
 }
 
+/* compile_only: give a PROGRAM Apple's main-program preamble. */
+static bool compile_only_main_program = false;
+
 static codegen_t *compile_only(const char *src, parser_t *p) {
     parser_init(p, src, "unit");
     ast_node_t *ast = parser_parse(p);
     codegen_t *cg = calloc(1, sizeof(codegen_t));
     codegen_init(cg);
     codegen_set_apple_abi(cg);
+    static int global_top;
+    global_top = 0;
+    cg->apple_global_top = &global_top;
+    cg->apple_unit_id = 1;
+    cg->apple_main_program = compile_only_main_program;
     strncpy(cg->current_file, "unit", sizeof(cg->current_file) - 1);
     if (ast) codegen_generate(cg, ast);
     return cg;
@@ -1005,6 +1078,372 @@ static void test_write_encoding(void) {
     parser_free(&p);
 }
 
+/* ---- milestone 2: kernel-sized programs --------------------------------- */
+
+static const char *M2_PASCAL =
+    "unit t; interface\n"
+    "type flags = array[1..3] of boolean;\n"
+    "     pk = packed record a: integer; b: -128..127; c: 0..255 end;\n"
+    "     s32 = string[32];\n"
+    "     link = record fwd, bkwd: integer end;\n"
+    "function Fwd(current: link): longint;\n"
+    "function UseFwd(seed: integer): longint;\n"
+    "function LDiv(a, b: longint): longint;\n"
+    "function LMod(a, b: longint): longint;\n"
+    "function LMul(a, b: longint): longint;\n"
+    "function Ops(x, y: integer; l, m: longint): longint;\n"
+    "function NotElem(i: integer): integer;\n"
+    "function Sizes(which: integer): integer;\n"
+    "function LongName(start_value: integer): integer;\n"
+    "function ListGap: longint;\n"
+    "implementation\n"
+    "function Fwd; begin Fwd := current.fwd + 1000 end;\n"
+    "function UseFwd;\n"
+    "var l: link;\n"
+    "begin l.fwd := seed; l.bkwd := 99; UseFwd := Fwd(l) end;\n"
+    "function LDiv; begin LDiv := a div b end;\n"
+    "function LMod; begin LMod := a mod b end;\n"
+    "function LMul; begin LMul := a * b end;\n"
+    "function Ops;\n"
+    "var r: longint;\n"
+    "begin\n"
+    "  r := 0;\n"
+    "  if x + 5 = 12 then r := r + 1;\n"
+    "  if x - 300 < 0 then r := r + 2;\n"
+    "  if l + 100000 = 100007 then r := r + 4;\n"
+    "  if l > 1000 then r := r + 8;\n"
+    "  if x + y = 10 then r := r + 16;\n"
+    "  if l - m = 4 then r := r + 32;\n"
+    "  if x <= y then r := r + 64;\n"
+    "  if y <> 0 then r := r + 128;\n"
+    "  Ops := r\n"
+    "end;\n"
+    "function NotElem;\n"
+    "var done: flags;\n"
+    "begin\n"
+    "  done[1] := true; done[2] := false; done[3] := true;\n"
+    "  if not done[i] then NotElem := 1 else NotElem := 0\n"
+    "end;\n"
+    "function Sizes;\n"
+    "begin if which = 0 then Sizes := sizeof(pk) else Sizes := sizeof(s32) end;\n"
+    "function LongName;\n"
+    "var left_sort_ptr: integer;\n"
+    "begin left_sort_ptr := start_value; LongName := left_sort_pointer + 1 end;\n"
+    "function ListGap;\n"
+    "var himem, lomem: longint;\n"
+    "begin ListGap := ord4(@lomem) - ord4(@himem) end;\n"
+    "end.\n";
+
+static const char *M2_HARNESS =
+    "        .PROC   HARNESS\n"
+    "        .REF    LDIV,LMOD,LMUL,OPS,NOTELEM,SIZES,LONGNAME,LISTGAP,FWD,USEFWD\n"
+    /* A 4-byte record by value is the record itself on the stack, as Apple's callers push it. */
+    "        CLR.L   -(SP)\n"
+    "        MOVE.L  #$00050063,-(SP)\n"
+    "        JSR     FWD\n"
+    "        MOVE.L  (SP)+,$7024\n"
+    "        CLR.L   -(SP)\n"
+    "        MOVE.W  #7,-(SP)\n"
+    "        JSR     USEFWD\n"
+    "        MOVE.L  (SP)+,$7028\n"
+    "        CLR.L   -(SP)\n"
+    "        MOVE.L  #-7,-(SP)\n"
+    "        MOVE.L  #2,-(SP)\n"
+    "        JSR     LDIV\n"
+    "        MOVE.L  (SP)+,$7000\n"
+    "        CLR.L   -(SP)\n"
+    "        MOVE.L  #-7,-(SP)\n"
+    "        MOVE.L  #2,-(SP)\n"
+    "        JSR     LMOD\n"
+    "        MOVE.L  (SP)+,$7004\n"
+    "        CLR.L   -(SP)\n"
+    "        MOVE.L  #100000,-(SP)\n"
+    "        MOVE.L  #-3,-(SP)\n"
+    "        JSR     LMUL\n"
+    "        MOVE.L  (SP)+,$7008\n"
+    "        CLR.L   -(SP)\n"
+    "        MOVE.W  #7,-(SP)\n"
+    "        MOVE.W  #3,-(SP)\n"
+    "        MOVE.L  #7,-(SP)\n"
+    "        MOVE.L  #3,-(SP)\n"
+    "        JSR     OPS\n"
+    "        MOVE.L  (SP)+,$700C\n"
+    "        CLR.W   -(SP)\n"
+    "        MOVE.W  #1,-(SP)\n"
+    "        JSR     NOTELEM\n"
+    "        MOVE.W  (SP)+,$7010\n"
+    "        CLR.W   -(SP)\n"
+    "        MOVE.W  #2,-(SP)\n"
+    "        JSR     NOTELEM\n"
+    "        MOVE.W  (SP)+,$7012\n"
+    "        CLR.W   -(SP)\n"
+    "        CLR.W   -(SP)\n"
+    "        JSR     SIZES\n"
+    "        MOVE.W  (SP)+,$7014\n"
+    "        CLR.W   -(SP)\n"
+    "        MOVE.W  #1,-(SP)\n"
+    "        JSR     SIZES\n"
+    "        MOVE.W  (SP)+,$7016\n"
+    "        CLR.W   -(SP)\n"
+    "        MOVE.W  #41,-(SP)\n"
+    "        JSR     LONGNAME\n"
+    "        MOVE.W  (SP)+,$7018\n"
+    "        CLR.L   -(SP)\n"
+    "        JSR     LISTGAP\n"
+    "        MOVE.L  (SP)+,$701C\n"
+    "        MOVE.L  SP,$7020\n"
+    "DONE    BRA.S   DONE\n"
+    "        .END\n";
+
+static void check_m2(uint32_t base) {
+    (void)base;
+    CHECK(r32(OUT) == (uint32_t)-3, "-7 div 2 = %d, want -3 (signed, truncating)", (int32_t)r32(OUT));
+    CHECK(r32(OUT + 4) == (uint32_t)-1, "-7 mod 2 = %d, want -1", (int32_t)r32(OUT + 4));
+    CHECK(r32(OUT + 8) == (uint32_t)-300000, "100000 * -3 = %d, want -300000", (int32_t)r32(OUT + 8));
+    CHECK(r32(OUT + 12) == 183, "operand forms: result %u, want 183", r32(OUT + 12));
+    CHECK(r16(OUT + 16) == 0, "not done[1] (true) must be false");
+    CHECK(r16(OUT + 18) == 1, "not done[2] (false) must be true");
+    CHECK(r16(OUT + 20) == 4, "sizeof(packed record integer, -128..127, 0..255) = %d, want 4", r16(OUT + 20));
+    CHECK(r16(OUT + 22) == 34, "sizeof(string[32]) = %d, want 34", r16(OUT + 22));
+    CHECK(r16(OUT + 24) == 42, "left_sort_pointer must name left_sort_ptr (8 significant characters)");
+    CHECK(r32(OUT + 28) == 4, "@lomem - @himem = %d, want 4: `himem, lomem` places the last name first",
+          (int32_t)r32(OUT + 28));
+    CHECK(r32(OUT + 32) == STACK, "stack not balanced (SP=$%X)", r32(OUT + 32));
+    CHECK(r32(OUT + 36) == 1005, "callee read a by-value 4-byte record as %d, want 1005", (int32_t)r32(OUT + 36));
+    CHECK(r32(OUT + 40) == 1007, "caller passed a by-value 4-byte record: got %d, want 1007", (int32_t)r32(OUT + 40));
+}
+
+static void test_kernel_codegen_semantics(void) {
+    printf("test_kernel_codegen_semantics\n");
+    linker_t *lk = build(M2_HARNESS, M2_PASCAL);
+    if (lk) run_both(lk, check_m2);
+}
+
+static void test_operand_encodings(void) {
+    printf("test_operand_encodings\n");
+    parser_t p;
+    codegen_t *cg = compile_only(
+        "unit t; interface implementation\n"
+        "function F(x, y: integer; l: longint): longint;\n"
+        "begin\n"
+        "  if x + 5 = y then F := l + 100 else F := l div 3\n"
+        "end;\n"
+        "end.\n", &p);
+    CHECK(cg->num_errors == 0, "%d codegen errors", cg->num_errors);
+    static const uint8_t addq[] = { 0x5A, 0x40 };                           /* ADDQ.W #5,D0 */
+    static const uint8_t moveq_add[] = { 0x72, 0x64, 0xD0, 0x81 };          /* MOVEQ #100,D1 ; ADD.L D1,D0 */
+    static const uint8_t div_call[] = { 0x2F, 0x00, 0x2F, 0x01, 0x4E, 0xBA };   /* push both ; JSR */
+    CHECK(code_has(cg, addq, sizeof(addq)), "x + 5 is not ADDQ.W #5,D0");
+    CHECK(code_has(cg, moveq_add, sizeof(moveq_add)), "l + 100 is not MOVEQ #100,D1 ; ADD.L D1,D0");
+    CHECK(code_has(cg, div_call, sizeof(div_call)), "l div 3 does not push both operands and call");
+    bool cmp_mem = false, has_div = false;
+    for (uint32_t i = 0; i + 4 <= cg->code_size; i += 2)                    /* CMP.W d16(A6),D0 */
+        if (cg->code[i] == 0xB0 && cg->code[i + 1] == 0x6E) cmp_mem = true;
+    for (int i = 0; i < cg->num_relocs; i++)
+        if (strcmp(cg->relocs[i].symbol, "%I_DIV4") == 0) has_div = true;
+    CHECK(cmp_mem, "`... = y` does not compare against y in memory");
+
+    CHECK(has_div, "longint div does not reference %%I_DIV4");
+    codegen_free(cg);
+    free(cg);
+    parser_free(&p);
+}
+
+static int global_offset(const codegen_t *cg, const char *name) {
+    for (int i = 0; i < cg->num_globals; i++)
+        if (strcasecmp(cg->globals[i].name, name) == 0) return cg->globals[i].offset;
+    return 1;
+}
+
+static void test_unit_variable_layout(void) {
+    printf("test_unit_variable_layout\n");
+    parser_t p;
+    /* The shape of SYSGLOBAL's first variables, whose offsets PASCALDEFS fixes. */
+    codegen_t *cg = compile_only(
+        "unit t; interface\n"
+        "var pool: longint;\n"
+        "    size: integer;\n"
+        "    ptrs: array[1..8] of longint;\n"
+        "    flag: boolean;\n"
+        "    big: array[1..33] of integer;\n"
+        "    ga, gb: integer;\n"
+        "implementation\n"
+        "var hidden: longint;\n"
+        "end.\n", &p);
+    CHECK(cg->num_errors == 0, "%d codegen errors", cg->num_errors);
+    CHECK(global_offset(cg, "pool") == -4, "pool at %d, want -4", global_offset(cg, "pool"));
+    CHECK(global_offset(cg, "size") == -6, "size at %d, want -6", global_offset(cg, "size"));
+    CHECK(global_offset(cg, "ptrs") == -38, "ptrs at %d, want -38", global_offset(cg, "ptrs"));
+    CHECK(global_offset(cg, "flag") == -39, "a one-byte variable takes the next byte: flag at %d, want -39",
+          global_offset(cg, "flag"));
+    CHECK(global_offset(cg, "big") == -106, "big at %d, want -106 (aligned after the byte)",
+          global_offset(cg, "big"));
+    CHECK(global_offset(cg, "gb") == -108 && global_offset(cg, "ga") == -110,
+          "ga, gb at %d, %d; want -110, -108 (last name first)", global_offset(cg, "ga"), global_offset(cg, "gb"));
+    CHECK(global_offset(cg, "hidden") == -114, "hidden at %d, want -114", global_offset(cg, "hidden"));
+    bool private_ok = false;
+    for (int i = 0; i < cg->num_globals; i++)
+        if (strcasecmp(cg->globals[i].name, "hidden") == 0) private_ok = cg->globals[i].var_private;
+    CHECK(private_ok, "an IMPLEMENTATION variable must be private to its unit");
+    codegen_free(cg);
+    free(cg);
+    parser_free(&p);
+}
+
+static void test_main_program_preamble(void) {
+    printf("test_main_program_preamble\n");
+    parser_t p;
+    compile_only_main_program = true;
+    codegen_t *cg = compile_only(
+        "program t;\n"
+        "procedure Work; begin end;\n"
+        "begin Work end.\n", &p);
+    compile_only_main_program = false;
+    CHECK(cg->num_errors == 0, "%d codegen errors", cg->num_errors);
+    CHECK(cg->program_entry >= 0, "no program entry recorded");
+    if (cg->program_entry >= 0) {
+        const uint8_t *e = cg->code + cg->program_entry;
+        /* JSR %_BEGIN ; LINK A6,#0 ; MOVEA.L (SP)+,A6 ; LINK A5,#0 ; SUBA.L 16(A5),SP ; JSR %_INIT */
+        static const uint8_t body[] = { 0x4E, 0x56, 0x00, 0x00, 0x2C, 0x5F, 0x4E, 0x55, 0x00, 0x00,
+                                        0x9F, 0xED, 0x00, 0x10, 0x4E, 0xBA };
+        CHECK(e[0] == 0x4E && e[1] == 0xBA && memcmp(e + 4, body, sizeof(body)) == 0,
+              "main program does not start with Apple's preamble");
+        /* ... JSR %_TERM ; UNLK A5 ; JSR %_END ; RTS ; UNLK A6 ; RTS */
+        const uint8_t *t = cg->code + cg->code_size - 16;
+        CHECK(t[0] == 0x4E && t[1] == 0xBA && t[4] == 0x4E && t[5] == 0x5D && t[6] == 0x4E && t[7] == 0xBA &&
+              t[10] == 0x4E && t[11] == 0x75 && t[12] == 0x4E && t[13] == 0x5E && t[14] == 0x4E && t[15] == 0x75,
+              "main program does not end with Apple's postamble");
+    }
+    const char *want[] = { "%_BEGIN", "%_INIT", "%_TERM", "%_END" };
+    for (int w = 0; w < 4; w++) {
+        bool found = false;
+        for (int i = 0; i < cg->num_relocs; i++)
+            if (strcmp(cg->relocs[i].symbol, want[w]) == 0) found = true;
+        CHECK(found, "main program does not call %s", want[w]);
+    }
+    codegen_free(cg);
+    free(cg);
+    parser_free(&p);
+}
+
+/* Two hand-built modules: a main program in the blank segment and a routine in segment "two". */
+static linker_t *segmented_fixture(uint16_t far_opcode, const char *far_segment) {
+    static const char *const order[] = { "", "two", NULL };
+    linker_t *lk = calloc(1, sizeof(linker_t));
+    linker_init(lk);
+    lk->position_independent = true;
+    lk->segmented = true;
+    lk->segment_order = order;
+    uint8_t main_code[20] = { 0x4E, 0xBA, 0, 0,                 /* 0: JSR FAR */
+                              0x4E, 0xBA, 0, 0,                 /* 4: JSR NEAR */
+                              (uint8_t)(far_opcode >> 8), (uint8_t)far_opcode, 0, 0,   /* 8: <op> FAR */
+                              0x4E, 0x75,                       /* 12: RTS */
+                              0x4E, 0x75,                       /* 14: NEAR */
+                              0x4E, 0x71, 0x4E, 0x75 };         /* 16: DEAD */
+    cg_symbol_t main_syms[2];
+    memset(main_syms, 0, sizeof(main_syms));
+    strcpy(main_syms[0].name, "NEAR"); main_syms[0].offset = 14;
+    strcpy(main_syms[1].name, "DEAD"); main_syms[1].offset = 16;
+    cg_reloc_t main_rels[3];
+    memset(main_rels, 0, sizeof(main_rels));
+    strcpy(main_rels[0].symbol, "FAR");  main_rels[0].offset = 2;
+    strcpy(main_rels[1].symbol, "NEAR"); main_rels[1].offset = 6;
+    strcpy(main_rels[2].symbol, "FAR");  main_rels[2].offset = 10;
+    for (int i = 0; i < 3; i++) { main_rels[i].size = 2; main_rels[i].pc_relative = true; }
+    uint8_t far_code[4] = { 0x4E, 0x71, 0x4E, 0x75 };
+    cg_symbol_t far_sym;
+    memset(&far_sym, 0, sizeof(far_sym));
+    strcpy(far_sym.name, "FAR");
+    link_piece_t main_pieces[3] = { { .start = 0, .end = 14 }, { .start = 14, .end = 16 }, { .start = 16, .end = 20 } };
+    link_piece_t far_piece = { .start = 0, .end = 4 };
+    snprintf(far_piece.seg, sizeof(far_piece.seg), "%s", far_segment);
+    bool ok = linker_load_codegen(lk, "main", main_code, sizeof(main_code), main_syms, 2, main_rels, 3) &&
+              linker_load_codegen(lk, "far", far_code, sizeof(far_code), &far_sym, 1, NULL, 0) &&
+              linker_set_module_pieces(lk, 0, main_pieces, 3) && linker_set_module_pieces(lk, 1, &far_piece, 1);
+    CHECK(ok, "segmented fixture did not load");
+    lk->modules[0]->is_program = true;
+    lk->modules[0]->program_entry_off = 0;
+    return lk;
+}
+
+static void test_segmented_link(void) {
+    printf("test_segmented_link\n");
+    linker_t *lk = segmented_fixture(0x41FA, "two");        /* LEA FAR,A0 */
+    bool ok = linker_link(lk);
+    CHECK(ok, "segmented link failed (%d errors)", linker_get_error_count(lk));
+    if (ok) {
+        const uint8_t *c = lk->out_segs[0].code;
+        int32_t jt1 = linker_jt_a5_offset(2, 1);
+        CHECK(lk->num_out_segs == 2 && lk->out_segs[0].size == 16 && lk->out_segs[1].size == 4,
+              "segments: %d of %u and %u bytes; want 2 of 16 (unreferenced routine dropped) and 4",
+              lk->num_out_segs, lk->out_segs[0].size, lk->out_segs[1].size);
+        CHECK(jt1 == 0x200 + 2 + 24 + 2 + 6, "jump-table entry 1 of a 2-segment program at %d(A5)", jt1);
+        CHECK(linker_jt_a5_offset(24, 201) == 0x7DA,
+              "Apple's 24-segment kernel calls entry 201 as JSR $7DA(A5); got $%X", linker_jt_a5_offset(24, 201));
+        CHECK(c[0] == 0x4E && c[1] == 0xAD && (c[2] << 8 | c[3]) == jt1,
+              "cross-segment call = %02X%02X %02X%02X, want JSR %d(A5)", c[0], c[1], c[2], c[3], jt1);
+        CHECK(c[4] == 0x4E && c[5] == 0xBA && (c[6] << 8 | c[7]) == 8,
+              "same-segment call = %02X%02X %02X%02X, want JSR 8(PC)", c[4], c[5], c[6], c[7]);
+        CHECK(c[8] == 0x41 && c[9] == 0xED && (c[10] << 8 | c[11]) == jt1,
+              "cross-segment address = %02X%02X %02X%02X, want LEA %d(A5),A0", c[8], c[9], c[10], c[11], jt1);
+        CHECK(lk->num_jt == 2 && lk->jt[0].seg == 0 && lk->jt[0].offset == 0 &&
+              lk->jt[1].seg == 1 && lk->jt[1].offset == 0,
+              "jump table must be {main program, FAR}; has %d entries", lk->num_jt);
+    }
+    linker_free(lk);
+    free(lk);
+
+    lk = segmented_fixture(0x303A, "two");                  /* MOVE.W FAR(PC),D0: data cannot cross */
+    CHECK(!linker_link(lk), "a data read from another segment must be a link error");
+    linker_free(lk);
+    free(lk);
+
+    lk = segmented_fixture(0x41FA, "nowhere");
+    CHECK(!linker_link(lk), "a segment missing from the segment order must be a link error");
+    linker_free(lk);
+    free(lk);
+}
+
+static void test_asm_apple_mode_fixes(void) {
+    printf("test_asm_apple_mode_fixes\n");
+    asm68k_t *as = assemble(
+        "        .PROC   A\n"
+        "        ANDI    #$DFFF,SR\n"        /* 0: 027C DFFF */
+        "        ORI.W   #$0700,SR\n"        /* 4: 007C 0700 */
+        "LOOP    SUBQ.W  #1,D0\n"            /* 8 */
+        "        BNE.S   LOOP\n"             /* 10: 66FC */
+        "        RTS\n"                      /* 12 */
+        "        .PROC   B\n"
+        "        NOP\n"                      /* 14 */
+        "LOOP    SUBQ.W  #1,D1\n"            /* 16 */
+        "        BNE.S   LOOP\n"             /* 18: 66FC */
+        "        RTS\n"
+        "        .END\n", true);
+    CHECK(word_at(as, 0) == 0x027C && word_at(as, 2) == 0xDFFF, "ANDI #$DFFF,SR = %04X %04X, want 027C DFFF",
+          word_at(as, 0), word_at(as, 2));
+    CHECK(word_at(as, 4) == 0x007C && word_at(as, 6) == 0x0700, "ORI #$0700,SR = %04X %04X, want 007C 0700",
+          word_at(as, 4), word_at(as, 6));
+    CHECK(word_at(as, 10) == 0x66FC, "BNE.S LOOP in the first .PROC = %04X, want 66FC (its own LOOP)", word_at(as, 10));
+    CHECK(word_at(as, 18) == 0x66FC, "BNE.S LOOP in the second .PROC = %04X, want 66FC (its own LOOP)", word_at(as, 18));
+    asm68k_free(as);
+    free(as);
+
+    as = calloc(1, sizeof(asm68k_t));
+    asm68k_init(as);
+    as->pc_relative_refs = true;
+    bool ok = asm68k_assemble_string(as,
+        "        .SEG    'one'\n"
+        "        .PROC   A\n"
+        "        BSR     HELPER\n"
+        "        RTS\n"
+        "        .SEG    'two'\n"
+        "HELPER  RTS\n"
+        "        .END\n", "asm");
+    CHECK(!ok, "a branch into another .SEG must be an assembly error");
+    asm68k_free(as);
+    free(as);
+}
+
 int main(void) {
     test_calling_convention();
     test_records_and_expressions();
@@ -1017,6 +1456,12 @@ int main(void) {
     test_asm_short_branch_out_of_range();
     test_asm_pc_relative_references();
     test_pic_link_drops_unreferenced_and_rejects_absolute();
+    test_kernel_codegen_semantics();
+    test_operand_encodings();
+    test_unit_variable_layout();
+    test_main_program_preamble();
+    test_segmented_link();
+    test_asm_apple_mode_fixes();
     if (failures) {
         printf("%d failure(s)\n", failures);
         return 1;

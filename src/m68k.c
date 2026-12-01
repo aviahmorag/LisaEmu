@@ -584,6 +584,9 @@ int m68k_exception_histogram[256] = {0};
  * bucket by (D7 & 0xFF) since routines are indexed 0..~128 in word stride. */
 int m68k_trap5_selector_histogram[256] = {0};
 
+void (*m68k_trace_insn_hook)(m68k_t *cpu) = NULL;
+void (*m68k_trace_exception_hook)(m68k_t *cpu, int vector) = NULL;
+
 static void take_exception(m68k_t *cpu, int vector) {
     g_exception_taken = true;
     /* The tracing below peeks at memory; only the frame pushes are bus cycles. */
@@ -615,6 +618,8 @@ static void take_exception(m68k_t *cpu, int vector) {
                 vector, cpu->pc, cpu->sr, cpu->a[7], cpu->usp, handler);
         }
     }
+
+    if (m68k_trace_exception_hook) m68k_trace_exception_hook(cpu, vector);
 
     /* Count all exceptions by type */
     if (vector < 256) exception_histogram[vector]++;
@@ -3087,6 +3092,7 @@ static void execute_loop(m68k_t *cpu, int target_cycles) {
             }
         }
         pc_ring[pc_ring_idx++ & 255] = cpu->pc;
+        if (m68k_trace_insn_hook) m68k_trace_insn_hook(cpu);
         g_last_cpu_pc = cpu->pc;
 
         /* P125 probe: at MAKE_SYSDATASEG entry and exit, and CHK_LDSN_FREE's

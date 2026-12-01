@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <ctype.h>
 #include <stdarg.h>
 
@@ -361,6 +362,7 @@ bool linker_load_obj(linker_t *lk, const char *filename) {
     /* Allocate module */
     link_module_t *mod = calloc(1, sizeof(link_module_t));
     if (!mod) { fclose(f); return false; }
+    mod->program_entry_off = -1;
     strncpy(mod->filename, filename, sizeof(mod->filename) - 1);
 
     /* Extract module name from filename */
@@ -448,6 +450,7 @@ bool linker_load_codegen(linker_t *lk, const char *name,
                          const void *rel_data, int num_relocs) {
     link_module_t *mod = calloc(1, sizeof(link_module_t));
     if (!mod) return false;
+    mod->program_entry_off = -1;
 
     mod->is_kernel = true;  /* Default: include in output. Caller can override. */
     strncpy(mod->name, name, sizeof(mod->name) - 1);
@@ -648,12 +651,336 @@ static bool linker_link_pic(linker_t *lk) {
     return true;
 }
 
+/* ========================================================================
+ * Segmented position-independent link (Apple's system.os layout)
+ * ======================================================================== */
+
+bool linker_set_module_pieces(linker_t *lk, int mod_idx, const link_piece_t *pieces, int num_pieces) {
+    if (mod_idx < 0 || mod_idx >= lk->num_modules) {
+        link_error(lk, "linker_set_module_pieces: no module %d", mod_idx);
+        return false;
+    }
+    link_module_t *mod = lk->modules[mod_idx];
+    /* Worst case: a blank gap before every range and one after the last. */
+    link_piece_t *out = calloc((size_t)num_pieces * 2 + 1, sizeof(link_piece_t));
+    if (!out) { link_error(lk, "out of memory"); return false; }
+    int n = 0;
+    uint32_t at = 0;
+    for (int i = 0; i < num_pieces; i++) {
+        if (pieces[i].start < at || pieces[i].end < pieces[i].start || pieces[i].end > mod->code_size ||
+            (pieces[i].start & 1)) {
+            link_error(lk, "%s: bad code range $%X-$%X", mod->name, pieces[i].start, pieces[i].end);
+            free(out);
+            return false;
+        }
+        if (pieces[i].start > at) {
+            out[n].start = at;
+            out[n].end = pieces[i].start;
+            n++;
+        }
+        if (pieces[i].end > pieces[i].start) out[n++] = pieces[i];
+        at = pieces[i].end;
+    }
+    if (at < mod->code_size) {
+        out[n].start = at;
+        out[n].end = mod->code_size;
+        n++;
+    }
+    free(mod->pieces);
+    mod->pieces = out;
+    mod->num_pieces = n;
+    return true;
+}
+
+int32_t linker_jt_a5_offset(int num_segments, int index) {
+    /* 32 bytes of A5 links + $1E0 of intrinsic pointers, then the table:
+     * segment count, 12 bytes per segment, descriptor count, 6 per entry. */
+    return 0x200 + 2 + 12 * num_segments + 2 + 6 * index;
+}
+
+static link_piece_t *piece_at(link_module_t *mod, uint32_t offset) {
+    for (int i = 0; i < mod->num_pieces; i++)
+        if (offset >= mod->pieces[i].start && offset < mod->pieces[i].end) return &mod->pieces[i];
+    return NULL;
+}
+
+/* The piece a relocation's target symbol lives in. */
+static link_piece_t *seg_reloc_target(linker_t *lk, link_module_t *from, int r,
+                                      link_module_t **def_mod, uint32_t *def_off) {
+    const char *name = from->relocs[r].symbol;
+    int sym_idx;
+    int def = pic_defining_module(lk, name, &sym_idx);
+    if (def < 0) {
+        link_error(lk, "%s+$%X: unresolved external '%s'", from->name, from->relocs[r].offset, name);
+        return NULL;
+    }
+    link_module_t *mod = lk->modules[def];
+    /* Symbol values are still module offsets until the layout is final. */
+    uint32_t off = (uint32_t)lk->symbols[sym_idx].value;
+    link_piece_t *p = piece_at(mod, off);
+    if (!p) {
+        link_error(lk, "%s+$%X: '%s' (%s+$%X) is outside the module's code",
+                   from->name, from->relocs[r].offset, name, mod->name, off);
+        return NULL;
+    }
+    *def_mod = mod;
+    *def_off = off;
+    return p;
+}
+
+static int seg_jt_entry(linker_t *lk, int seg, uint32_t offset, int *capacity) {
+    for (int i = 0; i < lk->num_jt; i++)
+        if (lk->jt[i].seg == seg && lk->jt[i].offset == offset) return i;
+    if (lk->num_jt >= *capacity) {
+        int cap = *capacity ? *capacity * 2 : 256;
+        void *grown = realloc(lk->jt, (size_t)cap * sizeof(lk->jt[0]));
+        if (!grown) { link_error(lk, "out of memory"); return -1; }
+        lk->jt = grown;
+        *capacity = cap;
+    }
+    lk->jt[lk->num_jt].seg = seg;
+    lk->jt[lk->num_jt].offset = offset;
+    return lk->num_jt++;
+}
+
+static bool linker_link_segmented(linker_t *lk) {
+    if (!lk->segment_order) {
+        link_error(lk, "segmented link without a segment order");
+        return false;
+    }
+    int program = -1;
+    for (int i = 0; i < lk->num_modules; i++) {
+        link_module_t *mod = lk->modules[i];
+        if (!mod->pieces) {
+            link_error(lk, "%s: no segment ranges for a segmented link", mod->name);
+            return false;
+        }
+        if (!mod->is_program) continue;
+        if (program >= 0) link_error(lk, "more than one main program");
+        program = i;
+    }
+    if (program < 0) link_error(lk, "no main program (PROGRAM module) to link");
+    else if (lk->modules[program]->program_entry_off < 0)
+        link_error(lk, "%s: main program has no entry point", lk->modules[program]->name);
+    if (lk->num_errors > 0) return false;
+
+    /* Liveness by piece, as Apple's linker drops unreferenced routines. */
+    link_piece_t **work = NULL;
+    link_module_t **work_mod = NULL;
+    int nwork = 0, work_cap = 0;
+#define SEG_PUSH(m, p) do { \
+        if (!(p)->live) { \
+            (p)->live = true; \
+            if (nwork >= work_cap) { \
+                work_cap = work_cap ? work_cap * 2 : 1024; \
+                work = realloc(work, (size_t)work_cap * sizeof(*work)); \
+                work_mod = realloc(work_mod, (size_t)work_cap * sizeof(*work_mod)); \
+                if (!work || !work_mod) { link_error(lk, "out of memory"); return false; } \
+            } \
+            work[nwork] = (p); work_mod[nwork] = (m); nwork++; \
+        } \
+    } while (0)
+
+    link_module_t *pm = lk->modules[program];
+    link_piece_t *entry_piece = piece_at(pm, (uint32_t)pm->program_entry_off);
+    if (!entry_piece) {
+        link_error(lk, "%s: main program entry is outside the module's code", pm->name);
+        return false;
+    }
+    SEG_PUSH(pm, entry_piece);
+    while (nwork > 0) {
+        nwork--;
+        link_piece_t *p = work[nwork];
+        link_module_t *mod = work_mod[nwork];
+        for (int r = 0; r < mod->num_relocs; r++) {
+            uint32_t off = mod->relocs[r].offset;
+            if (off < p->start || off >= p->end) continue;
+            if (!mod->relocs[r].pc_relative) {
+                link_error(lk, "%s+$%X: absolute reference to '%s' in a position-independent link",
+                           mod->name, off, mod->relocs[r].symbol);
+                continue;
+            }
+            link_module_t *dm;
+            uint32_t doff;
+            link_piece_t *t = seg_reloc_target(lk, mod, r, &dm, &doff);
+            if (t) SEG_PUSH(dm, t);
+        }
+    }
+#undef SEG_PUSH
+    free(work);
+    free(work_mod);
+    if (lk->num_errors > 0) return false;
+
+    /* Segments in the given order; empty ones are left out. */
+    lk->num_out_segs = 0;
+    for (int o = 0; lk->segment_order[o]; o++) {
+        if (lk->num_out_segs >= LINK_MAX_SEGMENTS) { link_error(lk, "too many segments"); return false; }
+        uint32_t size = 0;
+        bool used = false;
+        for (int m = 0; m < lk->num_modules; m++) {
+            link_module_t *mod = lk->modules[m];
+            for (int i = 0; i < mod->num_pieces; i++) {
+                link_piece_t *p = &mod->pieces[i];
+                if (!p->live || strcasecmp(p->seg, lk->segment_order[o]) != 0) continue;
+                p->seg_idx = lk->num_out_segs;
+                p->addr = size;
+                size += (p->end - p->start + 1) & ~1u;
+                used = true;
+            }
+        }
+        if (!used) continue;
+        snprintf(lk->out_segs[lk->num_out_segs].name, sizeof(lk->out_segs[0].name), "%s", lk->segment_order[o]);
+        lk->out_segs[lk->num_out_segs].size = size;
+        lk->out_segs[lk->num_out_segs].code = calloc(1, size ? size : 1);
+        if (!lk->out_segs[lk->num_out_segs].code) { link_error(lk, "out of memory"); return false; }
+        lk->num_out_segs++;
+    }
+    for (int m = 0; m < lk->num_modules; m++) {
+        link_module_t *mod = lk->modules[m];
+        bool any = false;
+        for (int i = 0; i < mod->num_pieces; i++) {
+            link_piece_t *p = &mod->pieces[i];
+            if (!p->live) continue;
+            any = true;
+            bool known = false;
+            for (int o = 0; lk->segment_order[o]; o++)
+                if (strcasecmp(p->seg, lk->segment_order[o]) == 0) known = true;
+            if (!known)
+                link_error(lk, "%s+$%X: segment '%s' is not in the target's segment order",
+                           mod->name, p->start, p->seg);
+        }
+        mod->is_kernel = any;
+    }
+    if (lk->num_errors > 0) return false;
+
+    /* Entry 0 of the jump table is the main program. */
+    int jt_cap = 0;
+    lk->num_jt = 0;
+    if (seg_jt_entry(lk, entry_piece->seg_idx,
+                     entry_piece->addr + ((uint32_t)pm->program_entry_off - entry_piece->start), &jt_cap) != 0)
+        return false;
+
+    int out_of_range = 0;
+    for (int m = 0; m < lk->num_modules; m++) {
+        link_module_t *mod = lk->modules[m];
+        for (int r = 0; r < mod->num_relocs; r++) {
+            uint32_t off = mod->relocs[r].offset;
+            link_piece_t *p = piece_at(mod, off);
+            if (!p || !p->live) continue;
+            if (mod->relocs[r].size != 2 || off < 2 || off + 2 > p->end) {
+                link_error(lk, "%s+$%X: PC-relative reference to '%s' must be a 16-bit field inside the routine",
+                           mod->name, off, mod->relocs[r].symbol);
+                continue;
+            }
+            link_module_t *dm;
+            uint32_t doff;
+            link_piece_t *t = seg_reloc_target(lk, mod, r, &dm, &doff);
+            if (!t) continue;
+            uint32_t target = t->addr + (doff - t->start);
+            int32_t disp;
+            if (t->seg_idx == p->seg_idx) {
+                disp = (int32_t)target - (int32_t)(p->addr + (off - p->start));
+                if (disp < -32768 || disp > 32767) {
+                    if (out_of_range++ < 5)
+                        fprintf(stderr, "linker: %s+$%X: '%s' is %d bytes away in segment '%s', out of 16-bit PC-relative range\n",
+                                mod->name, off, mod->relocs[r].symbol, disp, lk->out_segs[p->seg_idx].name);
+                    continue;
+                }
+            } else {
+                /* Another segment: go through the jump table at d16(A5).
+                 * Only a call, a jump or taking an address can; a data
+                 * read through a jump-table slot would be meaningless. */
+                uint16_t op = (uint16_t)((mod->code[off - 2] << 8) | mod->code[off - 1]);
+                bool ok = op == 0x4EBA || op == 0x4EFA || op == 0x487A || (op & 0xF1FF) == 0x41FA;
+                if (!ok) {
+                    link_error(lk, "%s+$%X: opcode $%04X cannot reach '%s' in segment '%s' from segment '%s'",
+                               mod->name, off, op, mod->relocs[r].symbol,
+                               lk->out_segs[t->seg_idx].name, lk->out_segs[p->seg_idx].name);
+                    continue;
+                }
+                int k = seg_jt_entry(lk, t->seg_idx, target, &jt_cap);
+                if (k < 0) continue;
+                disp = linker_jt_a5_offset(lk->num_out_segs, k);
+                if (disp > 32767) {
+                    link_error(lk, "jump table too large for 16-bit A5 offsets");
+                    continue;
+                }
+                op = (uint16_t)((op & ~0x3Fu) | 0x2D);          /* d16(PC) -> d16(A5) */
+                mod->code[off - 2] = (uint8_t)(op >> 8);
+                mod->code[off - 1] = (uint8_t)op;
+            }
+            mod->code[off]     = (uint8_t)((disp >> 8) & 0xFF);
+            mod->code[off + 1] = (uint8_t)(disp & 0xFF);
+        }
+    }
+    if (out_of_range > 0)
+        link_error(lk, "%d references are out of 16-bit PC-relative range within their segment", out_of_range);
+    if (lk->num_errors > 0) return false;
+
+    uint32_t live_bytes = 0, dead_bytes = 0;
+    for (int m = 0; m < lk->num_modules; m++) {
+        link_module_t *mod = lk->modules[m];
+        for (int i = 0; i < mod->num_pieces; i++) {
+            link_piece_t *p = &mod->pieces[i];
+            if (!p->live) { dead_bytes += p->end - p->start; continue; }
+            live_bytes += p->end - p->start;
+            memcpy(lk->out_segs[p->seg_idx].code + p->addr, mod->code + p->start, p->end - p->start);
+        }
+    }
+
+    /* Symbols: value becomes the offset within the symbol's segment. */
+    for (int i = 0; i < lk->num_symbols; i++) {
+        link_symbol_t *sym = &lk->symbols[i];
+        if (sym->type != LSYM_ENTRY || sym->is_const || sym->module_idx < 0 ||
+            sym->module_idx >= lk->num_modules)
+            continue;
+        link_piece_t *p = piece_at(lk->modules[sym->module_idx], (uint32_t)sym->value);
+        if (!p || !p->live) continue;
+        sym->value = (int32_t)(p->addr + ((uint32_t)sym->value - p->start));
+        sym->segment_idx = p->seg_idx;
+        sym->resolved = true;
+    }
+
+    fprintf(stderr, "=== SEGMENT MAP ===\n");
+    for (int i = 0; i < lk->num_out_segs; i++)
+        fprintf(stderr, "  %2d %-10s %6u bytes\n", i + 1,
+                lk->out_segs[i].name[0] ? lk->out_segs[i].name : "(blank)", lk->out_segs[i].size);
+    fprintf(stderr, "=== END SEGMENT MAP (%u bytes linked, %u bytes unreferenced, %d jump-table entries) ===\n",
+            live_bytes, dead_bytes, lk->num_jt);
+    return true;
+}
+
+bool linker_write_segment_map(linker_t *lk, const char *filename) {
+    FILE *f = fopen(filename, "w");
+    if (!f) { link_error(lk, "cannot create '%s'", filename); return false; }
+    for (int s = 0; s < lk->num_out_segs; s++) {
+        fprintf(f, "SEG %d %s %u\n", s + 1, lk->out_segs[s].name, lk->out_segs[s].size);
+        for (int i = 0; i < lk->num_symbols; i++) {
+            link_symbol_t *sym = &lk->symbols[i];
+            if (sym->type != LSYM_ENTRY || !sym->resolved || sym->is_const || sym->module_idx < 0 ||
+                sym->segment_idx != s)
+                continue;
+            fprintf(f, "%d %04X %s\n", s + 1, (uint32_t)sym->value, sym->name);
+        }
+    }
+    for (int i = 0; i < lk->num_jt; i++)
+        fprintf(f, "JT %d %d %04X\n", i, lk->jt[i].seg + 1, lk->jt[i].offset);
+    return fclose(f) == 0;
+}
+
 bool linker_link(linker_t *lk) {
     if (lk->num_modules == 0) {
         link_error(lk, "no modules to link");
         return false;
     }
 
+    if (lk->segmented) {
+        if (!lk->position_independent) {
+            link_error(lk, "a segmented link must be position-independent");
+            return false;
+        }
+        return linker_link_segmented(lk);
+    }
     if (lk->position_independent)
         return linker_link_pic(lk);
 
@@ -1286,9 +1613,12 @@ void linker_free(linker_t *lk) {
     for (int i = 0; i < lk->num_modules; i++) {
         if (lk->modules[i]) {
             free(lk->modules[i]->code);
+            free(lk->modules[i]->pieces);
             free(lk->modules[i]);
         }
     }
+    for (int i = 0; i < lk->num_out_segs; i++) free(lk->out_segs[i].code);
+    free(lk->jt);
     free(lk->output);
     memset(lk, 0, sizeof(linker_t));
 }

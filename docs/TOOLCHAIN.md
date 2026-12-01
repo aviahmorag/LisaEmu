@@ -187,22 +187,108 @@ Apple-ABI code generator emits:
   undefined symbol in `$IFC` is an error.
 - **Assembler.** A source operand that names a label of the same module is
   encoded `d16(PC)`, as Apple's assembler does.
+- **Identifier lists.** The names of one declaration are placed last name
+  first: `himem,lomem : absptr` puts lomem at the higher address (Apple's
+  INITSYS frame has lomem at -$CA and himem at -$CE). The loader hands its
+  parameter block to the kernel byte for byte, so this is ABI.
+- **Unit-level variables** go downward from A5 in declaration order, unit
+  after unit in USES order; a one-byte variable takes the next byte,
+  anything larger starts even. SYSGLOBAL comes out first, at exactly the
+  offsets PASCALDEFS.TEXT hard-codes; the build compares 31 equates and
+  fails on any disagreement. IMPLEMENTATION variables are private to
+  their unit.
+- **Sizes.** A string type has an even size (`sizeof(string[32])` = 34, the
+  record size in SYSTEM.CDD); a `0..255` field of a PACKED record or array
+  is one unsigned byte (the 4-byte `smtent`).
+- **Small aggregates by value.** A record or array of at most 4 bytes is
+  pushed itself (Apple's CHAIN_FORWARD reads its `linkage` at `8(A6)` and
+  pops 4 bytes); larger ones are passed by address.
+- **Long arithmetic.** `*`, `div`, `mod` on longints call PASMATH's
+  `%I_MUL4`, `%I_DIV4`, `%I_MOD4` (both operands on the stack, left first;
+  signed).
+- **Main program.** `JSR %_BEGIN; LINK A6,#0; MOVEA.L (SP)+,A6; LINK A5,#0;
+  SUBA.L 16(A5),SP; JSR %_INIT; ...; JSR %_TERM; UNLK A5; JSR %_END; RTS;
+  UNLK A6; RTS` (documented in source-osintpaslib, present in Apple's
+  kernel).
+- **Identifiers** are significant to 8 characters (`left_sort_pointer` is
+  `left_sort_ptr`).
+- **Assembler.** A label belongs to its `.PROC`/`.FUNC`: a name defined in
+  several (OSINTPASLIB's `I.LOOP`) resolves inside the referencing one.
+  `ANDI/ORI/EORI #n,SR` and `,CCR` are encoded as such. (Both only for
+  Apple-ABI targets; the legacy targets keep their old output.)
 
 Anything the code generator cannot express in this mode is a compile error.
 
-### Kernel in Apple ABI (`SYSTEM.OS.REAL`)
+### Segmented programs (`segment_order` targets)
 
-The kernel's 33 Pascal units and 15 assembly files compile in Apple ABI with
-no errors and every reference resolves. The target does not link yet: it is
-still laid out as one segment, and a `JSR d16(PC)` cannot span 350 KB. Apple's
-kernel is 24 segments joined by a jump table (`JSR d(A5)`); building that
-layout and writing it as a multi-segment object file is the next step. Until
-then the target is opt-in, because a failed Apple-ABI target aborts the build:
+Apple's `system.os` is 24 code segments joined by a jump table. The object
+file (extract Apple's with `scripts/lisafs.py`) and LOADER.TEXT
+(BUILD_SYSGLOBAL, LOADCODE, LOADSEG) give the layout the linker and
+`build_kernel_object` reproduce:
+
+- **File.** VersionCtrl ($99); Executable ($98: JTLaddr, JTSize, DataSize =
+  bytes of unit-level variables, the stack/heap sizes, then the segment
+  table {file offset of the CodeBlock, 0, size with header, MemLoc} and the
+  jump table of `JMP abs.L`); then per segment ModuleName ($80, "MainProg" +
+  8-character segment name), CodeBlock ($85) and EndBlock ($81). Segment 1,
+  the blank segment, also carries a $84 block.
+- **Memory.** Segment n is MMU segment 16+n (MemLoc = (16+n)*$20000). The
+  loader copies the CodeBlock header too, so code offset 0 runs at
+  MemLoc+8 (Apple's entry 0 is $220A7C: the main program at code offset
+  $A74). A name starting `kr` is kernel-resident, `ni` is not loaded at
+  boot, the rest are loaded low and swappable.
+- **Jump table.** The loader puts it in sysglobal at A5+$200 (32 bytes of
+  A5 links + $1E0 of intrinsic pointers): entry k is at
+  `$200 + 2 + 12*segments + 2 + 6*k` (A5). Apple's `JSR $7DA(A5)` is entry
+  201 of 24 segments. Entry 0 is the main program.
+- **Linking.** Code is placed per top-level routine (`{$S}`), per `.SEG`
+  range, or per assembly file's CHANGESEG name (`asm_segments`). A
+  reference inside a segment stays `d16(PC)`; one to another segment
+  becomes `d16(A5)` through a jump-table entry (only JSR, JMP, LEA and
+  PEA may). Unreferenced routines are dropped.
+- **Limits.** A segment is at most 32,759 bytes of code: the loader keeps
+  the size in a 16-bit signed integer, and `d16(PC)` reaches no further.
+
+### Kernel in Apple ABI (`SYSTEM.OS.REAL`)
 
 ```bash
 LISAEMU_BUILD_SYSTEM_OS_REAL=1 ./build/lisaemu --headless Lisa_Source 1
+python3 scripts/lisafs.py replace prebuilt/los_compilation_base.image system.os \
+    build/LisaOS.lisa/SYSTEM.OS.REAL/system.os .claude-tmp/kwork.image
+LISA_KMAP=build/LisaOS.lisa/SYSTEM.OS.REAL/segments.map LISA_KTRACE=.claude-tmp/kw.trace \
+LISA_KEYS="300:6A,320:48,800:6A,820:48" LISA_DUMP_RAM=.claude-tmp/kw.ram \
+    ./build/lisaemu --headless --image .claude-tmp/kwork.image 3000
 ```
 
-The build log prints code size per segment (`CODE BY SEGMENT`). Our code is
-about 1.9 times the size of Apple's, segment by segment; the compiler keeps
-every value in memory and does no register allocation.
+The target is still opt-in. It links (24 segments, same names and order as
+Apple's, 472 jump-table entries, 322 KB of code against Apple's 181 KB) and
+Apple's LOS 3.0 loader loads it. It then runs INITSYS through memory
+manager, process, exception and event-channel init, loads Apple's ProFile
+driver, brings the disk up, mounts the file system and reads from it, and
+stops with **SYSTEM ERROR 10100** in `Setup_IUInfo` (opening the intrinsic
+library: POPEN -> GOPEN -> DecompPath -> Gobble fails), in LisaBug.
+
+Debugging aids (developer-only, observers; `src/main_sdl.c`):
+
+- `LISA_KMAP=<segments.map>` names PCs; `LISA_KTRACE=<file>` saves the last
+  routine entries and exceptions (it freezes shortly after a fatal
+  exception or SYSTEM_ERROR; `LISA_KTRACE_ALL=1` keeps everything);
+  `LISA_KARGS=name,name` adds the stacked arguments of those routines.
+- `LISA_LDRTRACE=1` logs every call a kernel makes back into the boot
+  loader, with file names. The loader is the same binary under Apple's
+  kernel and ours, so the two logs can be diffed without symbols.
+- `LISAEMU_DUMP_SEGMENTS=1` (build) writes each segment's code next to
+  `segments.map` for disassembly.
+
+Code size: constant operands, operands read straight from memory and the
+PASMATH calls took 8% off, which is what made the `init` segment fit
+(31.9 KB). The code generator still keeps every value in D0 and uses word
+branches everywhere; it is 1.8 times Apple's size.
+
+Known defects (not fixed): an aggregate value parameter larger than 4 bytes
+is not copied by the callee (a callee that assigns to it changes the
+caller's variable). Carried over from the previous milestone and not
+re-examined: FOR loops whose limit is the type's maximum wrap; enum
+constants of different types with one name clash. The legacy targets still
+assemble `ANDI/ORI #n,SR` as an operation on D0 and resolve duplicate
+labels by proximity rather than by `.PROC`.

@@ -160,6 +160,16 @@ typedef struct {
     /* Code ranges by .SEG name (pass 2), for per-segment accounting. */
     struct { char seg[16]; uint32_t start; } seg_marks[64];
     int num_seg_marks;
+    /* Where each .PROC/.FUNC starts (pass 1): a label is local to its
+     * procedure, so a name defined in several resolves within the one
+     * that references it. */
+    uint32_t proc_starts[2048];
+    int num_proc_starts;
+    /* pc_relative_refs: PC-relative references the assembler resolved
+     * itself (pass 2). One that crosses a .SEG boundary cannot work: the
+     * two segments are placed apart by the linker. */
+    struct { uint32_t site, target; int line; } *local_refs;
+    int num_local_refs, local_refs_capacity;
     int data_ref_seq;            /* ordinal of the next candidate operand in this pass */
     uint8_t *data_ref_is_label;  /* [ordinal] learned in an earlier attempt */
     int data_ref_capacity;

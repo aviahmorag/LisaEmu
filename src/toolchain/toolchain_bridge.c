@@ -409,6 +409,44 @@ static bool compile_pascal_file_impl(const char *path, linker_t *lk, bool types_
 
 /* True while building a target with compile_target_t.apple_abi. */
 static bool g_apple_abi = false;
+/* The Apple-ABI target being built (segment layout), or NULL. */
+static const compile_target_t *g_apple_target = NULL;
+/* Apple ABI: bytes of unit-level variables allocated below A5 so far. */
+static int g_apple_global_top = 0;
+/* Apple ABI: unit ids, stable across the two compile passes. */
+#define MAX_APPLE_UNITS 128
+static char g_apple_unit_paths[MAX_APPLE_UNITS][256];
+static int g_num_apple_units = 0;
+
+static int apple_unit_id(const char *path) {
+    for (int i = 0; i < g_num_apple_units; i++)
+        if (strcmp(g_apple_unit_paths[i], path) == 0) return i + 1;
+    if (g_num_apple_units >= MAX_APPLE_UNITS) {
+        fprintf(stderr, "ERROR: more than %d units in one Apple-ABI target\n", MAX_APPLE_UNITS);
+        return 0;
+    }
+    snprintf(g_apple_unit_paths[g_num_apple_units], sizeof(g_apple_unit_paths[0]), "%s", path);
+    return ++g_num_apple_units;
+}
+
+/* Segment names are 8 significant characters in an object file. */
+static void set_piece_segment(link_piece_t *p, const char *seg) {
+    snprintf(p->seg, sizeof(p->seg), "%.8s", seg);
+}
+
+/* True if `module` appears as a whole word in the file name of `path`. */
+static bool path_names_module(const char *path, const char *module) {
+    const char *slash = strrchr(path, '/');
+    const char *base = slash ? slash + 1 : path;
+    size_t mlen = strlen(module);
+    for (const char *p = base; *p; p++) {
+        if (strncasecmp(p, module, mlen) != 0) continue;
+        if (p != base && isalnum((unsigned char)p[-1])) continue;
+        if (isalnum((unsigned char)p[mlen])) continue;
+        return true;
+    }
+    return false;
+}
 
 static bool compile_pascal_file(const char *path, linker_t *lk) {
     return compile_pascal_file_impl(path, lk, false);
@@ -478,7 +516,13 @@ static bool compile_pascal_file_impl(const char *path, linker_t *lk, bool types_
         return false;
     }
     codegen_init(cg);
-    if (g_apple_abi) codegen_set_apple_abi(cg);
+    if (g_apple_abi) {
+        codegen_set_apple_abi(cg);
+        cg->apple_global_top = &g_apple_global_top;
+        cg->apple_unit_id = apple_unit_id(path);
+        cg->apple_main_program = g_apple_target && g_apple_target->segment_order;
+        if (cg->apple_unit_id == 0) apple_ok = false;
+    }
     strncpy(cg->current_file, path, sizeof(cg->current_file) - 1);
     cg->imported_globals = shared_globals;
     cg->imported_globals_count = num_shared_globals;
@@ -653,6 +697,20 @@ skip_type_export:;
             lk->modules[lk->num_modules - 1]->is_kernel = false;
         if (ok && lk->num_modules > 0 && ast && ast->type == AST_PROGRAM)
             lk->modules[lk->num_modules - 1]->is_program = true;
+        if (ok && g_apple_target && g_apple_target->segment_order) {
+            /* One piece per top-level routine, in its {$S} segment. */
+            link_piece_t *pieces = calloc((size_t)cg->num_seg_extents + 1, sizeof(link_piece_t));
+            if (!pieces) ok = false;
+            for (int i = 0; ok && i < cg->num_seg_extents; i++) {
+                pieces[i].start = cg->seg_extents[i].start;
+                pieces[i].end = cg->seg_extents[i].end;
+                set_piece_segment(&pieces[i], cg->seg_extents[i].seg);
+            }
+            if (ok) ok = linker_set_module_pieces(lk, lk->num_modules - 1, pieces, cg->num_seg_extents);
+            free(pieces);
+            if (ok && ast && ast->type == AST_PROGRAM)
+                lk->modules[lk->num_modules - 1]->program_entry_off = cg->program_entry;
+        }
     }
     if (g_apple_abi && (cg->num_errors > 0 || !apple_ok)) ok = false;
 
@@ -662,6 +720,8 @@ skip_type_export:;
     free(source);
     return ok;
 }
+
+static void note_pascaldefs_equates(const asm68k_t *as);
 
 static bool assemble_file(const char *path, linker_t *lk, const char *source_root) {
     asm68k_t *as = calloc(1, sizeof(asm68k_t));
@@ -690,6 +750,7 @@ static bool assemble_file(const char *path, linker_t *lk, const char *source_roo
     }
 
     bool ok = asm68k_assemble_file(as, path);
+    if (ok && g_apple_target && g_apple_target->segment_order) note_pascaldefs_equates(as);
     if (ok && g_apple_abi) {
         /* Code before the first .SEG is the blank segment. */
         uint32_t at = 0;
@@ -760,11 +821,36 @@ static bool assemble_file(const char *path, linker_t *lk, const char *source_roo
             fprintf(stderr, "  ASM: %s — %u bytes code, %d exported symbols\n",
                     path, as->output_size, nsyms);
         }
-        linker_load_codegen(lk, path,
+        bool loaded = linker_load_codegen(lk, path,
                             asm68k_get_output(as, NULL), as->output_size,
                             syms, nsyms, rels, nrels);
         if (lk->num_modules > 0 && !is_kernel_module(path))
             lk->modules[lk->num_modules - 1]->is_kernel = false;
+        if (g_apple_abi && !loaded) ok = false;
+        if (ok && g_apple_target && g_apple_target->segment_order) {
+            /* The module's CHANGESEG segment up to the first .SEG, then
+             * one piece per .SEG range. */
+            const char *seg = "";
+            for (const char *const *m = g_apple_target->asm_segments; m && m[0]; m += 2)
+                if (path_names_module(path, m[0])) seg = m[1];
+            link_piece_t *pieces = calloc((size_t)as->num_seg_marks + 1, sizeof(link_piece_t));
+            if (!pieces) ok = false;
+            int np = 0;
+            uint32_t at = 0;
+            for (int i = 0; ok && i <= as->num_seg_marks; i++) {
+                uint32_t end = i < as->num_seg_marks ? as->seg_marks[i].start : as->output_size;
+                if (end > at) {
+                    pieces[np].start = at;
+                    pieces[np].end = end;
+                    set_piece_segment(&pieces[np], seg);
+                    np++;
+                }
+                at = end;
+                if (i < as->num_seg_marks) seg = as->seg_marks[i].seg;
+            }
+            if (ok) ok = linker_set_module_pieces(lk, lk->num_modules - 1, pieces, np);
+            free(pieces);
+        }
         free(syms);
         free(rels);
     }
@@ -850,6 +936,185 @@ static uint8_t *build_driver_object(const uint8_t *code, uint32_t code_size,
 
     *out_size = total;
     return obj;
+}
+
+/* Write a segmented link as the executable object file Apple's linker
+ * produces for system.os and Apple's loader (LOADER.TEXT BUILD_SYSGLOBAL,
+ * LOADCODE, LOADSEG) reads: VersionCtrl; an Executable block with the
+ * segment table and the jump table; then per segment a ModuleName block
+ * ("MainProg" + segment name), a CodeBlock and an EndBlock. Segment n is
+ * mapped at MMU segment 16+n; its 8-byte CodeBlock header is loaded too,
+ * so code offset 0 runs at MemLoc+8 (Apple's first jump-table entry,
+ * $220A7C, is the main program at code offset $A74).
+ *
+ * Returns a malloc'd buffer padded to whole 512-byte pages, or NULL after
+ * printing why. */
+static uint8_t *build_kernel_object(const linker_t *lk, uint32_t data_size, uint32_t *out_size) {
+    enum {
+        VERSION_SIZE = 4 + 24, MODNAME_SIZE = 4 + 20, START_SIZE = 4 + 8,
+        CODE_HDR = 8, END_SIZE = 8, EOF_SIZE = 4, MMU_SEG_SIZE = 0x20000, FIRST_OS_MMU = 17
+    };
+    int nsegs = lk->num_out_segs;
+    uint32_t jt_size = 2 + 12 * (uint32_t)nsegs + 2 + 6 * (uint32_t)lk->num_jt;
+    uint32_t exec_size = 4 + 40 + jt_size;
+    if (nsegs < 1 || lk->num_jt < 1 || exec_size > 0xFFFF) {
+        fprintf(stderr, "ERROR: cannot write a kernel object with %d segments and %d jump-table entries\n",
+                nsegs, lk->num_jt);
+        return NULL;
+    }
+    uint32_t used = VERSION_SIZE + exec_size;
+    for (int i = 0; i < nsegs; i++) {
+        /* The loader keeps a segment's size in a 16-bit signed integer. */
+        if (lk->out_segs[i].size == 0 || (lk->out_segs[i].size & 1) || lk->out_segs[i].size + CODE_HDR > 32767) {
+            fprintf(stderr, "ERROR: segment '%s' is %u bytes; a system.os segment must be 2..%d bytes\n",
+                    lk->out_segs[i].name, lk->out_segs[i].size, 32767 - CODE_HDR);
+            return NULL;
+        }
+        used += MODNAME_SIZE + (i == 0 ? START_SIZE : 0) + CODE_HDR + lk->out_segs[i].size + END_SIZE;
+    }
+    used += EOF_SIZE;
+    uint32_t total = (used + 511) & ~511u;
+    uint8_t *obj = calloc(1, total);
+    if (!obj) return NULL;
+    uint8_t *p = obj;
+
+    p[0] = 0x99; put16(p + 2, VERSION_SIZE);              /* VersionCtrl, all zero */
+    p += VERSION_SIZE;
+
+    uint8_t *exec = p;
+    p[0] = 0x98; put16(p + 2, exec_size);                 /* Executable */
+    put32(p + 4, 0x00F80100);                             /* JTLaddr */
+    put32(p + 8, jt_size);                                /* JTSize */
+    put32(p + 12, data_size);                             /* DataSize: unit-level variables */
+    put32(p + 16, 0);                                     /* MainSize */
+    put32(p + 20, 0x100);                                 /* JTSegDelta */
+    put32(p + 24, 0x100);                                 /* StkSegDelta */
+    put32(p + 28, 0x2800);                                /* DynStack */
+    put32(p + 32, 0x20000);                               /* MaxStack */
+    put32(p + 36, 0x1000);                                /* MinHeap */
+    put32(p + 40, 0x20000);                               /* MaxHeap */
+    put16(p + 44, (uint32_t)nsegs);
+    uint8_t *seg_table = p + 46;
+    uint8_t *jt = seg_table + 12 * nsegs;
+    put16(jt, (uint32_t)lk->num_jt);
+    for (int i = 0; i < lk->num_jt; i++) {
+        put16(jt + 2 + 6 * i, 0x4EF9);                    /* JMP abs.L */
+        put32(jt + 4 + 6 * i, (uint32_t)(FIRST_OS_MMU + lk->jt[i].seg) * MMU_SEG_SIZE + CODE_HDR + lk->jt[i].offset);
+    }
+    p += exec_size;
+
+    for (int i = 0; i < nsegs; i++) {
+        uint32_t size = lk->out_segs[i].size;
+        uint32_t memloc = (uint32_t)(FIRST_OS_MMU + i) * MMU_SEG_SIZE;
+        p[0] = 0x80; put16(p + 2, MODNAME_SIZE);          /* ModuleName */
+        memcpy(p + 4, "MainProg        ", 16);
+        memcpy(p + 12, lk->out_segs[i].name, strlen(lk->out_segs[i].name));
+        p += MODNAME_SIZE;
+        if (i == 0) {
+            p[0] = 0x84; put16(p + 2, START_SIZE);        /* start address + global size, zero */
+            p += START_SIZE;
+        }
+        put32(seg_table + 12 * i, (uint32_t)(p - obj));   /* SegmentAddr: file offset of the CodeBlock */
+        put16(seg_table + 12 * i + 4, 0);                 /* SizePacked */
+        put16(seg_table + 12 * i + 6, CODE_HDR + size);   /* SizeUnpacked */
+        put32(seg_table + 12 * i + 8, memloc);            /* MemLoc */
+        p[0] = 0x85; put16(p + 2, CODE_HDR + size);       /* CodeBlock */
+        put32(p + 4, memloc);
+        memcpy(p + CODE_HDR, lk->out_segs[i].code, size);
+        p += CODE_HDR + size;
+        p[0] = 0x81; put16(p + 2, END_SIZE);              /* EndBlock */
+        put32(p + 4, size);
+        p += END_SIZE;
+    }
+    put16(p + 2, EOF_SIZE);                               /* EOFMark */
+    (void)exec;
+
+    *out_size = total;
+    return obj;
+}
+
+/* PASCALDEFS.TEXT hard-codes where SYSGLOBAL's variables are, either as an
+ * offset from A5 or as a "sysglobal displacement" from b_sysglobal_ptr,
+ * which POOL_INIT sets to ord(@sg_free_pool_addr)+24575. Kernel assembly
+ * uses those equates, so the compiler's allocation must agree. */
+#define SYSGLOBAL_PTR_BIAS 24575
+static const struct { const char *equ; const char *var; bool a5_relative; } PASCALDEFS_VARS[] = {
+    { "SG_FREE_POOL_ADDR", "sg_free_pool_addr", false }, { "SIZE_SYSGLOBAL", "size_sglobal", false },
+    { "PORT_CB_PTRS", "port_cb_ptrs", false }, { "SYSA5", "sysA5", false },
+    { "C_PCB_PTR", "c_pcb_ptr", false }, { "PC_PCB_P", "c_pcb_ptr", true },
+    { "SCT_PTR", "sct_ptr", false }, { "B_SYSLOCAL_PTR", "b_syslocal_ptr", false },
+    { "INVOKE_SCHED", "Invoke_sched", false }, { "PINVOKE_", "Invoke_sched", true },
+    { "PARAM_MEM", "param_mem", false }, { "DCT", "DCT", false },
+    { "SMT_ADDR", "smt_addr", false }, { "PSMT_ADD", "smt_addr", true },
+    { "PE_LOC1", "pe_loc1", false }, { "PE_LOC2", "pe_loc2", false },
+    { "PE_PHASE", "pe_phase", false }, { "PE_ACCESS", "pe_access", false },
+    { "MEMBASE", "membase", false }, { "MEMLENG", "memleng", false },
+    { "SCHDADDR", "SchdAddr", false }, { "STATADDR", "stataddr", false },
+    { "SCTAB", "sctab", false }, { "LB_LOADED", "lb_loaded", false },
+    { "LB_ENABLED", "lb_enabled", false }, { "DOMAINLR", "domainLRU", true },
+    { "DOMSMTBA", "domSMTBase", false }, { "PDOMSMTB", "domSMTBase", true },
+    { "PFWD_BLO", "fwd_BlockQ", true }, { "PFWD_REA", "fwd_ReadyQ", true },
+    { "MMRB_ADDR", "mmrb_addr", false },
+};
+#define NUM_PASCALDEFS_VARS ((int)(sizeof(PASCALDEFS_VARS) / sizeof(PASCALDEFS_VARS[0])))
+static int32_t g_pascaldefs_value[NUM_PASCALDEFS_VARS];
+static bool g_pascaldefs_seen[NUM_PASCALDEFS_VARS];
+
+/* Collect the PASCALDEFS equates an assembly module was assembled with. */
+static void note_pascaldefs_equates(const asm68k_t *as) {
+    for (int i = 0; i < as->num_symbols; i++) {
+        const asm_symbol_t *sym = &as->symbols[i];
+        if (sym->type != SYM_EQU) continue;
+        for (int k = 0; k < NUM_PASCALDEFS_VARS; k++) {
+            if (strcasecmp(sym->name, PASCALDEFS_VARS[k].equ) != 0) continue;
+            g_pascaldefs_value[k] = (int32_t)sym->value;
+            g_pascaldefs_seen[k] = true;
+        }
+    }
+}
+
+static const cg_symbol_t *find_unit_var(const char *name) {
+    for (int i = 0; i < num_shared_globals; i++)
+        if (shared_globals[i].var_unit && !shared_globals[i].var_private &&
+            strcasecmp(shared_globals[i].name, name) == 0)
+            return &shared_globals[i];
+    return NULL;
+}
+
+/* Compare the compiler's SYSGLOBAL layout with PASCALDEFS. Returns the
+ * number of disagreements (each one printed). */
+static int check_pascaldefs_layout(void) {
+    int bad = 0, checked = 0;
+    const cg_symbol_t *pool = find_unit_var("sg_free_pool_addr");
+    if (!pool) {
+        fprintf(stderr, "ERROR: PASCALDEFS check: SYSGLOBAL variable sg_free_pool_addr not found\n");
+        return 1;
+    }
+    for (int k = 0; k < NUM_PASCALDEFS_VARS; k++) {
+        if (!g_pascaldefs_seen[k]) {
+            fprintf(stderr, "ERROR: PASCALDEFS check: equate %s was never assembled\n", PASCALDEFS_VARS[k].equ);
+            bad++;
+            continue;
+        }
+        const cg_symbol_t *v = find_unit_var(PASCALDEFS_VARS[k].var);
+        if (!v) {
+            fprintf(stderr, "ERROR: PASCALDEFS check: variable %s not found\n", PASCALDEFS_VARS[k].var);
+            bad++;
+            continue;
+        }
+        int32_t ours = PASCALDEFS_VARS[k].a5_relative
+            ? v->offset : v->offset - (pool->offset + SYSGLOBAL_PTR_BIAS);
+        /* The assembler keeps `$FFFFFFD2`-style equates as 32-bit values. */
+        if (ours != g_pascaldefs_value[k]) {
+            fprintf(stderr, "ERROR: PASCALDEFS %s = %d but the compiler placed %s at %d (%s)\n",
+                    PASCALDEFS_VARS[k].equ, g_pascaldefs_value[k], PASCALDEFS_VARS[k].var, ours,
+                    PASCALDEFS_VARS[k].a5_relative ? "offset from A5" : "sysglobal displacement");
+            bad++;
+        }
+        checked++;
+    }
+    fprintf(stderr, "PASCALDEFS check: %d equates compared, %d disagree\n", checked, bad);
+    return bad;
 }
 
 /* ========================================================================
@@ -960,7 +1225,11 @@ build_result_t toolchain_build(const char *source_dir,
         return result;
     }
     g_apple_abi = target->apple_abi;
+    g_apple_target = target->apple_abi ? target : NULL;
     if (g_apple_abi) {
+        g_apple_global_top = 0;
+        g_num_apple_units = 0;
+        memset(g_pascaldefs_seen, 0, sizeof(g_pascaldefs_seen));
         /* Hermetic: only this target's own interface units may define its
          * types, constants and signatures. Tables left by earlier targets
          * hold legacy-ABI layouts. */
@@ -1099,6 +1368,8 @@ build_result_t toolchain_build(const char *source_dir,
     linker_t *lk = calloc(1, sizeof(linker_t));
     linker_init(lk);
     lk->position_independent = g_apple_abi;
+    lk->segmented = g_apple_abi && target->segment_order;
+    lk->segment_order = target->segment_order;
 
     /* Sort files: boot-entry module must be COMPILED LAST (so it sees
      * all other units' exported globals via the shared table) but
@@ -1477,10 +1748,36 @@ build_result_t toolchain_build(const char *source_dir,
         /* No partial output: a driver with a miscompiled or missing piece
          * must never reach a disk. */
         uint32_t code_size = 0;
-        const uint8_t *code = link_ok ? linker_get_output(lk, &code_size) : NULL;
         uint32_t obj_size = 0;
-        uint8_t *obj = (code && pascal_fail == 0 && asm_ok == asm_count)
-            ? build_driver_object(code, code_size, lk->program_entry, &obj_size) : NULL;
+        uint8_t *obj = NULL;
+        bool sources_ok = pascal_fail == 0 && asm_ok == asm_count;
+        if (target->segment_order) {
+            int layout_errors = sources_ok ? check_pascaldefs_layout() : 0;
+            if (link_ok && sources_ok && layout_errors == 0) {
+                /* The map comes first: it is what explains a segment that is too big. */
+                char map_path[512];
+                snprintf(map_path, sizeof(map_path), "%s/segments.map", target_dir);
+                if (!linker_write_segment_map(lk, map_path)) link_ok = false;
+                const char *dump = getenv("LISAEMU_DUMP_SEGMENTS");
+                for (int i = 0; dump && dump[0] == '1' && i < lk->num_out_segs; i++) {
+                    char seg_path[512];
+                    snprintf(seg_path, sizeof(seg_path), "%s/seg%02d.bin", target_dir, i + 1);
+                    FILE *sf = fopen(seg_path, "wb");
+                    if (!sf || fwrite(lk->out_segs[i].code, 1, lk->out_segs[i].size, sf) != lk->out_segs[i].size)
+                        fprintf(stderr, "ERROR: cannot write %s\n", seg_path);
+                    if (sf) fclose(sf);
+                }
+            }
+            if (link_ok && sources_ok && layout_errors == 0) {
+                for (int i = 0; i < lk->num_out_segs; i++) code_size += lk->out_segs[i].size;
+                obj = build_kernel_object(lk, ((uint32_t)g_apple_global_top + 1) & ~1u, &obj_size);
+                fprintf(stderr, "TARGET '%s': %d bytes of unit-level variables, %d jump-table entries\n",
+                        target->name, g_apple_global_top, lk->num_jt);
+            }
+        } else {
+            const uint8_t *code = link_ok ? linker_get_output(lk, &code_size) : NULL;
+            if (code && sources_ok) obj = build_driver_object(code, code_size, lk->program_entry, &obj_size);
+        }
         char obj_path[512];
         snprintf(obj_path, sizeof(obj_path), "%s/%s", target_dir, target->out_path);
         FILE *of = obj ? fopen(obj_path, "wb") : NULL;

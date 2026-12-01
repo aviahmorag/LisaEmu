@@ -127,6 +127,11 @@ extern int m68k_trap5_selector_histogram[256];
  * a power cycle and reset themselves.  Use the DBGSTATIC macro. */
 extern int g_emu_generation;
 
+/* Developer tracing, off unless set: called before each instruction and
+ * on each exception (after the first-fire log). Observers only. */
+extern void (*m68k_trace_insn_hook)(m68k_t *cpu);
+extern void (*m68k_trace_exception_hook)(m68k_t *cpu, int vector);
+
 /* Declare a debug static that auto-resets on power cycle.
  * Usage:  DBGSTATIC(int, my_counter, 0);
  * Expands to a static variable + a static generation tracker; when the

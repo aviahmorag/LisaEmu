@@ -60,6 +60,16 @@ typedef struct {
                              * still being brought up: an Apple-ABI target
                              * that fails aborts the whole build, which
                              * must not take the working targets with it. */
+    const char *const *segment_order; /* Apple ABI: link as a multi-segment
+                             * program (Apple's system.os layout) with these
+                             * segments, NULL-terminated, in output order.
+                             * Names are 8 characters at most, as in the
+                             * object file. NULL = one segment (a driver). */
+    const char *const *asm_segments; /* Segmented targets: NULL-terminated
+                             * {module, segment} pairs naming the segment an
+                             * assembly module was given with CHANGESEG at
+                             * build time. Unlisted modules stay in the blank
+                             * segment unless their source says .SEG. */
     const char *const *exclude_modules; /* NULL-terminated list of module
                              * basenames to SKIP in LOOSE mode. Used to
                              * prevent driver-only modules (DRIVERASM,

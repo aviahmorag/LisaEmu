@@ -176,7 +176,7 @@ Apple's files on a COPY of the reference disk with ours, one at a time.
 The reference disk is a test scaffold only; the deliverable is a system
 built entirely from `Lisa_Source`.
 - **Done (2026-12-01): ProFile driver.** Target `SYSTEM.CD_PROFILE.REAL`
-  (7282 bytes of our code vs Apple's 5422) boots Apple's LOS 3.0 to the
+  (6966 bytes of our code vs Apple's 5422) boots Apple's LOS 3.0 to the
   desktop. Reproduce:
   `./build/lisaemu --headless Lisa_Source 1` then
   `python3 scripts/lisafs.py replace prebuilt/los_compilation_base.image system.cd_profile build/LisaOS.lisa/SYSTEM.CD_PROFILE.REAL/system.cd_Profile .claude-tmp/work.image`
@@ -186,17 +186,28 @@ built entirely from `Lisa_Source`.
   layout, left-to-right push, callee pops, result in caller-reserved
   slot, PC-relative, position-independent link, real object files).
   Whatever Apple-ABI mode cannot express is a compile error.
-- **Kernel in Apple ABI, step 1 done:** target `SYSTEM.OS.REAL` (opt-in:
-  `LISAEMU_BUILD_SYSTEM_OS_REAL=1`) compiles all 33 Pascal units and 15 asm
-  files with no errors and no unresolved symbols. Nested procedures,
-  non-local EXIT/GOTO, procedural parameters, sets, packed boolean arrays
-  and the runtime built-ins follow Apple's conventions (see
-  `docs/TOOLCHAIN.md`).
-- **Next:** the link. One segment cannot hold 350 KB of `JSR d16(PC)`:
-  build Apple's 24 segments with the `JSR d(A5)` jump table, write a real
-  multi-segment object file, match Apple's A5 global layout, swap it onto
-  a disk copy and boot. Then close the size gap (1.9x Apple's; register
-  allocation is the main cause).
+- **Kernel, in progress (2026-12-01):** opt-in target `SYSTEM.OS.REAL`
+  (`LISAEMU_BUILD_SYSTEM_OS_REAL=1`) compiles the kernel in Apple ABI,
+  links it the way Apple's linker does (24 segments in Apple's order, a
+  jump table at `d(A5)`; 322 KB of code vs Apple's 181 KB) and writes a
+  real multi-segment `system.os`. Swapped onto a disk copy, Apple's loader
+  loads it; it runs INITSYS through memory/process/exception init, loads
+  Apple's ProFile driver, mounts the file system and reads the disk, then
+  stops in LisaBug with **SYSTEM ERROR 10100** (`Setup_IUInfo` cannot open
+  the intrinsic library: POPEN -> GOPEN -> DecompPath -> Gobble).
+  Reproduce: `sh .claude-tmp/kernel_build.sh && sh .claude-tmp/kernel_boot.sh 3000`
+  (spelled out in `docs/TOOLCHAIN.md`, "Kernel in Apple ABI").
+- Kernel debugging: `LISA_KMAP=<segments.map>` + `LISA_KTRACE=<file>`
+  (+ `LISA_KARGS=routine,...`) trace our kernel by routine name;
+  `LISA_LDRTRACE=1` logs kernel-to-loader calls and also works under
+  Apple's kernel, so the two runs can be diffed without symbols.
+- Unit-level variables are laid out by rule (A5 downward in declaration
+  order, identifier lists last name first); the build fails if SYSGLOBAL
+  disagrees with any of 31 PASCALDEFS equates.
+- A segment is limited to 32,759 bytes (the loader's 16-bit size); `init`
+  is at 31.9 KB, so a code-size regression there fails the build.
+- **Next:** find why path parsing fails under GOPEN, then continue toward
+  the shell. Size (1.8x Apple's): register allocation and short branches.
 - No LOS 3.1-vs-3.0 interface mismatch was found for the driver.
 
 **Track 3 — from source:**

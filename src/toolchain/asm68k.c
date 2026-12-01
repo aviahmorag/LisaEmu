@@ -83,23 +83,31 @@ static void mangle_local_label(const char *name, int scope, char *out, int out_s
  * Used to resolve references to the nearest definition (handles duplicate
  * labels across .include files in the FP library). */
 #define MAX_MULTIDEF 512
+#define MULTIDEF_MAX_PCS 64
+#define MULTIDEF_LEGACY_PCS 8   /* the legacy targets' output depends on this cap */
 static struct {
     char name[ASM_MAX_LABEL];
-    int32_t pcs[8];   /* Up to 8 definitions */
+    int32_t pcs[MULTIDEF_MAX_PCS];
     int count;
 } multidef[MAX_MULTIDEF];
 static int num_multidef = 0;
+/* Pass 1 found more definitions than the table holds (reported in pass 2). */
+static bool multidef_overflow = false;
 
-static void multidef_add(const char *name, int32_t pc) {
+static void multidef_add(asm68k_t *as, const char *name, int32_t pc) {
+    int cap = as->pc_relative_refs ? MULTIDEF_MAX_PCS : MULTIDEF_LEGACY_PCS;
     /* Find existing entry */
     for (int i = 0; i < num_multidef; i++) {
         if (strncasecmp(multidef[i].name, name, ASM_SYM_SIGCHARS) == 0) {
-            if (multidef[i].count < 8)
+            if (multidef[i].count < cap)
                 multidef[i].pcs[multidef[i].count++] = pc;
+            else if (as->pc_relative_refs)
+                multidef_overflow = true;
             return;
         }
     }
     /* Create new entry */
+    if (num_multidef >= MAX_MULTIDEF && as->pc_relative_refs) multidef_overflow = true;
     if (num_multidef < MAX_MULTIDEF) {
         strncpy(multidef[num_multidef].name, name, ASM_MAX_LABEL - 1);
         multidef[num_multidef].pcs[0] = pc;
@@ -110,10 +118,31 @@ static void multidef_add(const char *name, int32_t pc) {
 
 /* Find the nearest definition of a multiply-defined label to ref_pc.
  * Prefers the nearest FORWARD definition, then nearest backward. */
-static int32_t multidef_resolve(const char *name, int32_t ref_pc) {
+static int32_t multidef_resolve(asm68k_t *as, const char *name, int32_t ref_pc) {
     for (int i = 0; i < num_multidef; i++) {
         if (strncasecmp(multidef[i].name, name, ASM_SYM_SIGCHARS) == 0 &&
             multidef[i].count > 1) {
+            if (as->pc_relative_refs) {
+                /* Apple's assembler scopes a label to its .PROC/.FUNC. */
+                uint32_t lo = 0, hi = 0xFFFFFFFFu;
+                for (int p = 0; p < as->num_proc_starts; p++) {
+                    if (as->proc_starts[p] <= (uint32_t)ref_pc) lo = as->proc_starts[p];
+                    else if (as->proc_starts[p] < hi) hi = as->proc_starts[p];
+                }
+                int32_t found = -1;
+                for (int j = 0; j < multidef[i].count; j++) {
+                    uint32_t def = (uint32_t)multidef[i].pcs[j];
+                    if (def < lo || def >= hi) continue;
+                    if (found >= 0 && found != multidef[i].pcs[j]) {
+                        asm_error(as, "label '%s' is defined twice in one procedure", name);
+                        return found;
+                    }
+                    found = multidef[i].pcs[j];
+                }
+                if (found < 0)
+                    asm_error(as, "label '%s' is defined in other procedures but not in this one", name);
+                return found;
+            }
             /* Find nearest forward definition */
             int32_t best = -1;
             int32_t best_dist = 0x7FFFFFFF;
@@ -169,8 +198,10 @@ static int add_symbol(asm68k_t *as, const char *name, sym_type_t type, int32_t v
             /* Track multiply-defined labels for proximity resolution.
              * Record BOTH the previous definition and the new one. */
             if (name[0] != '@') {
-                multidef_add(effective_name, as->symbols[idx].value); /* previous */
-                multidef_add(effective_name, value);                  /* new */
+                /* A `.DEF name` ahead of the label is a declaration, not a definition. */
+                if (!(as->pc_relative_refs && as->symbols[idx].type == SYM_DEF))
+                    multidef_add(as, effective_name, as->symbols[idx].value); /* previous */
+                multidef_add(as, effective_name, value);                  /* new */
             }
         }
         as->symbols[idx].value = value;
@@ -215,7 +246,7 @@ static int32_t get_symbol_value(asm68k_t *as, const char *name) {
      * resolve to the nearest definition to the current PC. This handles
      * duplicate label names across included files in the FP library. */
     if (as->pass == 2 && name[0] != '@') {
-        int32_t resolved = multidef_resolve(name, as->pc);
+        int32_t resolved = multidef_resolve(as, name, as->pc);
         if (resolved >= 0)
             return resolved;
     }
@@ -549,6 +580,22 @@ static uint16_t parse_reglist(const char *s) {
     return mask;
 }
 
+/* Remember a PC-relative reference to a label of this module. */
+static void note_local_ref(asm68k_t *as, int32_t target) {
+    if (!as->pc_relative_refs || as->pass != 2) return;
+    if (as->num_local_refs >= as->local_refs_capacity) {
+        int cap = as->local_refs_capacity ? as->local_refs_capacity * 2 : 256;
+        void *grown = realloc(as->local_refs, (size_t)cap * sizeof(as->local_refs[0]));
+        if (!grown) { asm_error(as, "out of memory"); return; }
+        as->local_refs = grown;
+        as->local_refs_capacity = cap;
+    }
+    as->local_refs[as->num_local_refs].site = as->pc;
+    as->local_refs[as->num_local_refs].target = (uint32_t)target;
+    as->local_refs[as->num_local_refs].line = as->line_num;
+    as->num_local_refs++;
+}
+
 static bool parse_operand(asm68k_t *as, const char *str, operand_t *op) {
     memset(op, 0, sizeof(operand_t));
     op->ref_sym_idx = -1;
@@ -742,6 +789,7 @@ static bool parse_operand(asm68k_t *as, const char *str, operand_t *op) {
             int xr = parse_data_reg(inner);
             if (xr >= 0) {
                 int32_t rel = disp - (int32_t)(as->pc + 2);
+                note_local_ref(as, disp);
                 if (as->pass == 2 && (rel < -128 || rel > 127))
                     asm_error(as, "'%s' is out of 8-bit PC-relative index range", disp_str);
                 op->type = OP_INDEX_PC;
@@ -900,6 +948,26 @@ static void emit_ea_extension(asm68k_t *as, operand_t *op, int size) {
     }
 }
 
+static int seg_mark_at(const asm68k_t *as, uint32_t offset) {
+    int at = -1;
+    for (int i = 0; i < as->num_seg_marks; i++)
+        if (as->seg_marks[i].start <= offset) at = i;
+    return at;
+}
+
+/* Every self-resolved reference must stay inside one segment. */
+static void check_local_refs(asm68k_t *as) {
+    for (int i = 0; i < as->num_local_refs; i++) {
+        int a = seg_mark_at(as, as->local_refs[i].site);
+        int b = seg_mark_at(as, as->local_refs[i].target);
+        const char *sa = a < 0 ? "" : as->seg_marks[a].seg;
+        const char *sb = b < 0 ? "" : as->seg_marks[b].seg;
+        if (strcmp(sa, sb) == 0) continue;
+        as->line_num = as->local_refs[i].line;
+        asm_error(as, "PC-relative reference from segment '%s' to a label in segment '%s'", sa, sb);
+    }
+}
+
 static bool is_bare_symbol(const char *text) {
     if (!(isalpha((unsigned char)text[0]) || text[0] == '_' || text[0] == '%' || text[0] == '@'))
         return false;
@@ -980,6 +1048,7 @@ static void make_pc_relative(asm68k_t *as, operand_t *op) {
     op->ref_sym_idx = -1;
     if (si >= 0 && !as->symbols[si].external) {
         int32_t disp = as->symbols[si].value - (int32_t)(as->pc + 2);
+        note_local_ref(as, as->symbols[si].value);
         if (as->pass == 2 && (disp < -32768 || disp > 32767))
             asm_error(as, "'%s' is out of 16-bit PC-relative range", name);
         op->disp = disp;
@@ -1378,6 +1447,18 @@ static bool assemble_instruction(asm68k_t *as, const char *mnemonic, const char 
         };
         for (int i = 0; imm_ops[i].name; i++) {
             if (strcmp(base, imm_ops[i].name) != 0) continue;
+            /* ORI/ANDI/EORI to SR (word) or CCR (byte). Only for Apple-ABI
+             * code: the legacy targets were tuned against the old encoding
+             * (the immediate applied to D0) and must keep their output. */
+            if (as->pc_relative_refs && (op2.type == OP_SR || op2.type == OP_CCR)) {
+                if (imm_ops[i].opcode != 0x0000 && imm_ops[i].opcode != 0x0200 && imm_ops[i].opcode != 0x0A00) {
+                    asm_error(as, "%s cannot target %s", base, op2.type == OP_SR ? "SR" : "CCR");
+                    return true;
+                }
+                emit16(as, imm_ops[i].opcode | (op2.type == OP_SR ? 0x007C : 0x003C));
+                emit16(as, op2.type == OP_SR ? (op1.imm & 0xFFFF) : (op1.imm & 0xFF));
+                return true;
+            }
             encode_ea(&op2, &dst_mode, &dst_reg);
             emit16(as, imm_ops[i].opcode | (size_enc(size) << 6) | (dst_mode << 3) | dst_reg);
             if (size == 1) emit16(as, op1.imm & 0xFF);
@@ -1503,6 +1584,7 @@ static bool assemble_instruction(asm68k_t *as, const char *mnemonic, const char 
             int32_t target = op1.disp;
             if (op1.type == OP_ABS_LONG) target = op1.disp;
             int32_t disp = target - (as->pc + 2);
+            note_local_ref(as, target);
 
             /* Check for .S suffix (byte displacement) */
             bool force_short = (mnemonic[strlen(mnemonic) - 1] == 'S' || mnemonic[strlen(mnemonic) - 1] == 's')
@@ -1557,6 +1639,7 @@ static bool assemble_instruction(asm68k_t *as, const char *mnemonic, const char 
         if (cc >= 0) {
             int32_t target = op2.disp;
             int32_t disp = target - (as->pc + 2);
+            note_local_ref(as, target);
             emit16(as, 0x50C8 | (cc << 8) | op1.reg);
             emit16(as, (uint16_t)(int16_t)disp);
             return true;
@@ -1647,6 +1730,7 @@ static bool assemble_instruction(asm68k_t *as, const char *mnemonic, const char 
             int32_t target = op2.disp;
             if (op2.type == OP_ABS_LONG) target = op2.disp;
             int32_t disp = target - (as->pc + 2);
+            note_local_ref(as, target);
             emit16(as, 0x51C8 | op1.reg);
             emit16(as, (uint16_t)(int16_t)disp);
             return true;
@@ -1679,6 +1763,12 @@ static bool handle_directive(asm68k_t *as, const char *directive, const char *ar
         str_trim(name);
         if (name[0]) {
             as->local_scope++;  /* New scope for @-labels */
+            if (as->pass == 1) {
+                if (as->num_proc_starts >= (int)(sizeof(as->proc_starts) / sizeof(as->proc_starts[0])))
+                    asm_error(as, "too many .PROC/.FUNC directives");
+                else
+                    as->proc_starts[as->num_proc_starts++] = as->pc;
+            }
             add_symbol(as, name, SYM_PROC, as->pc);
         }
         return true;
@@ -1693,6 +1783,12 @@ static bool handle_directive(asm68k_t *as, const char *directive, const char *ar
         str_trim(name);
         if (name[0]) {
             as->local_scope++;  /* New scope for @-labels */
+            if (as->pass == 1) {
+                if (as->num_proc_starts >= (int)(sizeof(as->proc_starts) / sizeof(as->proc_starts[0])))
+                    asm_error(as, "too many .PROC/.FUNC directives");
+                else
+                    as->proc_starts[as->num_proc_starts++] = as->pc;
+            }
             add_symbol(as, name, SYM_FUNC, as->pc);
         }
         return true;
@@ -2447,6 +2543,7 @@ void asm68k_free(asm68k_t *as) {
     if (as->output) free(as->output);
     free(as->long_branch);
     free(as->data_ref_is_label);
+    free(as->local_refs);
     memset(as, 0, sizeof(asm68k_t));
 }
 
@@ -2488,11 +2585,13 @@ bool asm68k_assemble_string(asm68k_t *as, const char *source, const char *filena
 
     /* Reset multi-definition tracker */
     num_multidef = 0;
+    multidef_overflow = false;
 
     /* Each retry widens at least one more `.S` branch, so this ends. */
     for (;;) {
         /* Pass 1: collect symbols and sizes */
         as->pass = 1;
+        as->num_proc_starts = 0;
         as->local_scope = 0;
         as->short_branch_seq = 0;
         as->data_ref_seq = 0;
@@ -2506,6 +2605,8 @@ bool asm68k_assemble_string(asm68k_t *as, const char *source, const char *filena
         as->num_errors = 0;
         as->short_branch_seq = 0;
         as->data_ref_seq = 0;
+        as->num_local_refs = 0;
+        as->num_seg_marks = 0;
         assemble_pass(as, source);
 
         if (!as->branch_overflow && !as->data_ref_retry) break;
@@ -2513,6 +2614,11 @@ bool asm68k_assemble_string(asm68k_t *as, const char *source, const char *filena
         strncpy(as->current_file, filename, sizeof(as->current_file) - 1);
         num_multidef = 0;
     }
+
+    check_local_refs(as);
+    if (multidef_overflow)
+        asm_error(as, "too many multiply-defined labels (more than %d names or %d definitions of one)",
+                  MAX_MULTIDEF, MULTIDEF_MAX_PCS);
 
     /* Consolidate output */
     if (as->num_sections > 0) {

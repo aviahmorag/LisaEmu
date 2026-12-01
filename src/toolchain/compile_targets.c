@@ -273,6 +273,32 @@ static const char *const SYSTEM_OS_REAL_MODULES[] = {
     NULL
 };
 
+/* Segment order of Apple's LOS 3.0 system.os (its Executable block);
+ * 'ProcStart' and 'ni_scAvenger' are cut to 8 characters there. */
+static const char *const SYSTEM_OS_REAL_SEGMENTS[] = {
+    "", "init", "initcd", "fs3", "fs4", "debugRes", "kr_prims", "ProcStar",
+    "ProcComm", "kr_spare", "ProcTerm", "fs1", "MeasSeg", "kr_mmgr", "dsegs",
+    "EventSeg", "excep_nr", "timemgr", "krgenio", "fs7", "ni_scAve", "kr_fs",
+    "fs2", "fs5",
+    NULL
+};
+
+/* The CHANGESEG argument each kernel assembly got when it was assembled
+ * (the OS build's `build/assemb(source, object, segment)` calls). */
+static const char *const SYSTEM_OS_REAL_ASM_SEGMENTS[] = {
+    "CDCONFIGASM", "fs4",
+    "DBGASM", "debugRes",
+    "EXCEPASM", "kr_prims",
+    "INITRAP", "kr_prims",
+    "MMASM", "kr_prims",
+    "MOVER", "krgenio",
+    "NMIHANDLER", "kr_prims",
+    "PROCASM", "kr_prims",
+    "STARASM2", "init",
+    "STARASM3", "initcd",
+    NULL
+};
+
 static const compile_target_t TARGET_SYSTEM_OS_REAL = {
     .name = "SYSTEM.OS.REAL",
     .out_path = "system.os",
@@ -281,6 +307,8 @@ static const compile_target_t TARGET_SYSTEM_OS_REAL = {
     .strict = true,
     .boot_entry = "STARTUP",
     .apple_abi = true,
+    .segment_order = SYSTEM_OS_REAL_SEGMENTS,
+    .asm_segments = SYSTEM_OS_REAL_ASM_SEGMENTS,
     /* Not complete yet: see docs/TOOLCHAIN.md, "Kernel in Apple ABI". */
     .opt_in_env = "LISAEMU_BUILD_SYSTEM_OS_REAL",
 };
