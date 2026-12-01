@@ -5,6 +5,7 @@
 
 #include "lisa.h"
 #include "boot_progress.h"
+#include "floppy.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1002,7 +1003,7 @@ static void vretrace_latch_access(lisa_t *lisa, uint32_t offset) {
         lisa->mem.vretrace_irq = false;
         lisa->irq_vretrace = 0;
         int level = 0;
-        if (lisa->irq_via1) level = 1;
+        if (lisa->irq_via1 || lisa->irq_floppy) level = 1;
         if (lisa->irq_via2) level = 2;
         m68k_set_irq(&lisa->cpu, level);
     } else {
@@ -1010,6 +1011,60 @@ static void vretrace_latch_access(lisa_t *lisa, uint32_t offset) {
         if ((uint32_t)lisa->cpu.total_cycles - lisa->vretrace_start_cycle < VRETRACE_ACTIVE_CYCLES)
             vretrace_latch_set(lisa);
     }
+}
+
+/* Parameter memory as the boot sees it at power-up; layout documented at
+ * the $FCC181 read below. */
+static const uint8_t default_pram[FDC_PRAM_SIZE] = {
+    0x00, 0x04,  /* [0-1]   version = 4 (cd_pm_version) */
+    0x00, 0x01,  /* [2-3]   timestamp */
+    0x27,        /* [4]     bootVol=2, normCont=7 */
+    0x33,        /* [5]     dimCont=3, beepVol=3 */
+    0xE3,        /* [6]     mouseOn=1, extMem=1, scaleMouse=1, pad=0, doubleClick=3 */
+    0x33,        /* [7]     fadeDelay=3, beginRepeat=3 */
+    0x30,        /* [8]     subRepeat=3, pad=0 */
+    0x01,        /* [9]     cdCount=1 (one CDD entry follows) */
+    0xAE,        /* [10]    CDD[0].byte0 = slot=cd_paraport=10, chan=emptychan=7, idsize=0 */
+    0xF8,        /* [11]    CDD[0].byte1 = dev=emptydev=31, nExt=0, idHi=0 */
+    0x22,        /* [12]    CDD[0].byte2 = driverID=34 (ProFile) */
+    0xF0,        /* [13]    terminator: pm_slot=15 */
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, /* [14-29] */
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, /* [30-45] */
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,     /* [46-59] */
+    0x00, 0x00,  /* [60-61] mem_loss */
+    /* [62-63] checksum: XOR of all 32 big-endian words must = 0.
+     * Words: 0004 0001 2733 E333 3001 AEF8 22F0 0000..0000 ????
+     * 0x0004 ^ 0x0001 ^ 0x2733 ^ 0xE333 ^ 0x3001 ^ 0xAEF8 ^ 0x22F0 = 0x780C
+     * so checksum word = 0x780C. */
+    0x78, 0x0C,
+};
+
+/* The 6504's RAM also holds parameter memory, which survives power-off on
+ * a real machine; seed it with a valid configuration. */
+static void fdc_power_up(lisa_t *lisa) {
+    /* Apple's SYSTEM.CDD numbers the ProFile driver 35 (34 is the 2-Port
+     * Card); patch the ID and redo the XOR checksum. */
+    enum { PM_DRIVER_ID = 12, PM_CHECKSUM = 62, APPLE_PROFILE_ID = 35 };
+    uint8_t pm[FDC_PRAM_SIZE];
+    memcpy(pm, default_pram, sizeof pm);
+    pm[PM_DRIVER_ID] = APPLE_PROFILE_ID;
+    uint8_t hi = 0, lo = 0;
+    for (int i = 0; i < PM_CHECKSUM; i += 2) { hi ^= pm[i]; lo ^= pm[i + 1]; }
+    pm[PM_CHECKSUM] = hi;
+    pm[PM_CHECKSUM + 1] = lo;
+
+    fdc_init(&lisa->fdc, FDC_ROM_ID_LISA_2_5);
+    memcpy(&lisa->fdc.ram[FDC_PRAM], pm, sizeof pm);
+    lisa->irq_floppy = 0;
+}
+
+/* FDIR shares interrupt level 1 with VIA1 and the retrace latch. */
+static void fdc_sync_irq(lisa_t *lisa) {
+    lisa->irq_floppy = fdc_fdir(&lisa->fdc) ? 1 : 0;
+    int level = 0;
+    if (lisa->irq_vretrace || lisa->irq_via1 || lisa->irq_floppy) level = 1;
+    if (lisa->irq_via2) level = 2;
+    m68k_set_irq(&lisa->cpu, level);
 }
 
 static uint8_t io_read_cb(uint32_t offset) {
@@ -1053,13 +1108,16 @@ static uint8_t io_read_cb(uint32_t offset) {
         return 0xFF;
     }
 
+    if (lisa->faithful_hw && offset >= FDC_IO_BASE && offset < FDC_IO_BASE + FDC_IO_SIZE)
+        return fdc_read(&lisa->fdc, offset - FDC_IO_BASE);
+
     /* Vertical retrace acknowledge — reading clears the IRQ */
     if (offset >= 0xE018 && offset <= 0xE019) {
         lisa->mem.vretrace_irq = false;
         lisa->irq_vretrace = 0;
         /* Recalculate IRQ level */
         int level = 0;
-        if (lisa->irq_via1) level = 1;
+        if (lisa->irq_via1 || lisa->irq_floppy) level = 1;
         if (lisa->irq_via2) level = 2;  /* VIA2/COPS is IRQ level 2 on Lisa */
         m68k_set_irq(&lisa->cpu, level);
         return lisa->mem.vretrace_irq ? 0x80 : 0x00;
@@ -1163,45 +1221,9 @@ static uint8_t io_read_cb(uint32_t offset) {
      *   byte 13 = 0xF0  (terminator: pm_slot=15)
      */
     if (offset >= 0xC181 && offset <= 0xC1FF) {
-        static const uint8_t pram[64] = {
-            0x00, 0x04,  /* [0-1]   version = 4 (cd_pm_version) */
-            0x00, 0x01,  /* [2-3]   timestamp */
-            0x27,        /* [4]     bootVol=2, normCont=7 */
-            0x33,        /* [5]     dimCont=3, beepVol=3 */
-            0xE3,        /* [6]     mouseOn=1, extMem=1, scaleMouse=1, pad=0, doubleClick=3 */
-            0x33,        /* [7]     fadeDelay=3, beginRepeat=3 */
-            0x30,        /* [8]     subRepeat=3, pad=0 */
-            0x01,        /* [9]     cdCount=1 (one CDD entry follows) */
-            0xAE,        /* [10]    CDD[0].byte0 = slot=cd_paraport=10, chan=emptychan=7, idsize=0 */
-            0xF8,        /* [11]    CDD[0].byte1 = dev=emptydev=31, nExt=0, idHi=0 */
-            0x22,        /* [12]    CDD[0].byte2 = driverID=34 (ProFile) */
-            0xF0,        /* [13]    terminator: pm_slot=15 */
-            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, /* [14-29] */
-            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, /* [30-45] */
-            0,0,0,0,0,0,0,0,0,0,0,0,0,0,     /* [46-59] */
-            0x00, 0x00,  /* [60-61] mem_loss */
-            /* [62-63] checksum: XOR of all 32 big-endian words must = 0.
-             * Words: 0004 0001 2733 E333 3001 AEF8 22F0 0000..0000 ????
-             * 0x0004 ^ 0x0001 ^ 0x2733 ^ 0xE333 ^ 0x3001 ^ 0xAEF8 ^ 0x22F0 = 0x780C
-             * so checksum word = 0x780C. */
-            0x78, 0x0C,
-        };
         int byte_idx = (offset - 0xC181) / 2;
         if (byte_idx < 0 || byte_idx >= 64) return 0;
-        if (lisa->faithful_hw) {
-            /* Apple's SYSTEM.CDD numbers the ProFile driver 35 (34 is the
-             * 2-Port Card); patch the ID and redo the XOR checksum. */
-            enum { PM_DRIVER_ID = 12, PM_CHECKSUM = 62, APPLE_PROFILE_ID = 35 };
-            uint8_t pm[64];
-            memcpy(pm, pram, sizeof pm);
-            pm[PM_DRIVER_ID] = APPLE_PROFILE_ID;
-            uint8_t hi = 0, lo = 0;
-            for (int i = 0; i < PM_CHECKSUM; i += 2) { hi ^= pm[i]; lo ^= pm[i + 1]; }
-            pm[PM_CHECKSUM] = hi;
-            pm[PM_CHECKSUM + 1] = lo;
-            return pm[byte_idx];
-        }
-        return pram[byte_idx];
+        return default_pram[byte_idx];
     }
 
     /* Disk controller shared memory */
@@ -1234,12 +1256,18 @@ static void io_write_cb(uint32_t offset, uint8_t val) {
         return;
     }
 
+    if (lisa->faithful_hw && offset >= FDC_IO_BASE && offset < FDC_IO_BASE + FDC_IO_SIZE) {
+        fdc_write(&lisa->fdc, offset - FDC_IO_BASE, val);
+        fdc_sync_irq(lisa);
+        return;
+    }
+
     /* Vertical retrace acknowledge — writing also clears */
     if (offset >= 0xE018 && offset <= 0xE019) {
         lisa->mem.vretrace_irq = false;
         lisa->irq_vretrace = 0;
         int level = 0;
-        if (lisa->irq_via1) level = 1;
+        if (lisa->irq_via1 || lisa->irq_floppy) level = 1;
         if (lisa->irq_via2) level = 2;  /* VIA2/COPS is IRQ level 2 on Lisa */
         m68k_set_irq(&lisa->cpu, level);
         return;
@@ -1463,6 +1491,8 @@ static void io_write_cb(uint32_t offset, uint8_t val) {
 #define PROF_PB_BSY  0x02
 #define PROF_PB_DEN  0x04
 #define PROF_PB_CMD  0x10
+/* Bit 6: DSKDIAG, input — high while the floppy controller is healthy. */
+#define VIA1_PB_DSKDIAG 0x40
 
 static void via1_sync_bsy(lisa_t *lisa) {
     via_set_ca1(&lisa->via1, !profile_bsy(&lisa->prof));
@@ -1489,6 +1519,8 @@ static uint8_t via1_portb_read(void *ctx) {
         val |= PROF_PB_OCD;
     if (!profile_bsy(&lisa->prof))
         val |= PROF_PB_BSY;
+    if (lisa->faithful_hw && fdc_diag(&lisa->fdc))
+        val |= VIA1_PB_DSKDIAG;
     return val;
 }
 
@@ -1519,7 +1551,7 @@ static void via1_irq(bool state, void *ctx) {
     /* Recalculate CPU IRQ level */
     int level = 0;
     if (lisa->irq_vretrace) level = 1;
-    if (lisa->irq_via1) level = 1;
+    if (lisa->irq_via1 || lisa->irq_floppy) level = 1;
     if (lisa->irq_via2) level = 2;
     m68k_set_irq(&lisa->cpu, level);
 }
@@ -1564,6 +1596,10 @@ static uint8_t via2_portb_read(void *ctx) {
     /* Bit 0: data available from COPS */
     if (lisa->cops_rx.count > 0)
         val |= 0x01;
+
+    /* Bit 4: FDIR, the floppy controller's interrupt request. */
+    if (lisa->irq_floppy)
+        val |= 0x10;
 
     /* Bit 6: CRDY — COPS ready for command.
      * After a command is written (via porta_write), CRDY goes low
@@ -1684,7 +1720,7 @@ static void via2_irq(bool state, void *ctx) {
     lisa->irq_via2 = state ? 1 : 0;
     /* Set CPU IRQ to highest active level */
     int level = 0;
-    if (lisa->irq_vretrace || lisa->irq_via1) level = 1;
+    if (lisa->irq_vretrace || lisa->irq_via1 || lisa->irq_floppy) level = 1;
     if (lisa->irq_via2) level = 2;  /* VIA2/COPS is IRQ level 2 on Lisa */
     m68k_set_irq(&lisa->cpu, level);
 }
@@ -1803,6 +1839,7 @@ void lisa_set_faithful_hw(lisa_t *lisa, bool on) {
     lisa->mem.faithful_hw = on;
     extern bool g_faithful_hw;
     g_faithful_hw = on;
+    if (on) fdc_power_up(lisa);
 }
 
 void lisa_reset(lisa_t *lisa) {
@@ -1812,6 +1849,7 @@ void lisa_reset(lisa_t *lisa) {
     via_reset(&lisa->via2);
     /* Real hardware powers up with the retrace interrupt disabled. */
     if (lisa->faithful_hw) lisa->mem.vretrace_enabled = false;
+    if (lisa->faithful_hw) fdc_power_up(lisa);
 
     /* Cold reset: clear video RAM (both framebuffer pages) and the
      * rendered framebuffer so the display goes blank instead of
@@ -3240,7 +3278,7 @@ int lisa_run_frame(lisa_t *lisa) {
         lisa->mem.vretrace_irq = false;
         lisa->irq_vretrace = 0;
         level = 0;
-        if (lisa->irq_via1) level = 1;
+        if (lisa->irq_via1 || lisa->irq_floppy) level = 1;
         if (lisa->irq_via2) level = 2;  /* VIA2/COPS is IRQ level 2 on Lisa */
         m68k_set_irq(&lisa->cpu, level);
     }

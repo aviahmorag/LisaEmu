@@ -14,6 +14,7 @@ SOURCES = $(SRCDIR)/m68k.c \
           $(SRCDIR)/lisa_mmu.c \
           $(SRCDIR)/via6522.c \
           $(SRCDIR)/profile.c \
+          $(SRCDIR)/floppy.c \
           $(SRCDIR)/lisa.c \
           $(SRCDIR)/lisa_bridge.c \
           $(SRCDIR)/boot_progress.c \
@@ -124,6 +125,11 @@ TEST_PROFILE = $(BUILDDIR)/test_profile
 $(TEST_PROFILE): $(SRCDIR)/test_profile.c $(SRCDIR)/profile.c $(SRCDIR)/via6522.c $(SRCDIR)/profile.h $(SRCDIR)/via6522.h | $(BUILDDIR)
 	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
 
+TEST_FLOPPY = $(BUILDDIR)/test_floppy
+
+$(TEST_FLOPPY): $(SRCDIR)/test_floppy.c $(SRCDIR)/floppy.c $(SRCDIR)/floppy.h | $(BUILDDIR)
+	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
+
 TEST_MMU = $(BUILDDIR)/test_mmu
 
 $(TEST_MMU): $(SRCDIR)/test_mmu.c $(SRCDIR)/lisa_mmu.c $(SRCDIR)/lisa_mmu.h | $(BUILDDIR)
@@ -134,8 +140,9 @@ TEST_M68K = $(BUILDDIR)/test_m68k
 $(TEST_M68K): $(SRCDIR)/test_m68k.c $(SRCDIR)/m68k.c $(SRCDIR)/boot_progress.c $(SRCDIR)/m68k.h | $(BUILDDIR)
 	$(CC) $(CFLAGS) -Wno-unused-but-set-variable -o $@ $(filter %.c,$^)
 
-test: $(TEST_NESTED_RECOVER) $(TEST_PROFILE) $(TEST_MMU) $(TEST_M68K)
+test: $(TEST_NESTED_RECOVER) $(TEST_PROFILE) $(TEST_FLOPPY) $(TEST_MMU) $(TEST_M68K)
 	@./$(TEST_NESTED_RECOVER)
 	@./$(TEST_PROFILE)
+	@./$(TEST_FLOPPY)
 	@./$(TEST_MMU)
 	@./$(TEST_M68K)

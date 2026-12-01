@@ -10,6 +10,7 @@
 #include "lisa_mmu.h"
 #include "via6522.h"
 #include "profile.h"
+#include "floppy.h"
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -86,11 +87,13 @@ typedef struct {
     profile_disk_t profile;     /* Old simplified ProFile (TODO: remove) */
     profile_t      prof;        /* New protocol-accurate ProFile */
     floppy_disk_t  floppy;
+    fdc_t          fdc;         /* Floppy controller; driven in faithful_hw only */
 
     /* IRQ management */
     int          irq_via1;
     int          irq_via2;
     int          irq_vretrace;
+    int          irq_floppy;    /* FDIR, level 1 */
 
     /* Accurate hardware behavior for booting real Apple-built images.
      * The from-source path still relies on the legacy approximations. */
