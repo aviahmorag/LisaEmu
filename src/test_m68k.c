@@ -1,0 +1,292 @@
+/* Tests for 68000 bus-error and address-error exceptions: the 14-byte frame
+ * and the CPU state Lisa OS's BUS_ERR handler (source-EXCEPASM.TEXT) relies
+ * on to restart TST, JSR, JMP, RTS and RTE after loading a segment. */
+#include "m68k.h"
+#include "lisa_mmu.h"
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+/* Emulator-core symbols m68k.c's boot diagnostics link against. */
+int g_slr_enforce;
+uint32_t g_hle_smt_base, hle_addr_system_error;
+bool lisa_hle_enter_loader(m68k_t *c) { (void)c; return false; }
+bool lisa_hle_p115_fixup_pending(void) { return false; }
+void lisa_hle_p115_clear(void) {}
+void lisa_hle_prog_mmu(uint32_t d, uint32_t i, uint32_t n, uint32_t b) { (void)d; (void)i; (void)n; (void)b; }
+uint8_t lisa_mem_read_phys8(uint32_t a) { (void)a; return 0; }
+uint16_t lisa_mem_read_phys16(uint32_t a) { (void)a; return 0; }
+uint32_t lisa_mem_read_phys32(uint32_t a) { (void)a; return 0; }
+bool lisa_mmu_seg_info(int c, int s, uint16_t *o, uint16_t *l, uint8_t *ch) {
+    (void)c; (void)s; (void)o; (void)l; (void)ch; return false;
+}
+uint32_t lisa_mmu_xlate_info(uint32_t a, int *s, uint16_t *o, uint16_t *l, uint8_t *ch) {
+    (void)s; (void)o; (void)l; (void)ch; return a;
+}
+
+extern bool g_faithful_hw;
+
+#define MEM_SIZE    0x100000
+#define ABSENT_LO   0x40000     /* stands in for a segment the MMU refuses */
+#define ABSENT_HI   0x60000
+#define CODE        0x2000
+#define USER_SP     0x60100
+#define SUPER_SP    0x8000
+#define BUS_HANDLER 0x400
+#define ADR_HANDLER 0x500
+
+static uint8_t ram[MEM_SIZE];
+static m68k_t cpu;
+static bool absent;
+static int failures = 0;
+static FILE *out;
+
+#define CHECK(cond, ...) do { \
+    if (!(cond)) { fprintf(out, "  FAIL: "); fprintf(out, __VA_ARGS__); fprintf(out, "\n"); failures++; } \
+} while (0)
+
+static void bus(uint32_t addr, bool write) {
+    if (absent && addr >= ABSENT_LO && addr < ABSENT_HI) m68k_bus_error(&cpu, addr, write);
+}
+
+static uint8_t r8(uint32_t a) { bus(a, false); return ram[a % MEM_SIZE]; }
+static uint16_t r16(uint32_t a) { return (uint16_t)(r8(a) << 8 | r8(a + 1)); }
+static uint32_t r32(uint32_t a) { return (uint32_t)r16(a) << 16 | r16(a + 2); }
+static void w8(uint32_t a, uint8_t v) { bus(a, true); ram[a % MEM_SIZE] = v; }
+static void w16(uint32_t a, uint16_t v) { w8(a, (uint8_t)(v >> 8)); w8(a + 1, (uint8_t)v); }
+static void w32(uint32_t a, uint32_t v) { w16(a, (uint16_t)(v >> 16)); w16(a + 2, (uint16_t)v); }
+
+static uint16_t peek16(uint32_t a) { return (uint16_t)(ram[a] << 8 | ram[a + 1]); }
+static uint32_t peek32(uint32_t a) { return (uint32_t)peek16(a) << 16 | peek16(a + 2); }
+static void poke16(uint32_t a, uint16_t v) { ram[a] = (uint8_t)(v >> 8); ram[a + 1] = (uint8_t)v; }
+static void poke32(uint32_t a, uint32_t v) { poke16(a, (uint16_t)(v >> 16)); poke16(a + 2, (uint16_t)v); }
+
+/* Fresh machine with the given words at CODE, about to execute them. */
+static void start(bool user, const uint16_t *code, int words) {
+    memset(ram, 0, sizeof(ram));
+    m68k_init(&cpu);
+    cpu.read8 = r8; cpu.read16 = r16; cpu.read32 = r32;
+    cpu.write8 = w8; cpu.write16 = w16; cpu.write32 = w32;
+    poke32(0, SUPER_SP);
+    poke32(4, CODE);
+    poke32(VEC_BUS_ERROR * 4, BUS_HANDLER);
+    poke32(VEC_ADDRESS_ERROR * 4, ADR_HANDLER);
+    for (int i = 0; i < words; i++) poke16(CODE + 2 * i, code[i]);
+    absent = false;
+    m68k_reset(&cpu);
+    g_faithful_hw = true;
+    absent = true;
+    if (user) {
+        cpu.ssp = cpu.a[7];
+        cpu.a[7] = USER_SP;
+        cpu.sr = 0x0000;
+    }
+}
+
+static void step(void) { m68k_execute(&cpu, 1); }
+
+typedef struct { uint16_t ssw; uint32_t addr; uint16_t ir, sr; uint32_t pc; } frame_t;
+
+static frame_t frame(void) {
+    uint32_t sp = cpu.a[7];
+    frame_t f = { peek16(sp), peek32(sp + 2), peek16(sp + 6), peek16(sp + 8), peek32(sp + 10) };
+    return f;
+}
+
+#define SSW_READ     0x10
+#define SSW_NOT_INSN 0x08
+#define FC_USER_DATA 1
+#define FC_USER_PROG 2
+#define FC_SUPER_DATA 5
+#define FC_SUPER_PROG 6
+
+static void check_bus_error_taken(const char *what, uint32_t ssp_before) {
+    CHECK(cpu.pc == BUS_HANDLER, "%s: must vector through vector 2 (PC=$%X)", what, cpu.pc);
+    CHECK(cpu.sr & SR_SUPERVISOR, "%s: handler must run in supervisor state", what);
+    CHECK(cpu.a[7] == ssp_before - 14, "%s: frame must be 14 bytes on the supervisor stack", what);
+}
+
+static void test_tst_stack_probe(void) {
+    /* TST.W -$200(A7): the stack-growth probe Lisa Pascal emits at procedure entry. */
+    static const uint16_t code[] = { 0x4A6F, 0xFE00, 0x4E71 };
+    start(true, code, 3);
+    step();
+    check_bus_error_taken("TST", SUPER_SP);
+    frame_t f = frame();
+    CHECK(f.addr == USER_SP - 0x200, "TST: access address (got $%X)", f.addr);
+    CHECK(f.ir == 0x4A6F, "TST: instruction register (got $%X)", f.ir);
+    CHECK(f.sr == 0x0000, "TST: SR at the time of the fault (got $%X)", f.sr);
+    CHECK(f.pc == CODE + 2, "TST: handler backs the PC up by 2 to retry (got $%X)", f.pc);
+    CHECK((f.ssw & 0x1F) == (SSW_READ | FC_USER_DATA), "TST: status word (got $%X)", f.ssw);
+    CHECK(cpu.usp == USER_SP, "TST: user stack pointer must be untouched");
+}
+
+static void test_restart_like_lisa_os(void) {
+    /* What BUS_ERR does for a TST once the segment is in: PC-2, pop 8, RTE. */
+    static const uint16_t code[] = { 0x4A6F, 0xFE00, 0x7E2A /* MOVEQ #42,D7 */ };
+    static const uint16_t handler[] = { 0x55AF, 0x000A, 0x504F, 0x4E73 };
+    start(true, code, 3);
+    for (int i = 0; i < 4; i++) poke16(BUS_HANDLER + 2 * i, handler[i]);
+    step();
+    absent = false;
+    step(); step(); step();
+    CHECK(cpu.pc == CODE && !(cpu.sr & SR_SUPERVISOR), "restart: RTE must return to the TST (PC=$%X)", cpu.pc);
+    CHECK(cpu.a[7] == USER_SP && cpu.ssp == SUPER_SP, "restart: both stacks must be balanced");
+    step(); step();
+    CHECK(cpu.d[7] == 42, "restart: execution must continue past the TST");
+}
+
+static void test_jsr_forms(void) {
+    static const struct { const char *name; uint16_t code[3]; uint32_t len; } forms[] = {
+        { "JSR abs.L",   { 0x4EB9, 0x0004, 0x0000 }, 6 },
+        { "JSR d16(A0)", { 0x4EA8, 0x0010, 0x4E71 }, 4 },
+        { "JSR (A0)",    { 0x4E90, 0x4E71, 0x4E71 }, 2 },
+    };
+    for (int i = 0; i < 3; i++) {
+        start(true, forms[i].code, 3);
+        cpu.a[0] = ABSENT_LO;
+        step();
+        check_bus_error_taken(forms[i].name, SUPER_SP);
+        frame_t f = frame();
+        CHECK(f.pc == CODE + forms[i].len, "%s: stacked PC is the return address (got $%X)", forms[i].name, f.pc);
+        CHECK(f.ir == forms[i].code[0], "%s: instruction register (got $%X)", forms[i].name, f.ir);
+        CHECK((f.addr & 0xFE0000) == ABSENT_LO, "%s: access address is the target (got $%X)", forms[i].name, f.addr);
+        CHECK((f.ssw & 0x1F) == (SSW_READ | FC_USER_PROG), "%s: status word (got $%X)", forms[i].name, f.ssw);
+        CHECK(cpu.usp == USER_SP, "%s: nothing may be pushed before the target is fetched", forms[i].name);
+    }
+}
+
+static void test_jmp_forms(void) {
+    static const struct { const char *name; uint16_t code[3]; } forms[] = {
+        { "JMP abs.L", { 0x4EF9, 0x0004, 0x0000 } },
+        { "JMP (A0)",  { 0x4ED0, 0x4E71, 0x4E71 } },
+    };
+    for (int i = 0; i < 2; i++) {
+        start(true, forms[i].code, 3);
+        cpu.a[0] = ABSENT_LO;
+        step();
+        check_bus_error_taken(forms[i].name, SUPER_SP);
+        frame_t f = frame();
+        CHECK(f.pc == CODE + 2, "%s: handler backs the PC up by 2 (got $%X)", forms[i].name, f.pc);
+        CHECK(f.ir == forms[i].code[0], "%s: instruction register (got $%X)", forms[i].name, f.ir);
+        CHECK(f.addr == ABSENT_LO, "%s: access address is the target (got $%X)", forms[i].name, f.addr);
+    }
+}
+
+static void test_rts(void) {
+    static const uint16_t code[] = { 0x4E75 };
+    start(true, code, 1);
+    cpu.a[7] = USER_SP - 4;
+    poke32(USER_SP - 4, ABSENT_LO + 0x204);
+    step();
+    check_bus_error_taken("RTS", SUPER_SP);
+    frame_t f = frame();
+    CHECK(f.pc == CODE + 2 && f.ir == 0x4E75, "RTS: PC/IR (got $%X/$%X)", f.pc, f.ir);
+    CHECK(f.addr == ABSENT_LO + 0x204, "RTS: access address is the return address (got $%X)", f.addr);
+    CHECK(cpu.usp == USER_SP, "RTS: return address is already popped; the handler backs USP up by 4");
+}
+
+static void test_rte(void) {
+    static const uint16_t code[] = { 0x4E73 };
+    start(false, code, 1);
+    cpu.usp = USER_SP;
+    cpu.a[7] = SUPER_SP - 6;
+    poke16(SUPER_SP - 6, 0x0004);
+    poke32(SUPER_SP - 4, ABSENT_LO + 0x10);
+    step();
+    check_bus_error_taken("RTE", SUPER_SP);
+    frame_t f = frame();
+    CHECK(f.ir == 0x4E73, "RTE: instruction register (got $%X)", f.ir);
+    CHECK(f.sr == 0x0004, "RTE: stacked SR is the one RTE restored (got $%X)", f.sr);
+    CHECK(f.addr == ABSENT_LO + 0x10, "RTE: handler resumes at the access address (got $%X)", f.addr);
+    CHECK((f.ssw & 0x1F) == (SSW_READ | FC_USER_PROG), "RTE: target is fetched in user state (got $%X)", f.ssw);
+}
+
+static void test_write_fault(void) {
+    static const uint16_t code[] = { 0x3080 };  /* MOVE.W D0,(A0) */
+    start(false, code, 1);
+    cpu.a[0] = ABSENT_LO;
+    step();
+    check_bus_error_taken("write", SUPER_SP);
+    frame_t f = frame();
+    CHECK((f.ssw & 0x1F) == FC_SUPER_DATA, "write: R/W clear, supervisor data (got $%X)", f.ssw);
+    CHECK(f.sr == 0x2700, "write: stacked SR (got $%X)", f.sr);
+    CHECK(peek16(ABSENT_LO) == 0, "write: the refused cycle must not reach memory");
+}
+
+static void test_opcode_fetch_fault(void) {
+    static const uint16_t code[] = { 0x4E71 };
+    start(false, code, 1);
+    cpu.pc = ABSENT_LO;
+    step();
+    check_bus_error_taken("fetch", SUPER_SP);
+    CHECK((frame().ssw & 0x1F) == (SSW_READ | FC_SUPER_PROG), "fetch: program space (got $%X)", frame().ssw);
+}
+
+static void test_address_error(void) {
+    static const uint16_t code[] = { 0x3010 };  /* MOVE.W (A0),D0 */
+    start(true, code, 1);
+    cpu.a[0] = 0x3001;
+    step();
+    CHECK(cpu.pc == ADR_HANDLER, "odd word read must vector through vector 3 (PC=$%X)", cpu.pc);
+    frame_t f = frame();
+    CHECK(cpu.a[7] == SUPER_SP - 14, "address error uses the 14-byte frame");
+    CHECK(f.addr == 0x3001 && f.ir == 0x3010 && f.pc == CODE + 2, "address error frame");
+
+    start(true, code, 1);
+    cpu.a[0] = 0x3001;
+    cpu.sr = 0x0000;
+    static const uint16_t byte_read[] = { 0x1010 };  /* MOVE.B (A0),D0 */
+    poke16(CODE, byte_read[0]);
+    step();
+    CHECK(cpu.pc == CODE + 2, "odd byte read is legal");
+}
+
+static void test_double_fault_halts(void) {
+    static const uint16_t code[] = { 0x3010, 0x4E71 };
+    start(false, code, 2);
+    cpu.a[0] = ABSENT_LO;
+    cpu.a[7] = ABSENT_LO + 0x100;
+    step();
+    CHECK(cpu.halted, "a fault while stacking the bus-error frame must halt the CPU");
+    uint32_t pc = cpu.pc;
+    step();
+    CHECK(cpu.pc == pc, "a halted CPU must not execute");
+}
+
+static void test_legacy_cpu_has_no_group0(void) {
+    static const uint16_t code[] = { 0x3010, 0x4A6F, 0xFE00 };
+    start(true, code, 3);
+    g_faithful_hw = false;
+    cpu.a[0] = 0x3001;
+    step();
+    CHECK(cpu.pc == CODE + 2, "legacy mode must not raise address errors");
+    step();
+    CHECK(cpu.pc == CODE + 6 && !(cpu.sr & SR_SUPERVISOR), "legacy mode must not raise bus errors");
+}
+
+int main(void) {
+    /* m68k.c traces every exception on both streams; keep test output readable. */
+    out = fdopen(dup(STDOUT_FILENO), "w");
+    if (!out || !freopen("/dev/null", "w", stderr) || !freopen("/dev/null", "w", stdout)) {
+        perror("redirect");
+        return 1;
+    }
+    test_tst_stack_probe();
+    test_restart_like_lisa_os();
+    test_jsr_forms();
+    test_jmp_forms();
+    test_rts();
+    test_rte();
+    test_write_fault();
+    test_opcode_fetch_fault();
+    test_address_error();
+    test_double_fault_halts();
+    test_legacy_cpu_has_no_group0();
+    if (failures) {
+        fprintf(out, "%d FAILED\n", failures);
+        return 1;
+    }
+    fprintf(out, "CPU fault tests passed\n");
+    return 0;
+}

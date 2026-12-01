@@ -129,7 +129,13 @@ TEST_MMU = $(BUILDDIR)/test_mmu
 $(TEST_MMU): $(SRCDIR)/test_mmu.c $(SRCDIR)/lisa_mmu.c $(SRCDIR)/lisa_mmu.h | $(BUILDDIR)
 	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
 
-test: $(TEST_NESTED_RECOVER) $(TEST_PROFILE) $(TEST_MMU)
+TEST_M68K = $(BUILDDIR)/test_m68k
+
+$(TEST_M68K): $(SRCDIR)/test_m68k.c $(SRCDIR)/m68k.c $(SRCDIR)/boot_progress.c $(SRCDIR)/m68k.h | $(BUILDDIR)
+	$(CC) $(CFLAGS) -Wno-unused-but-set-variable -o $@ $(filter %.c,$^)
+
+test: $(TEST_NESTED_RECOVER) $(TEST_PROFILE) $(TEST_MMU) $(TEST_M68K)
 	@./$(TEST_NESTED_RECOVER)
 	@./$(TEST_PROFILE)
 	@./$(TEST_MMU)
+	@./$(TEST_M68K)

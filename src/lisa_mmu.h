@@ -94,6 +94,11 @@ typedef struct {
     /* I/O read/write callbacks */
     uint8_t  (*io_read)(uint32_t addr);
     void     (*io_write)(uint32_t addr, uint8_t val);
+
+    /* faithful_hw only: an access the segment's limit/access bits forbid.
+     * Does not return when the CPU aborts the instruction; when it does
+     * return, the access was a debugger-style peek and goes ahead. */
+    void     (*bus_fault)(uint32_t addr, bool write);
 } lisa_mem_t;
 
 /* Public API */
@@ -107,6 +112,10 @@ uint32_t lisa_mem_read32(lisa_mem_t *mem, uint32_t addr);
 void lisa_mem_write8(lisa_mem_t *mem, uint32_t addr, uint8_t val);
 void lisa_mem_write16(lisa_mem_t *mem, uint32_t addr, uint16_t val);
 void lisa_mem_write32(lisa_mem_t *mem, uint32_t addr, uint32_t val);
+
+/* Whether the segment registers permit this access (offset is within the
+ * 128 KB segment). I/O segments have no limit; unused segments permit nothing. */
+bool lisa_mmu_access_ok(uint16_t slr, uint32_t offset, bool write);
 
 /* Tell the MMU the CPU's privilege level for the accesses that follow. */
 void lisa_mem_set_supervisor(lisa_mem_t *mem, bool supervisor);

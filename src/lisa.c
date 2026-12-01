@@ -949,6 +949,10 @@ static lisa_mem_t *cpu_mem(void) {
     return &g_lisa->mem;
 }
 
+static void mem_bus_fault_cb(uint32_t addr, bool write) {
+    m68k_bus_error(&g_lisa->cpu, addr, write);
+}
+
 static uint8_t mem_read8_cb(uint32_t addr) {
     return lisa_mem_read8(cpu_mem(), addr);
 }
@@ -1745,6 +1749,7 @@ void lisa_init(lisa_t *lisa) {
     cops_queue_init(&lisa->cops_rx);
 
     /* Wire CPU to memory */
+    lisa->mem.bus_fault = mem_bus_fault_cb;
     lisa->cpu.read8 = mem_read8_cb;
     lisa->cpu.read16 = mem_read16_cb;
     lisa->cpu.read32 = mem_read32_cb;

@@ -72,6 +72,18 @@ typedef struct {
     /* Prefetch */
     uint16_t ir;         /* Current instruction register */
 
+    /* Bus/address error (group 0) state; see m68k_bus_error */
+    uint32_t inst_pc;        /* Address of the instruction being executed */
+    uint32_t fault_addr;
+    uint32_t probe_pc;       /* PC a real 68000 holds while prefetching a jump target */
+    uint8_t  fault_vector;
+    bool     fault_write;
+    bool     fault_armed;    /* The CPU itself is on the bus (not a diagnostic peek) */
+    bool     fault_stacking; /* Building a group-0 frame; a second fault halts */
+    bool     fetching;       /* Current bus cycle is an instruction-stream read */
+    bool     probing;        /* Current bus cycle is a jump-target prefetch */
+    bool     in_exception;   /* Stacking an interrupt/trace frame (SSW I/N bit) */
+
     /* Callbacks for memory access */
     uint8_t  (*read8)(uint32_t addr);
     uint16_t (*read16)(uint32_t addr);
@@ -93,6 +105,12 @@ void m68k_reset(m68k_t *cpu);
 int  m68k_execute(m68k_t *cpu, int target_cycles);
 void m68k_set_irq(m68k_t *cpu, int level);
 void m68k_pulse_reset(m68k_t *cpu);
+
+/* Report that the bus cycle in progress was refused (MMU fault, bus timeout).
+ * When the CPU is mid-instruction this abandons it and does not return; the
+ * bus-error exception is taken before the next instruction. Otherwise it
+ * returns and the caller completes the access. */
+void m68k_bus_error(m68k_t *cpu, uint32_t addr, bool write);
 
 /* For debugger */
 uint32_t m68k_get_pc(m68k_t *cpu);

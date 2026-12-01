@@ -292,7 +292,24 @@ static int slr_log_count = 0;
  * static flag is safe. */
 static int g_slr_violation = 0;
 
-static uint32_t mmu_translate(lisa_mem_t *mem, uint32_t addr) {
+/* Limit encoding per DO_AN_MMU (source-LDASM.TEXT): memory segments hold
+ * twos_comp(pages) and are valid from page 0 up; stack segments hold
+ * pages-1 and are valid from the top of the segment down. */
+bool lisa_mmu_access_ok(uint16_t slr, uint32_t offset, bool write) {
+    unsigned page = (offset >> 9) & 0xFF;
+    unsigned edge = 0xFF - (slr & 0xFF);
+    switch (slr & SLR_MASK) {
+        case SLR_IO_SPACE:
+        case SLR_SIO_SPACE: return true;
+        case SLR_RO_MEM:    return !write && page <= edge;
+        case SLR_RW_MEM:    return page <= edge;
+        case SLR_RO_STK:    return !write && page >= edge;
+        case SLR_RW_STK:    return page >= edge;
+        default:            return false;
+    }
+}
+
+static uint32_t mmu_translate(lisa_mem_t *mem, uint32_t addr, bool write) {
     if (!mem->mmu_enabled)
         return addr;
 
@@ -321,6 +338,12 @@ static uint32_t mmu_translate(lisa_mem_t *mem, uint32_t addr) {
     uint16_t slr_type = s->slr & SLR_MASK;
     if (slr_type == SLR_IO_SPACE || slr_type == SLR_SIO_SPACE) {
         return 0xFC0000 | offset;  /* Direct offset into I/O space */
+    }
+
+    if (mem->faithful_hw) {
+        if (mem->bus_fault && !lisa_mmu_access_ok(s->slr, offset, write))
+            mem->bus_fault(addr, write);
+        return phys & 0xFFFFFF;
     }
 
     /* P128p — SLR limit enforcement (lazy init).
@@ -411,6 +434,21 @@ static inline int addr_region(uint32_t addr) {
     return 0;                                  /* RAM */
 }
 
+/* The setup and context latches are strobed by address alone, so a read
+ * flips them just as a write does; Apple's code uses TST.B on them. */
+static void latch_strobe(lisa_mem_t *mem, uint32_t offset) {
+    switch (offset & ~1u) {
+        case IO_SETUP_SET:   mem->setup_mode = true;  break;
+        case IO_SETUP_RESET: mem->setup_mode = false; break;
+        case IO_SEG1_CLEAR:  mem->segment1 = 0;       break;
+        case IO_SEG1_SET:    mem->segment1 = 1;       break;
+        case IO_SEG2_CLEAR:  mem->segment2 = 0;       break;
+        case IO_SEG2_SET:    mem->segment2 = 2;       break;
+        default: return;
+    }
+    mem->current_context = compute_context(mem);
+}
+
 uint8_t lisa_mem_read8(lisa_mem_t *mem, uint32_t addr) {
     addr &= 0xFFFFFF;
 
@@ -433,7 +471,7 @@ uint8_t lisa_mem_read8(lisa_mem_t *mem, uint32_t addr) {
 
     switch (addr_region(addr)) {
         case 0: { /* RAM */
-            uint32_t phys = mmu_translate(mem, addr);
+            uint32_t phys = mmu_translate(mem, addr, false);
             /* P128p — if mmu_translate flagged an SLR violation, return a
              * safe value (0) instead of indexing into RAM with a phys we
              * shouldn't trust. The violation has already been logged. */
@@ -450,6 +488,7 @@ uint8_t lisa_mem_read8(lisa_mem_t *mem, uint32_t addr) {
             return mem->ram[phys];
         }
         case 1: /* I/O */
+            if (mem->faithful_hw) latch_strobe(mem, addr - LISA_IO_BASE);
             if (mem->io_read)
                 return mem->io_read(addr - LISA_IO_BASE);
             return 0xFF;
@@ -554,7 +593,7 @@ void lisa_mem_write8(lisa_mem_t *mem, uint32_t addr, uint8_t val) {
 
     switch (addr_region(addr)) {
         case 0: { /* RAM */
-            uint32_t phys = mmu_translate(mem, addr);
+            uint32_t phys = mmu_translate(mem, addr, true);
             /* P128p — drop writes that would land outside the SLR limit.
              * The violation has been logged inside mmu_translate. */
             if (slr_take_violation())

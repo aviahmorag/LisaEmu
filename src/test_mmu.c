@@ -112,6 +112,127 @@ static void test_legacy_mode_ignores_supervisor(void) {
     CHECK(mem.current_context == ctx, "legacy mode must not derive the context from the S bit");
 }
 
+/* Records what the MMU reports instead of aborting, like a debugger peek. */
+static int fault_count;
+static uint32_t fault_addr;
+static bool fault_write;
+
+static void record_fault(uint32_t addr, bool write) {
+    fault_count++;
+    fault_addr = addr;
+    fault_write = write;
+}
+
+static void program(int seg, uint16_t slr, uint16_t sor) {
+    latch(SETUP_ON);
+    lisa_mem_write16(&mem, SLIM(seg), slr);
+    lisa_mem_write16(&mem, SORG(seg), sor);
+    latch(SETUP_OFF);
+}
+
+static int faults_on_read(uint32_t addr) {
+    fault_count = 0;
+    (void)lisa_mem_read8(&mem, addr);
+    return fault_count;
+}
+
+static int faults_on_write(uint32_t addr) {
+    fault_count = 0;
+    lisa_mem_write8(&mem, addr, 0x55);
+    return fault_count;
+}
+
+static void test_access_table(void) {
+    CHECK(lisa_mmu_access_ok(0x7F9, 6 << 9, true), "RW mem: last page in limit");
+    CHECK(!lisa_mmu_access_ok(0x7F9, 7 << 9, false), "RW mem: first page past limit");
+    CHECK(lisa_mmu_access_ok(0x700, 0x1FFFF, true), "RW mem: limit 0 means the whole 128 KB");
+    CHECK(lisa_mmu_access_ok(0x5F9, 0, false), "RO mem: read");
+    CHECK(!lisa_mmu_access_ok(0x5F9, 0, true), "RO mem: write");
+    CHECK(lisa_mmu_access_ok(0x603, 0x1FFFF, true), "RW stack: top of segment");
+    CHECK(lisa_mmu_access_ok(0x603, 252 << 9, true), "RW stack: lowest page of a 4-page stack");
+    CHECK(!lisa_mmu_access_ok(0x603, (252 << 9) - 1, false), "RW stack: below the stack");
+    CHECK(lisa_mmu_access_ok(0x403, 0x1FFFF, false), "RO stack: read");
+    CHECK(!lisa_mmu_access_ok(0x403, 0x1FFFF, true), "RO stack: write");
+    CHECK(!lisa_mmu_access_ok(0xC00, 0, false), "unused: read");
+    CHECK(!lisa_mmu_access_ok(0xC00, 0, true), "unused: write");
+    CHECK(lisa_mmu_access_ok(0x900, 0x1FFFF, true), "I/O space has no limit");
+    CHECK(lisa_mmu_access_ok(0xF00, 0x1FFFF, true), "special I/O space has no limit");
+    CHECK(!lisa_mmu_access_ok(0x000, 0, false), "undefined access code permits nothing");
+}
+
+static void test_faults_reported(void) {
+    boot(true);
+    mem.bus_fault = record_fault;
+
+    program(3, 0xC00, 0x000);
+    CHECK(faults_on_read(SEG(3) + 0x4000) == 1, "read of an unused segment must fault");
+    CHECK(fault_addr == SEG(3) + 0x4000 && !fault_write, "fault must carry the logical address");
+    CHECK(faults_on_write(SEG(3) + 0x4000) == 1 && fault_write, "write to an unused segment must fault");
+
+    program(4, 0x7F9, 0x100);
+    CHECK(faults_on_read(SEG(4) + 0x200) == 0, "read inside the limit must not fault");
+    CHECK(faults_on_write(SEG(4) + (7 << 9) - 1) == 0, "last byte inside the limit must not fault");
+    CHECK(faults_on_read(SEG(4) + (7 << 9)) == 1, "first byte past the limit must fault");
+
+    program(5, 0x5F9, 0x100);
+    CHECK(faults_on_read(SEG(5) + 0x200) == 0, "read of a read-only segment must not fault");
+    CHECK(faults_on_write(SEG(5) + 0x200) == 1, "write to a read-only segment must fault");
+
+    program(6, 0x603, 0x100);
+    CHECK(faults_on_write(SEG(6) + 0x1FFFE) == 0, "top of a stack segment must not fault");
+    CHECK(faults_on_read(SEG(6) + (252 << 9) - 2) == 1, "below the stack limit must fault");
+
+    CHECK(faults_on_read(SEG(7) + 0x4000) == 0, "a segment never programmed passes through");
+
+    /* A 16-bit access reports the byte that crossed the limit. */
+    fault_count = 0;
+    (void)lisa_mem_read32(&mem, SEG(4) + (7 << 9) - 2);
+    CHECK(fault_count == 2 && fault_addr == SEG(4) + (7 << 9) + 1,
+          "long straddling the limit must fault on its second word only");
+}
+
+static void test_user_context_faults(void) {
+    boot(true);
+    mem.bus_fault = record_fault;
+    program(2, 0x700, 0x100);
+    latch(SEG1_ON);
+    program(2, 0xC00, 0x000);
+    CHECK(faults_on_read(SEG(2) + 0x4000) == 0, "supervisor uses context 0, where the segment is mapped");
+    lisa_mem_set_supervisor(&mem, false);
+    CHECK(faults_on_read(SEG(2) + 0x4000) == 1, "user state uses context 1, where it is unused");
+    lisa_mem_set_supervisor(&mem, true);
+}
+
+static void test_legacy_mode_never_faults(void) {
+    boot(false);
+    mem.bus_fault = record_fault;
+    program(3, 0xC00, 0x000);
+    program(5, 0x5F9, 0x100);
+    CHECK(faults_on_read(SEG(3) + 0x4000) == 0, "legacy mode must not report unused segments");
+    CHECK(faults_on_write(SEG(5) + 0x200) == 0, "legacy mode must not report read-only writes");
+}
+
+static void test_latches_strobe_on_read(void) {
+    boot(true);
+    (void)lisa_mem_read8(&mem, SETUP_ON);
+    CHECK(mem.setup_mode, "reading the setup-on latch must turn setup on");
+    (void)lisa_mem_read8(&mem, SETUP_OFF);
+    CHECK(!mem.setup_mode, "reading the setup-off latch must turn setup off");
+    (void)lisa_mem_read8(&mem, SEG1_ON);
+    (void)lisa_mem_read8(&mem, SEG2_ON);
+    CHECK(mem.segment1 == 1 && mem.segment2 == 2, "reading the SEG latches must set them");
+    lisa_mem_set_supervisor(&mem, false);
+    CHECK(mem.current_context == 4, "user state must follow latches set by reads");
+    lisa_mem_set_supervisor(&mem, true);
+    (void)lisa_mem_read8(&mem, SEG1_OFF);
+    (void)lisa_mem_read8(&mem, SEG2_OFF);
+    CHECK(mem.segment1 == 0 && mem.segment2 == 0, "reading the SEG latches must clear them");
+
+    boot(false);
+    (void)lisa_mem_read8(&mem, SETUP_ON);
+    CHECK(!mem.setup_mode, "legacy mode keeps write-only latches");
+}
+
 int main(void) {
     /* lisa_mmu.c traces every register write; keep test output readable. */
     if (!freopen("/dev/null", "w", stderr)) { perror("freopen"); return 1; }
@@ -119,6 +240,11 @@ int main(void) {
     test_user_state_uses_selected_context();
     test_setup_address_decode();
     test_legacy_mode_ignores_supervisor();
+    test_access_table();
+    test_faults_reported();
+    test_user_context_faults();
+    test_legacy_mode_never_faults();
+    test_latches_strobe_on_read();
     if (failures) {
         printf("%d FAILED\n", failures);
         return 1;

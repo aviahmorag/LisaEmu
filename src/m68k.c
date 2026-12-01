@@ -9,12 +9,40 @@
 #include "m68k.h"
 #include "lisa_mmu.h"
 #include "boot_progress.h"
+#include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 /* Set by lisa_set_faithful_hw: legacy address-keyed shortcuts stay off. */
 bool g_faithful_hw = false;
+
+/* Where m68k_execute resumes after a bus cycle aborts the instruction. */
+static jmp_buf g_fault_jmp;
+
+static void raise_group0(m68k_t *cpu, int vector, uint32_t addr, bool write) {
+    if (!g_faithful_hw || !cpu->fault_armed) return;
+    if (cpu->fault_stacking) {
+        fprintf(stderr, "CPU HALTED: double bus fault (vector %d, addr=$%08X %s) while stacking "
+                "the group-0 frame for addr=$%08X; PC=$%06X SSP=$%08X\n",
+                vector, addr, write ? "write" : "read", cpu->fault_addr,
+                cpu->inst_pc & 0xFFFFFF, cpu->a[7]);
+        cpu->halted = true;
+    }
+    cpu->fault_vector = (uint8_t)vector;
+    cpu->fault_addr = addr;
+    cpu->fault_write = write;
+    longjmp(g_fault_jmp, 1);
+}
+
+void m68k_bus_error(m68k_t *cpu, uint32_t addr, bool write) {
+    raise_group0(cpu, VEC_BUS_ERROR, addr, write);
+}
+
+/* Word and long bus cycles at odd addresses never start on a 68000. */
+static inline void check_even(m68k_t *cpu, uint32_t addr, bool write) {
+    if ((addr & 1) && g_faithful_hw) raise_group0(cpu, VEC_ADDRESS_ERROR, addr, write);
+}
 
 /* ========================================================================
  * Internal helpers
@@ -29,10 +57,12 @@ static inline uint8_t cpu_read8(m68k_t *cpu, uint32_t addr) {
 }
 
 static inline uint16_t cpu_read16(m68k_t *cpu, uint32_t addr) {
+    check_even(cpu, addr, false);
     return cpu->read16(mask_24(addr));
 }
 
 static inline uint32_t cpu_read32(m68k_t *cpu, uint32_t addr) {
+    check_even(cpu, addr, false);
     return cpu->read32(mask_24(addr));
 }
 
@@ -56,25 +86,42 @@ static inline void cpu_write8(m68k_t *cpu, uint32_t addr, uint8_t val) {
 }
 
 static inline void cpu_write16(m68k_t *cpu, uint32_t addr, uint16_t val) {
+    check_even(cpu, addr, true);
     p84_log_write(cpu, addr, val, 2);
     cpu->write16(mask_24(addr), val);
 }
 
 static inline void cpu_write32(m68k_t *cpu, uint32_t addr, uint32_t val) {
+    check_even(cpu, addr, true);
     p84_log_write(cpu, addr, val, 4);
     cpu->write32(mask_24(addr), val);
 }
 
 static inline uint16_t fetch16(m68k_t *cpu) {
+    cpu->fetching = true;
     uint16_t val = cpu_read16(cpu, cpu->pc);
+    cpu->fetching = false;
     cpu->pc += 2;
     return val;
 }
 
 static inline uint32_t fetch32(m68k_t *cpu) {
+    cpu->fetching = true;
     uint32_t val = cpu_read32(cpu, cpu->pc);
+    cpu->fetching = false;
     cpu->pc += 4;
     return val;
+}
+
+/* A 68000 reads the first word at a jump target before it pushes a return
+ * address or drops the old PC; Lisa OS's BUS_ERR handler (source-EXCEPASM)
+ * restarts JSR/JMP/RTS from the PC and stack this leaves behind. */
+static inline void prefetch_target(m68k_t *cpu, uint32_t target, uint32_t pc_at_fault) {
+    if (!g_faithful_hw) return;
+    cpu->probe_pc = pc_at_fault;
+    cpu->probing = true;
+    (void)cpu_read16(cpu, target);
+    cpu->probing = false;
 }
 
 /* Sign extension */
@@ -531,6 +578,10 @@ int m68k_exception_histogram[256] = {0};
 int m68k_trap5_selector_histogram[256] = {0};
 
 static void take_exception(m68k_t *cpu, int vector) {
+    /* The tracing below peeks at memory; only the frame pushes are bus cycles. */
+    bool armed = cpu->fault_armed;
+    cpu->fault_armed = false;
+
     /* Reset file-scope debug statics on power cycle */
     if (exception_count_gen != g_emu_generation) {
         exception_count = 0; exception_count_gen = g_emu_generation;
@@ -642,6 +693,8 @@ static void take_exception(m68k_t *cpu, int vector) {
         exception_count++;
     }
 
+    cpu->fault_armed = armed;
+
     /* Save old SR, enter supervisor mode */
     uint16_t old_sr = cpu->sr;
     set_supervisor(cpu, true);
@@ -673,7 +726,9 @@ static void take_exception(m68k_t *cpu, int vector) {
      * This happens when INIT_NMI_TRAPV installs an OS handler with a
      * bad address (unresolved symbol). Use the ROM skip handler instead. */
     if ((vector == 10 || vector == 11) && handler > 0 && handler < 0xFE0000) {
+        cpu->fault_armed = false;  /* a peek at the handler, not a bus cycle */
         uint16_t handler_op = cpu_read16(cpu, handler & 0xFFFFFF);
+        cpu->fault_armed = armed;
         if ((handler_op & 0xF000) == 0xA000 || (handler_op & 0xF000) == 0xF000) {
             /* Handler starts with Line-A/F opcode — would recurse. Skip. */
             handler = (vector == 10) ? 0x00FE0320 : 0x00FE0310;
@@ -696,6 +751,8 @@ static void privilege_violation(m68k_t *cpu) {
 static void illegal_instruction(m68k_t *cpu) {
     /* Track which opcode groups trigger illegal instruction */
     int group = (cpu->ir >> 12) & 0xF;
+    bool armed = cpu->fault_armed;
+    cpu->fault_armed = false;  /* the dump below peeks at memory */
     if (illegal_opcode_histogram[group]++ < 5) {
         uint32_t pc = cpu->pc - 2;
         fprintf(stderr, "ILLEGAL: opcode=$%04X group=%X at PC=$%06X\n",
@@ -743,6 +800,7 @@ static void illegal_instruction(m68k_t *cpu) {
         fprintf(stderr, "\n  D0=$%08X D1=$%08X A0=$%08X A1=$%08X A6=$%08X A7=$%08X\n",
                 cpu->d[0], cpu->d[1], cpu->a[0], cpu->a[1], cpu->a[6], cpu->a[7]);
     }
+    cpu->fault_armed = armed;
     /* Per M68000 PRM: illegal-instruction exceptions push the PC of the
      * faulting instruction itself, not PC+2. Rewind so the handler sees
      * the opcode address on its stack frame. Lisa OS uses $4FBC as a
@@ -1814,6 +1872,7 @@ static void op_jmp(m68k_t *cpu) {
     int ea_mode = (op >> 3) & 7;
     int ea_reg = op & 7;
     ea_result_t ea = calc_ea(cpu, ea_mode, ea_reg, SIZE_LONG);
+    prefetch_target(cpu, ea.addr, cpu->inst_pc + 2);
     cpu->pc = ea.addr;
     cpu->cycles += 8;
 }
@@ -1824,6 +1883,7 @@ static void op_jsr(m68k_t *cpu) {
     int ea_mode = (op >> 3) & 7;
     int ea_reg = op & 7;
     ea_result_t ea = calc_ea(cpu, ea_mode, ea_reg, SIZE_LONG);
+    prefetch_target(cpu, ea.addr, cpu->pc);
     push32(cpu, cpu->pc);
     cpu->pc = ea.addr;
     cpu->cycles += 16;
@@ -1831,7 +1891,9 @@ static void op_jsr(m68k_t *cpu) {
 
 /* --- RTS --- */
 static void op_rts(m68k_t *cpu) {
-    cpu->pc = pop32(cpu);
+    uint32_t target = pop32(cpu);
+    prefetch_target(cpu, target, cpu->inst_pc + 2);
+    cpu->pc = target;
     cpu->cycles += 16;
 }
 
@@ -1857,6 +1919,7 @@ static void op_rte(m68k_t *cpu) {
         cpu->ssp = cpu->a[7];
         cpu->a[7] = cpu->usp;
     }
+    prefetch_target(cpu, new_pc, cpu->inst_pc + 2);
     cpu->cycles += 20;
 }
 
@@ -1864,7 +1927,9 @@ static void op_rte(m68k_t *cpu) {
 static void op_rtr(m68k_t *cpu) {
     uint16_t ccr = pop16(cpu);
     cpu->sr = (cpu->sr & 0xFF00) | (ccr & 0xFF);
-    cpu->pc = pop32(cpu);
+    uint32_t target = pop32(cpu);
+    prefetch_target(cpu, target, cpu->inst_pc + 2);
+    cpu->pc = target;
     cpu->cycles += 20;
 }
 
@@ -2342,7 +2407,10 @@ static void op_bit_static(m68k_t *cpu) {
  * which contains: origin(16) | access(8) | length(8) per segment.
  */
 static bool hle_trap6_do_an_mmu(m68k_t *cpu) {
+    bool armed = cpu->fault_armed;
+    cpu->fault_armed = false;  /* a peek at the vector, not a bus cycle */
     uint32_t handler = cpu_read32(cpu, 0x98);
+    cpu->fault_armed = armed;
     DBGSTATIC(int, t6_dbg, 0);
     if (t6_dbg++ < 3)
         fprintf(stderr, "[HLE-TRAP6] check: handler@$98=$%08X\n", handler);
@@ -2412,7 +2480,7 @@ static void op_trap(m68k_t *cpu) {
         if (trap_count_gen != g_emu_generation) { memset(trap_count, 0, sizeof(trap_count)); trap_count_gen = g_emu_generation; }
         trap_count[vector]++;
         if (vector == 6) { extern int g_trap6_total; g_trap6_total++; }
-        if (vector == 6 && trap_count[6] >= 211 && trap_count[6] <= 220) {
+        if (!g_faithful_hw && vector == 6 && trap_count[6] >= 211 && trap_count[6] <= 220) {
             uint32_t smt_ptr = cpu_read32(cpu, (cpu->a[5] - 4) & 0xFFFFFF);
             uint32_t d2v = cpu->d[2] & 0xFFFF;
             uint32_t d3v = cpu->d[3] & 0xFFFF;
@@ -2909,12 +2977,58 @@ void m68k_reset(m68k_t *cpu) {
     cpu->pc = cpu_read32(cpu, 4);      /* PC */
     cpu->stopped = false;
     cpu->halted = false;
+    cpu->fault_armed = cpu->fault_stacking = false;
+    cpu->fetching = cpu->probing = cpu->in_exception = false;
     cpu->pending_irq = 0;
     cpu->cycles = 0;
     cpu->total_cycles = 0;
 }
 
+/* Bus error / address error: 14-byte frame, from the top of stack down:
+ * special status word, access address, instruction register, SR, PC. */
+static void group0_exception(m68k_t *cpu) {
+    bool program = cpu->fetching || cpu->probing;
+    /* A real 68000 stacks a PC 2-10 bytes past the opcode depending on the
+     * microcode step. +2 is what Lisa OS's handler undoes for the faults it
+     * restarts (TST, JMP, RTS); JSR supplies its return address via probe_pc. */
+    uint32_t pc = cpu->probing ? cpu->probe_pc
+                : cpu->in_exception ? cpu->pc
+                : cpu->inst_pc + 2;
+    uint16_t ssw = (uint16_t)((cpu->ir & 0xFFE0)
+                 | (cpu->fault_write ? 0 : 0x10)
+                 | (cpu->in_exception ? 0x08 : 0)
+                 | (is_supervisor(cpu) ? 4 : 0)
+                 | (program ? 2 : 1));
+    cpu->fetching = cpu->probing = cpu->in_exception = false;
+    cpu->stopped = false;
+    cpu->pc = pc;
+    cpu->cycles = 0;
+    cpu->fault_armed = cpu->fault_stacking = true;
+    take_exception(cpu, cpu->fault_vector);
+    push16(cpu, cpu->ir);
+    push32(cpu, cpu->fault_addr);
+    push16(cpu, ssw);
+    cpu->fault_armed = cpu->fault_stacking = false;
+    cpu->total_cycles += cpu->cycles + 16;
+}
+
+static void execute_loop(m68k_t *cpu, int target_cycles);
+
 int m68k_execute(m68k_t *cpu, int target_cycles) {
+    int start_cycles = cpu->total_cycles;
+    if (g_faithful_hw) {
+        if (setjmp(g_fault_jmp)) {
+            cpu->fault_armed = false;
+            if (!cpu->halted) group0_exception(cpu);
+        }
+    }
+    int left = target_cycles - (cpu->total_cycles - start_cycles);
+    if (left > 0) execute_loop(cpu, left);
+    cpu->fault_armed = false;
+    return cpu->total_cycles - start_cycles;
+}
+
+static void execute_loop(m68k_t *cpu, int target_cycles) {
     int start_cycles = cpu->total_cycles;
 
     while (cpu->total_cycles - start_cycles < target_cycles) {
@@ -2931,12 +3045,14 @@ int m68k_execute(m68k_t *cpu, int target_cycles) {
                 /* Accept interrupt */
                 cpu->stopped = false;
                 uint16_t old_sr = cpu->sr;
+                cpu->fault_armed = cpu->in_exception = true;
                 set_supervisor(cpu, true);
                 cpu->sr = (cpu->sr & ~SR_INT_MASK) | (lvl << 8);
                 cpu->sr &= ~SR_TRACE;
                 push32(cpu, cpu->pc);
                 push16(cpu, old_sr);
                 cpu->pc = cpu_read32(cpu, (VEC_AUTOVECTOR_BASE + lvl - 1) * 4);
+                cpu->fault_armed = cpu->in_exception = false;
                 cpu->cycles = 44;
                 cpu->total_cycles += cpu->cycles;
                 cpu->pending_irq = 0;
@@ -8361,7 +8477,10 @@ int m68k_execute(m68k_t *cpu, int target_cycles) {
             /* else: fall through and let real Lisabug code at $234 run */
         }
 
+        cpu->inst_pc = cpu->pc;
+        cpu->fault_armed = true;
         execute_one(cpu);
+        cpu->fault_armed = false;
         if (cpu->cycles == 0) cpu->cycles = 4; /* minimum */
         cpu->total_cycles += cpu->cycles;
 
@@ -8410,12 +8529,12 @@ int m68k_execute(m68k_t *cpu, int target_cycles) {
 
         /* Trace exception */
         if (cpu->sr & SR_TRACE) {
+            cpu->fault_armed = cpu->in_exception = true;
             take_exception(cpu, VEC_TRACE);
+            cpu->fault_armed = cpu->in_exception = false;
             cpu->total_cycles += cpu->cycles;
         }
     }
-
-    return cpu->total_cycles - start_cycles;
 }
 
 void m68k_set_irq(m68k_t *cpu, int level) {
