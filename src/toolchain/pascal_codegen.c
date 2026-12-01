@@ -54,6 +54,11 @@ static bool is_pascal_runtime_stub_proc(const char *name);
  * Compare case-insensitively, treating identifiers as equal if their
  * first 8 characters match (shorter strings must match exactly). */
 static bool str_eq_nocase(const char *a, const char *b) {
+    /* Dot-mangled "Parent.Child" names must match exactly, mirroring the
+     * linker's P128k rule: otherwise "DS_CLOSE.RECOVER" 8-char-matches
+     * "DS_CLOSE" and the parent's registration swallows its nested proc. */
+    if (strchr(a, '.') || strchr(b, '.'))
+        return strcasecmp(a, b) == 0;
     int n = 0;
     while (*a && *b) {
         if (toupper((unsigned char)*a) != toupper((unsigned char)*b)) return false;
@@ -4972,7 +4977,14 @@ static void gen_proc_or_func(codegen_t *cg, ast_node_t *node) {
         }
         if (!had_params) {
             cg_proc_sig_t *existing = find_proc_sig(cg, node->name);
-            if (!existing || existing->num_params == 0) {
+            /* A sig owned by a different parent is a same-named sibling's
+             * nested proc (e.g. Get_ProgInfo.Recover vs Make_SProcess's
+             * parameterless Recover), never this body's interface decl. */
+            const char *my_parent = (cg->scope_depth >= 2)
+                ? cg->scopes[cg->scope_depth - 2].proc_name : "";
+            bool foreign = existing && existing->parent_proc[0] &&
+                           strcasecmp(existing->parent_proc, my_parent) != 0;
+            if (!existing || existing->num_params == 0 || foreign) {
                 register_proc_sig(cg, node->name, NULL, 0, cg->scope_depth);
             } else if (existing) {
                 /* Body for an INTERFACE-declared proc. Keep the real sig;

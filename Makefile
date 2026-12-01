@@ -36,7 +36,7 @@ TOOL_OBJECTS = $(patsubst $(TOOLDIR)/%.c,$(BUILDDIR)/%.o,$(TOOL_SOURCES))
 
 TARGET = $(BUILDDIR)/lisaemu
 
-.PHONY: all clean
+.PHONY: all clean test
 
 all: $(TARGET)
 
@@ -112,3 +112,12 @@ $(DUMP_ADDR): $(TOOLDIR)/dump_addr.c | $(BUILDDIR)
 
 dump: $(DUMP_ADDR)
 	@./$(DUMP_ADDR) $(BUILDDIR)/lisa_profile.image 3015C
+
+# Toolchain unit tests
+TEST_NESTED_RECOVER = $(BUILDDIR)/test_nested_recover
+
+$(TEST_NESTED_RECOVER): $(TOOLDIR)/test_nested_recover.c $(TOOLDIR)/pascal_lexer.c $(TOOLDIR)/pascal_parser.c $(TOOLDIR)/pascal_codegen.c | $(BUILDDIR)
+	$(CC) $(CFLAGS) -o $@ $^
+
+test: $(TEST_NESTED_RECOVER)
+	@./$(TEST_NESTED_RECOVER)

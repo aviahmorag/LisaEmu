@@ -988,7 +988,7 @@ bool linker_write_binary(linker_t *lk, const char *filename) {
             int key = order[i];
             uint32_t kv = lk->symbols[key].value;
             int j = i - 1;
-            while (j >= 0 && lk->symbols[order[j]].value > kv) {
+            while (j >= 0 && (uint32_t)lk->symbols[order[j]].value > kv) {
                 order[j+1] = order[j]; j--;
             }
             order[j+1] = key;
