@@ -13,6 +13,9 @@ import lisafs  # noqa: E402
 SCRATCH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".claude-tmp")
 
 MDDF_PAGE, SLIST_PAGE, HINT_A, HINT_B, ROOT_PAGE = 0, 1, 2, 3, 4
+BITMAP_PAGE, FS_PAGES = 13, 26
+USED_PAGES = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13)
+FREE_PAGES = FS_PAGES - len(USED_PAGES)
 FILE_A, FILE_B = 5, 6
 DATA_A = bytes(range(256)) * 2 + b"A" * 188                 # 700 bytes, pages 8-9
 DATA_B = b"first-extent".ljust(512, b"1") + b"second-extent".ljust(512, b"2")  # pages 10 and 12
@@ -54,6 +57,8 @@ def build_image(interleaved=False, catalog_size_a=len(DATA_A)):
     mddf[0:2] = struct.pack(">h", 17)
     mddf[12:46] = pstr("TEST", 34)
     mddf[126:128] = struct.pack(">h", 512)
+    mddf[136:148] = struct.pack(">iihh", BITMAP_PAGE, FS_PAGES, (FS_PAGES + 7) // 8, 1)
+    mddf[186:190] = struct.pack(">i", FREE_PAGES)
     mddf[148:156] = struct.pack(">ihh", SLIST_PAGE, 36, 1)
     mddf[156:162] = struct.pack(">hhh", FILE_A, 7, 36)
     mddf[276:278] = struct.pack(">h", 128)
@@ -68,7 +73,12 @@ def build_image(interleaved=False, catalog_size_a=len(DATA_A)):
         catalog_record("Beta.Text", FILE_B, len(DATA_B), 1024),
     ])
 
+    bitmap = bytearray(512)
+    for page in USED_PAGES:
+        bitmap[page >> 3] |= 1 << (page & 7)
+
     pages = {
+        BITMAP_PAGE: (make_tag(2, BITMAP_PAGE), bytes(bitmap)),
         MDDF_PAGE: (make_tag(1, MDDF_PAGE), bytes(mddf)),
         SLIST_PAGE: (make_tag(3, SLIST_PAGE), bytes(slist)),
         HINT_A: (make_tag(-FILE_A, HINT_A), hint_page("alpha.bin", 2, [(8, 2)])),
@@ -192,6 +202,119 @@ class VolumeTests(unittest.TestCase):
             lisafs.Volume(bytes(image))
 
 
+def xor_all(block):
+    out = 0
+    for byte in block:
+        out ^= byte
+    return out
+
+
+class ReplaceTests(unittest.TestCase):
+    def replaced(self, name, contents, interleaved=False, min_pages=0):
+        volume = lisafs.Volume(bytes(build_image(interleaved)))
+        entry = volume.replace_file(volume.find(name), contents, min_pages)
+        # Everything below re-reads the written image from scratch.
+        return lisafs.Volume(bytes(volume.image)), entry
+
+    def free_count(self, volume):
+        return struct.unpack(">i", volume.page_data(MDDF_PAGE)[186:190])[0]
+
+    def check_grow(self, interleaved):
+        contents = bytes(range(251)) * 9                     # 2259 bytes, 5 pages
+        volume, entry = self.replaced("alpha.bin", contents, interleaved)
+        self.assertEqual((entry.size, entry.blocks, entry.extents), (2259, 5, ((14, 5),)))
+        files = volume.files()                               # strict s-list/catalog cross-check
+        self.assertEqual([(f.fileid, f.size, f.blocks) for f in files], [(FILE_A, 2259, 5), (FILE_B, 1024, 2)])
+        self.assertEqual(volume.read_file(files[0]), contents)
+        self.assertEqual(volume.read_file(files[1]), DATA_B)  # the other file is untouched
+        self.assertEqual(self.free_count(volume), FREE_PAGES + 2 - 5)
+        self.assertEqual([volume.page_in_use(p) for p in (8, 9)], [False, False])
+        self.assertTrue(all(volume.page_in_use(p) for p in range(14, 19)))
+        self.assertFalse(volume.page_in_use(19))
+
+    def test_grow_linear(self):
+        self.check_grow(interleaved=False)
+
+    def test_grow_interleaved(self):
+        self.check_grow(interleaved=True)
+
+    def test_new_pages_are_tagged_linked_and_checksummed(self):
+        volume, _ = self.replaced("alpha.bin", b"x" * 1100)   # 3 pages at 14..16
+        tags = [volume.page_tag(p) for p in (14, 15, 16)]
+        self.assertEqual([t.fileid for t in tags], [FILE_A] * 3)
+        self.assertEqual([t.relpage for t in tags], [0, 1, 2])
+        self.assertEqual([t.abspage for t in tags], [14, 15, 16])
+        self.assertEqual([t.fwdlink for t in tags], [15, 16, lisafs.NO_LINK])
+        self.assertEqual([t.bkwdlink for t in tags], [lisafs.NO_LINK, 14, 15])
+        # Bit 15 = checksum present; low bits = bytes in use (last page is partial).
+        self.assertEqual([t.dataused for t in tags], [0x8200, 0x8200, 0x8000 | (1100 - 1024)])
+        for page in (14, 15, 16, MDDF_PAGE, SLIST_PAGE, HINT_A, BITMAP_PAGE, 8, 9):
+            off = block_offset(volume, page)
+            self.assertEqual(xor_all(volume.image[off:off + lisafs.BLOCK_SIZE]), 0, f"page {page}")
+
+    def test_released_pages_no_longer_claim_the_file(self):
+        volume, _ = self.replaced("alpha.bin", b"y" * 1100)
+        for page in (8, 9):
+            tag = volume.page_tag(page)
+            self.assertEqual((tag.fileid, tag.abspage, tag.fwdlink), (0, page, lisafs.NO_LINK))
+
+    def test_metadata_matches_the_new_extent(self):
+        volume, _ = self.replaced("alpha.bin", b"z" * 1100)
+        self.assertEqual(volume._sentry(FILE_A), (HINT_A, 14, 1100, 1))
+        fmap = volume.page_data(HINT_A)[128:128 + 14]
+        self.assertEqual(struct.unpack(">ihhih", fmap), (3, 9, 1, 14, 3))
+        self.assertEqual(volume._catalog()[FILE_A], ("ALPHA.BIN", 1100, 3 * 512))
+
+    def test_shrink_reuses_freed_space(self):
+        volume, entry = self.replaced("Beta.Text", b"tiny")
+        # Beta's pages 10 and 12 are released first, so first fit is page 10.
+        self.assertEqual((entry.size, entry.blocks, entry.extents), (4, 1, ((10, 1),)))
+        self.assertEqual(volume.read_file(volume.find("Beta.Text")), b"tiny")
+        self.assertEqual(self.free_count(volume), FREE_PAGES + 1)
+        self.assertFalse(volume.page_in_use(12))
+
+    def test_min_pages_reserves_extra_allocation(self):
+        volume, entry = self.replaced("alpha.bin", DATA_A, min_pages=6)
+        self.assertEqual((entry.size, entry.blocks, entry.extents), (700, 6, ((14, 6),)))
+        self.assertEqual(volume.read_file(volume.find("alpha.bin")), DATA_A)
+        self.assertEqual(volume._catalog()[FILE_A], ("ALPHA.BIN", 700, 6 * 512))
+
+    def test_empty_contents(self):
+        volume, entry = self.replaced("alpha.bin", b"")
+        self.assertEqual((entry.size, entry.blocks, entry.extents), (0, 0, ()))
+        self.assertEqual(self.free_count(volume), FREE_PAGES + 2)
+
+    def test_no_contiguous_space_raises_and_reports_it(self):
+        volume = lisafs.Volume(bytes(build_image()))
+        with self.assertRaisesRegex(lisafs.LisaFSError, "no contiguous run"):
+            volume.replace_file(volume.find("alpha.bin"), b"q" * (13 * 512))
+
+    def test_file_page_not_allocated_in_bitmap_raises(self):
+        image = build_image()
+        off = block_offset(lisafs.Volume(bytes(image)), BITMAP_PAGE) + lisafs.TAG_SIZE + 1
+        image[off] &= ~1                                      # page 8 marked free
+        volume = lisafs.Volume(bytes(image))
+        with self.assertRaisesRegex(lisafs.LisaFSError, "not marked allocated"):
+            volume.replace_file(volume.find("alpha.bin"), b"data")
+
+    def test_patch_spanning_two_pages(self):
+        volume = lisafs.Volume(bytes(build_image()))
+        volume._patch_span(ROOT_PAGE, 510, b"ABCD")
+        self.assertEqual(volume.page_data(ROOT_PAGE)[510:], b"AB")
+        self.assertEqual(volume.page_data(ROOT_PAGE + 1)[:2], b"CD")
+
+    def test_seal_block(self):
+        block = make_tag(FILE_A, 8) + bytes(range(256)) * 2
+        sealed = lisafs.seal_block(block)
+        self.assertEqual(xor_all(sealed), 0)
+        self.assertEqual(sealed[:11] + sealed[12:], block[:11] + block[12:])
+        unchecked = bytearray(block)
+        unchecked[6] = 0x02                                   # no checksum flag
+        self.assertEqual(lisafs.seal_block(bytes(unchecked)), bytes(unchecked))
+        with self.assertRaises(lisafs.LisaFSError):
+            lisafs.seal_block(block[:-1])
+
+
 def cdd_entry(name, driver_id, devtype, connectors=(), attachments=("lisaparallel",)):
     info = struct.pack(">hiBBBBh3hBBiihh", 5, driver_id, 1, 0, 0, devtype, 0, 0, 0, 0, 0, 0, 30, 8,
                        len(attachments), len(connectors))
@@ -249,6 +372,42 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, 0)
         with open(dest, "rb") as f:
             self.assertEqual(f.read(), DATA_A)
+
+    def test_replace_writes_a_copy(self):
+        new = os.path.join(self.tmp.name, "new.bin")
+        out = os.path.join(self.tmp.name, "out.image")
+        with open(new, "wb") as f:
+            f.write(b"N" * 1500)
+        with open(self.image, "rb") as f:
+            before = f.read()
+        code, _, err = self.run_cli("replace", self.image, "alpha.bin", new, out)
+        self.assertEqual(code, 0, err)
+        with open(self.image, "rb") as f:
+            self.assertEqual(f.read(), before)                # the source image is never modified
+        dest = os.path.join(self.tmp.name, "back.bin")
+        self.assertEqual(self.run_cli("extract", out, "alpha.bin", dest)[0], 0)
+        with open(dest, "rb") as f:
+            self.assertEqual(f.read(), b"N" * 1500)
+        code, listing, _ = self.run_cli("ls", out)
+        self.assertEqual([line.split() for line in listing.splitlines()],
+                         [["5", "1500", "3", "alpha.bin"], ["6", "1024", "2", "Beta.Text"]])
+
+    def test_replace_min_pages_argument(self):
+        new = os.path.join(self.tmp.name, "new.bin")
+        out = os.path.join(self.tmp.name, "out.image")
+        with open(new, "wb") as f:
+            f.write(b"N")
+        self.assertEqual(self.run_cli("replace", self.image, "5", new, out, "4")[0], 0)
+        self.assertEqual(self.run_cli("ls", out)[1].splitlines()[0].split(), ["5", "1", "4", "alpha.bin"])
+        self.assertEqual(self.run_cli("replace", self.image, "5", new, out, "many")[0], 1)
+
+    def test_replace_refuses_to_overwrite_the_source(self):
+        new = os.path.join(self.tmp.name, "new.bin")
+        with open(new, "wb") as f:
+            f.write(b"N")
+        code, _, err = self.run_cli("replace", self.image, "alpha.bin", new, self.image)
+        self.assertEqual(code, 1)
+        self.assertIn("refusing to overwrite", err)
 
     def test_errors_exit_non_zero(self):
         bad = os.path.join(self.tmp.name, "bad.image")

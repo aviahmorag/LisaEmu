@@ -140,8 +140,14 @@ TEST_M68K = $(BUILDDIR)/test_m68k
 $(TEST_M68K): $(SRCDIR)/test_m68k.c $(SRCDIR)/m68k.c $(SRCDIR)/boot_progress.c $(SRCDIR)/m68k.h | $(BUILDDIR)
 	$(CC) $(CFLAGS) -Wno-unused-but-set-variable -o $@ $(filter %.c,$^)
 
-test: $(TEST_NESTED_RECOVER) $(TEST_PROFILE) $(TEST_FLOPPY) $(TEST_MMU) $(TEST_M68K)
+TEST_APPLE_ABI = $(BUILDDIR)/test_apple_abi
+
+$(TEST_APPLE_ABI): $(TOOLDIR)/test_apple_abi.c $(TOOLDIR)/pascal_lexer.c $(TOOLDIR)/pascal_parser.c $(TOOLDIR)/pascal_codegen.c $(TOOLDIR)/asm68k.c $(TOOLDIR)/linker.c $(SRCDIR)/m68k.c $(SRCDIR)/boot_progress.c | $(BUILDDIR)
+	$(CC) $(CFLAGS) -Wno-unused-but-set-variable -o $@ $^
+
+test: $(TEST_NESTED_RECOVER) $(TEST_APPLE_ABI) $(TEST_PROFILE) $(TEST_FLOPPY) $(TEST_MMU) $(TEST_M68K)
 	@./$(TEST_NESTED_RECOVER)
+	@./$(TEST_APPLE_ABI) 2>/dev/null
 	@./$(TEST_PROFILE)
 	@./$(TEST_FLOPPY)
 	@./$(TEST_MMU)

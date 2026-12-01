@@ -47,6 +47,14 @@ typedef struct {
                              * sees all other units' exports) and moves
                              * its link module to slot 0 so the linker
                              * places it first. */
+    bool apple_abi;         /* Build with Apple's real ABI (see codegen_t
+                             * apple_abi): hermetic compile of exactly
+                             * `modules`, PC-relative references, and a
+                             * position-independent single-segment link
+                             * wrapped as an Apple object file. The output
+                             * runs inside an Apple-built system. Targets
+                             * with this flag must come after all legacy-
+                             * ABI targets in the registry. */
     const char *const *exclude_modules; /* NULL-terminated list of module
                              * basenames to SKIP in LOOSE mode. Used to
                              * prevent driver-only modules (DRIVERASM,

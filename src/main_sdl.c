@@ -299,6 +299,18 @@ int main(int argc, char *argv[]) {
             fwrite(lisa.mem.ram, 1, sizeof(lisa.mem.ram), rf);
             fclose(rf);
         }
+        /* LISA_DUMP_DISK=<path> saves the ProFile image as the guest left it. */
+        const char *disk_path = getenv("LISA_DUMP_DISK");
+        if (disk_path) {
+            if (!lisa.prof.data) { fprintf(stderr, "LISA_DUMP_DISK: no ProFile image mounted\n"); return 1; }
+            FILE *kf = fopen(disk_path, "wb");
+            if (!kf) { perror(disk_path); return 1; }
+            if (fwrite(lisa.prof.data, 1, lisa.prof.data_size, kf) != lisa.prof.data_size) {
+                perror(disk_path);
+                return 1;
+            }
+            fclose(kf);
+        }
         printf("\n  regs:");
         for (int i = 0; i < 8; i++) printf(" D%d=%08X", i, lisa.cpu.d[i]);
         printf("\n       ");

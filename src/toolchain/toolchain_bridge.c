@@ -272,6 +272,9 @@ static int num_shared_types = 0;
  * to wrong overall record size and miscompiled sentinel stores. */
 static bool compile_pascal_file_impl(const char *path, linker_t *lk, bool types_only_pass);
 
+/* True while building a target with compile_target_t.apple_abi. */
+static bool g_apple_abi = false;
+
 static bool compile_pascal_file(const char *path, linker_t *lk) {
     return compile_pascal_file_impl(path, lk, false);
 }
@@ -317,6 +320,7 @@ static bool compile_pascal_file_impl(const char *path, linker_t *lk, bool types_
         return false;
     }
     codegen_init(cg);
+    if (g_apple_abi) codegen_set_apple_abi(cg);
     strncpy(cg->current_file, path, sizeof(cg->current_file) - 1);
     cg->imported_globals = shared_globals;
     cg->imported_globals_count = num_shared_globals;
@@ -476,7 +480,10 @@ skip_type_export:;
                                   cg->relocs, cg->num_relocs);
         if (ok && lk->num_modules > 0 && !is_kernel_module(path))
             lk->modules[lk->num_modules - 1]->is_kernel = false;
+        if (ok && lk->num_modules > 0 && ast && ast->type == AST_PROGRAM)
+            lk->modules[lk->num_modules - 1]->is_program = true;
     }
+    if (g_apple_abi && cg->num_errors > 0) ok = false;
 
     codegen_free(cg);
     free(cg);
@@ -489,6 +496,7 @@ static bool assemble_file(const char *path, linker_t *lk, const char *source_roo
     asm68k_t *as = calloc(1, sizeof(asm68k_t));
     if (!as) return false;
     asm68k_init(as);
+    as->pc_relative_refs = g_apple_abi;
 
     /* Set base dir for includes */
     char *slash = strrchr(path, '/');
@@ -585,6 +593,84 @@ static bool assemble_file(const char *path, linker_t *lk, const char *source_roo
 }
 
 /* ========================================================================
+ * Apple object file (executable) writer
+ * ======================================================================== */
+
+static void put16(uint8_t *p, uint32_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
+static void put32(uint8_t *p, uint32_t v) { put16(p, v >> 16); put16(p + 2, v); }
+
+/* Wrap one linked code segment as the executable object file Apple's
+ * linker writes for a configurable driver. Block layouts are the records
+ * in source-OBJIO.TEXT (iVersionCtrl, iExecutable + JTSegVariant +
+ * JumpTVariant, iModuleName, iCodeBlock, iEndBlock); block order and the
+ * fixed header values follow Apple's own system.cd_* files. The kernel's
+ * LOADCD only reads the CodeBlock and EndBlock.
+ *
+ * Returns a malloc'd buffer padded to whole 512-byte pages, or NULL. */
+static uint8_t *build_driver_object(const uint8_t *code, uint32_t code_size,
+                                    uint32_t main_entry, uint32_t *out_size) {
+    enum {
+        VERSION_SIZE = 4 + 24, EXEC_SIZE = 4 + 40 + 2 + 12 + 2 + 6,
+        MODNAME_SIZE = 4 + 20, START_SIZE = 4 + 8, CODE_HDR = 8, END_SIZE = 8, EOF_SIZE = 4,
+        SEG_MEMLOC = 0x20000  /* logical address of code segment 1 */
+    };
+    /* LOADCD reads the block size as a signed 16-bit integer. */
+    if (code_size == 0 || (code_size & 1) || code_size + CODE_HDR > 32767) return NULL;
+
+    uint32_t code_block = VERSION_SIZE + EXEC_SIZE + MODNAME_SIZE + START_SIZE;
+    uint32_t used = code_block + CODE_HDR + code_size + END_SIZE + EOF_SIZE;
+    uint32_t total = (used + 511) & ~511u;
+    uint8_t *obj = calloc(1, total);
+    if (!obj) return NULL;
+    uint8_t *p = obj;
+
+    p[0] = 0x99; put16(p + 2, VERSION_SIZE);              /* VersionCtrl, all zero */
+    p += VERSION_SIZE;
+
+    p[0] = 0x98; put16(p + 2, EXEC_SIZE);                 /* Executable */
+    put32(p + 4, 0x00F80100);                             /* JTLaddr */
+    put32(p + 8, 0x16);                                   /* JTSize */
+    put32(p + 12, 0);                                     /* DataSize */
+    put32(p + 16, 0);                                     /* MainSize */
+    put32(p + 20, 0x100);                                 /* JTSegDelta */
+    put32(p + 24, 0x100);                                 /* StkSegDelta */
+    put32(p + 28, 0x2800);                                /* DynStack */
+    put32(p + 32, 0x20000);                               /* MaxStack */
+    put32(p + 36, 0x1000);                                /* MinHeap */
+    put32(p + 40, 0x20000);                               /* MaxHeap */
+    put16(p + 44, 1);                                     /* one segment */
+    put32(p + 46, code_block);                            /*   SegmentAddr (file offset) */
+    put16(p + 50, 0);                                     /*   SizePacked */
+    put16(p + 52, CODE_HDR + code_size);                  /*   SizeUnpacked */
+    put32(p + 54, SEG_MEMLOC);                            /*   MemLoc */
+    put16(p + 58, 1);                                     /* one jump-table descriptor */
+    put16(p + 60, 0x4EF9);                                /*   JMP abs.L */
+    put32(p + 62, SEG_MEMLOC + main_entry);               /*   main program entry */
+    p += EXEC_SIZE;
+
+    p[0] = 0x80; put16(p + 2, MODNAME_SIZE);              /* ModuleName */
+    memcpy(p + 4, "MainProg        ", 16);
+    p += MODNAME_SIZE;
+
+    p[0] = 0x84; put16(p + 2, START_SIZE);                /* start address + global size, zero */
+    p += START_SIZE;
+
+    p[0] = 0x85; put16(p + 2, CODE_HDR + code_size);      /* CodeBlock */
+    put32(p + 4, SEG_MEMLOC);
+    memcpy(p + CODE_HDR, code, code_size);
+    p += CODE_HDR + code_size;
+
+    p[0] = 0x81; put16(p + 2, END_SIZE);                  /* EndBlock */
+    put32(p + 4, code_size);
+    p += END_SIZE;
+
+    put16(p + 2, EOF_SIZE);                               /* EOFMark */
+
+    *out_size = total;
+    return obj;
+}
+
+/* ========================================================================
  * Public API
  * ======================================================================== */
 
@@ -610,6 +696,8 @@ build_result_t toolchain_build(const char *source_dir,
                                 build_progress_fn progress) {
     build_result_t result;
     memset(&result, 0, sizeof(result));
+
+    g_apple_abi = false;
 
     /* Validate source directory */
     if (!toolchain_validate_source(source_dir)) {
@@ -674,6 +762,22 @@ build_result_t toolchain_build(const char *source_dir,
     const compile_target_t *target = all_targets[ti];
     bool is_primary = (ti == 0);
     fprintf(stderr, "\n=== COMPILE TARGET %d: %s ===\n", ti, target->name);
+
+    if (g_apple_abi && !target->apple_abi) {
+        snprintf(result.error_message, sizeof(result.error_message),
+                 "target %s: legacy-ABI targets must precede Apple-ABI targets", target->name);
+        free(files);
+        return result;
+    }
+    g_apple_abi = target->apple_abi;
+    if (g_apple_abi) {
+        /* Hermetic: only this target's own interface units may define its
+         * types, constants and signatures. Tables left by earlier targets
+         * hold legacy-ABI layouts. */
+        num_shared_types = 0;
+        num_shared_globals = 0;
+        num_shared_proc_sigs = 0;
+    }
 
     /* Per-target subdirectory under the .lisa bundle. Safe: even if
      * SYSTEM.OS is still the only one fully wired end-to-end, the
@@ -795,6 +899,7 @@ build_result_t toolchain_build(const char *source_dir,
     /* Create linker */
     linker_t *lk = calloc(1, sizeof(linker_t));
     linker_init(lk);
+    lk->position_independent = g_apple_abi;
 
     /* Sort files: boot-entry module must be COMPILED LAST (so it sees
      * all other units' exported globals via the shared table) but
@@ -859,7 +964,10 @@ build_result_t toolchain_build(const char *source_dir,
      * Iterate until stable — transitive dependencies may require multiple
      * passes (e.g., record A has field of type record B, which itself
      * had unresolved fields). */
-    {
+    /* Apple-ABI targets lay records out in the codegen (apple_layout_record)
+     * and compile their interface units in dependency order; this legacy
+     * re-layout would overwrite those offsets. */
+    if (!g_apple_abi) {
         int total_fixups = 0;
         for (int pass = 0; pass < 5; pass++) {  /* max 5 iterations */
             int fixups = 0;
@@ -1151,6 +1259,32 @@ build_result_t toolchain_build(const char *source_dir,
     bool link_ok = linker_link(lk);
     if (link_ok) {
         result.files_linked = lk->num_modules;
+    }
+
+    if (g_apple_abi) {
+        /* No partial output: a driver with a miscompiled or missing piece
+         * must never reach a disk. */
+        uint32_t code_size = 0;
+        const uint8_t *code = link_ok ? linker_get_output(lk, &code_size) : NULL;
+        uint32_t obj_size = 0;
+        uint8_t *obj = (code && pascal_fail == 0 && asm_ok == asm_count)
+            ? build_driver_object(code, code_size, lk->program_entry, &obj_size) : NULL;
+        char obj_path[512];
+        snprintf(obj_path, sizeof(obj_path), "%s/%s", target_dir, target->out_path);
+        FILE *of = obj ? fopen(obj_path, "wb") : NULL;
+        bool written = of && fwrite(obj, 1, obj_size, of) == obj_size;
+        if (of && fclose(of) != 0) written = false;
+        free(obj);
+        if (!written) {
+            snprintf(result.error_message, sizeof(result.error_message),
+                     "target %s failed (pascal failures %d, asm %d/%d, link %s)",
+                     target->name, pascal_fail, asm_ok, asm_count, link_ok ? "ok" : "FAILED");
+            fprintf(stderr, "ERROR: %s\n", result.error_message);
+            free(files);
+            return result;
+        }
+        fprintf(stderr, "TARGET '%s': wrote %s (%u bytes; %u bytes of code)\n",
+                target->name, obj_path, obj_size, code_size);
     }
 
     /* Export HLE addresses from linker symbol table (even if link had warnings) */

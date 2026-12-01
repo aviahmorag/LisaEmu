@@ -51,6 +51,18 @@ make audit                                       # toolchain report (needs Lisa_
 ./build/lisaemu --headless Lisa_Source 3000      # build from source and boot it
 ```
 
+### Replace a file on a disk image
+
+`scripts/lisafs.py` lists, extracts and replaces files on a Lisa disk image.
+`replace` writes a modified copy and never touches the original:
+
+```bash
+./build/lisaemu --headless Lisa_Source 1      # build everything from source
+python3 scripts/lisafs.py replace path/to/disk.image system.cd_profile \
+    build/LisaOS.lisa/SYSTEM.CD_PROFILE.REAL/system.cd_Profile my-copy.image
+./build/lisaemu --image my-copy.image         # boots with our ProFile driver
+```
+
 ## Layout
 
 | Folder | Contents |

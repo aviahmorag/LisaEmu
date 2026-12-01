@@ -146,6 +146,7 @@ typedef struct {
     int  param_type_kind[CODEGEN_MAX_PARAMS]; /* P102: snapshot of type kind at registration */
     bool is_external;                       /* true = assembly/external (callee-clean) */
     bool is_function;                       /* true = function (returns value), false = procedure */
+    int result_size;                        /* function result bytes (1, 2 or 4); 0 = unknown/procedure */
     /* P81 static-link ABI. nest_depth = Pascal lexical depth of the proc
      * (1 = top-level proc declared in a unit; 2 = proc nested in a depth-1
      * proc; …). Procs at depth>=2 need a static link pointing to their
@@ -256,6 +257,23 @@ typedef struct {
      * priorities 128..255). */
     int in_packed;
 
+    /* Compile to Apple's Lisa Pascal ABI instead of this compiler's legacy
+     * internal one, so the code can run inside (and call into) Apple-built
+     * binaries: Apple record layout, arguments pushed left to right, callee
+     * pops them, function results in a caller-reserved stack slot, and
+     * PC-relative calls. Set with codegen_set_apple_abi() before generating. */
+    bool apple_abi;
+    /* Apple ABI, current procedure: bytes of arguments the epilogue pops. */
+    int apple_arg_bytes;
+    /* Apple ABI size peepholes. Each is the code offset just past a
+     * specific instruction pattern; it only applies while it still equals
+     * code_size, i.e. nothing (and no branch target) came after it. */
+    uint32_t peep_adda_end;     /* ADDA.W #off,A0 */
+    uint32_t peep_read_end;     /* MOVE.L (A0),D0 / d16(A0),D0 / d16(A6),D0 */
+    int peep_read_len;          /* that instruction's length: 2 or 4 bytes */
+    uint32_t peep_scc_end;      /* Scc D0; NEG.B D0; EXT.W D0; EXT.L D0 */
+    uint16_t peep_scc_opcode;
+
     /* P128h: char-literal context flag. When set, gen_expression for a
      * single-character AST_STRING_LITERAL emits MOVEQ #ch,D0 (loading the
      * char VALUE) instead of the default LEA/data/MOVE.L pattern (which
@@ -273,6 +291,7 @@ void codegen_free(codegen_t *cg);
 bool codegen_generate(codegen_t *cg, ast_node_t *ast);
 
 /* Get the generated code */
+void codegen_set_apple_abi(codegen_t *cg);
 const uint8_t *codegen_get_code(codegen_t *cg, uint32_t *size);
 
 /* Write output as Lisa object file */

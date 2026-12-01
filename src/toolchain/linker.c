@@ -478,6 +478,7 @@ bool linker_load_codegen(linker_t *lk, const char *name,
         mod->relocs[ri].offset = cg_rels[i].offset;
         strncpy(mod->relocs[ri].symbol, cg_rels[i].symbol, 63);
         mod->relocs[ri].size = cg_rels[i].size;
+        mod->relocs[ri].pc_relative = cg_rels[i].pc_relative;
     }
 
     if (lk->num_modules >= LINK_MAX_OBJECTS) {
@@ -505,11 +506,151 @@ bool linker_load_codegen(linker_t *lk, const char *name,
  * Layout and linking
  * ======================================================================== */
 
+/* Module that defines `name`, or -1. Constants and the built-in stubs
+ * registered by linker_init have no module. */
+static int pic_defining_module(linker_t *lk, const char *name, int *sym_idx) {
+    int idx = find_global_symbol(lk, name);
+    *sym_idx = idx;
+    if (idx < 0) return -1;
+    link_symbol_t *sym = &lk->symbols[idx];
+    if (sym->type != LSYM_ENTRY || sym->is_const) return -1;
+    if (sym->module_idx < 0 || sym->module_idx >= lk->num_modules) return -1;
+    return sym->module_idx;
+}
+
+static bool linker_link_pic(linker_t *lk) {
+    bool *live = calloc((size_t)lk->num_modules, sizeof(bool));
+    int *work = calloc((size_t)lk->num_modules, sizeof(int));
+    if (!live || !work) {
+        link_error(lk, "out of memory");
+        free(live); free(work);
+        return false;
+    }
+
+    /* Roots: the entry module, plus the main program. Apple's linker
+     * keeps the PROGRAM even though a driver is never entered through it. */
+    int nwork = 0;
+    int program = -1;
+    live[0] = true;
+    work[nwork++] = 0;
+    for (int i = 1; i < lk->num_modules; i++) {
+        if (!lk->modules[i]->is_program) continue;
+        if (program >= 0) link_error(lk, "more than one main program");
+        program = i;
+        live[i] = true;
+        work[nwork++] = i;
+    }
+    if (program < 0) link_error(lk, "no main program (PROGRAM module) to link");
+    while (nwork > 0) {
+        link_module_t *mod = lk->modules[work[--nwork]];
+        for (int r = 0; r < mod->num_relocs; r++) {
+            const char *name = mod->relocs[r].symbol;
+            if (!mod->relocs[r].pc_relative) {
+                link_error(lk, "%s+$%X: absolute reference to '%s' in a position-independent link",
+                           mod->name, mod->relocs[r].offset, name);
+                continue;
+            }
+            int sym_idx;
+            int def = pic_defining_module(lk, name, &sym_idx);
+            if (def < 0) {
+                link_error(lk, "%s+$%X: unresolved external '%s'",
+                           mod->name, mod->relocs[r].offset, name);
+                continue;
+            }
+            if (!live[def]) {
+                live[def] = true;
+                work[nwork++] = def;
+            }
+        }
+    }
+
+    uint32_t addr = 0;
+    for (int i = 0; i < lk->num_modules; i++) {
+        link_module_t *mod = lk->modules[i];
+        mod->is_kernel = live[i];
+        if (!live[i]) continue;
+        if (addr & 1) addr++;
+        mod->base_addr = addr;
+        addr += mod->code_size;
+    }
+    if (addr & 1) addr++;
+
+    fprintf(stderr, "=== MODULE MAP (position-independent) ===\n");
+    for (int i = 0; i < lk->num_modules; i++) {
+        link_module_t *mod = lk->modules[i];
+        if (live[i])
+            fprintf(stderr, "  $%06X-$%06X (%6u bytes) %s\n", mod->base_addr,
+                    mod->base_addr + mod->code_size - 1, mod->code_size, mod->name);
+        else
+            fprintf(stderr, "  (unreferenced, not linked: %u bytes) %s\n",
+                    mod->code_size, mod->name);
+    }
+    fprintf(stderr, "=== END MODULE MAP (total $%X = %u bytes) ===\n", addr, addr);
+
+    for (int i = 0; i < lk->num_symbols; i++) {
+        link_symbol_t *sym = &lk->symbols[i];
+        if (sym->type != LSYM_ENTRY || sym->module_idx < 0 ||
+            sym->module_idx >= lk->num_modules || !live[sym->module_idx])
+            continue;
+        if (!sym->is_const) sym->value += (int32_t)lk->modules[sym->module_idx]->base_addr;
+        sym->resolved = true;
+    }
+
+    for (int m = 0; m < lk->num_modules && lk->num_errors == 0; m++) {
+        link_module_t *mod = lk->modules[m];
+        if (!live[m]) continue;
+        for (int r = 0; r < mod->num_relocs; r++) {
+            uint32_t offset = mod->relocs[r].offset;
+            int sym_idx;
+            (void)pic_defining_module(lk, mod->relocs[r].symbol, &sym_idx);
+            if (mod->relocs[r].size != 2 || offset + 2 > mod->code_size) {
+                link_error(lk, "%s+$%X: PC-relative reference to '%s' must be a 16-bit field inside the module",
+                           mod->name, offset, mod->relocs[r].symbol);
+                continue;
+            }
+            int32_t disp = lk->symbols[sym_idx].value - (int32_t)(mod->base_addr + offset);
+            if (disp < -32768 || disp > 32767) {
+                link_error(lk, "%s+$%X: '%s' is %d bytes away, out of 16-bit PC-relative range",
+                           mod->name, offset, mod->relocs[r].symbol, disp);
+                continue;
+            }
+            mod->code[offset]     = (uint8_t)((disp >> 8) & 0xFF);
+            mod->code[offset + 1] = (uint8_t)(disp & 0xFF);
+        }
+    }
+
+    free(work);
+    if (lk->num_errors > 0) {
+        free(live);
+        return false;
+    }
+
+    lk->output = calloc(1, addr ? addr : 1);
+    if (!lk->output) {
+        link_error(lk, "cannot allocate %u bytes for output", addr);
+        free(live);
+        return false;
+    }
+    lk->output_size = addr;
+    lk->output_capacity = addr;
+    for (int i = 0; i < lk->num_modules; i++)
+        if (live[i] && lk->modules[i]->code_size > 0)
+            memcpy(lk->output + lk->modules[i]->base_addr, lk->modules[i]->code,
+                   lk->modules[i]->code_size);
+    lk->segments[0].size = addr;
+    lk->program_entry = lk->modules[program]->base_addr;
+    free(live);
+    return true;
+}
+
 bool linker_link(linker_t *lk) {
     if (lk->num_modules == 0) {
         link_error(lk, "no modules to link");
         return false;
     }
+
+    if (lk->position_independent)
+        return linker_link_pic(lk);
 
     /* Phase 1: Layout — assign base addresses to each module.
      * Start at $400 to leave room for the 68000 exception vector table ($0-$3FF).

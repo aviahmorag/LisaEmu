@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
-"""List and extract files from an Apple Lisa ProFile disk image.
+"""List, extract, and replace files in an Apple Lisa ProFile disk image.
 
 Usage:
   lisafs.py ls <image>
   lisafs.py extract <image> <name-or-fileid> <out-path>
+  lisafs.py replace <image> <name-or-fileid> <new-contents> <out-image> [min-pages]
   lisafs.py cdd <system.cdd-file>
+
+`replace` never touches <image>: it writes a modified copy to <out-image>.
+[min-pages] forces an allocation of at least that many pages.
 
 The image is a headerless dump of 532-byte blocks: a 20-byte tag followed by
 512 data bytes. Only B-tree volumes (fsversion >= 16) are supported.
 """
+import os
 import struct
 import sys
 from typing import NamedTuple
@@ -20,6 +25,14 @@ BLOCK_SIZE = TAG_SIZE + DATA_SIZE
 TAG_MDDF = 0x0001
 TAG_SLIST = 0x0003
 NO_LINK = 0xFFFFFF
+
+# pagelabel.dataused: the ProFile driver sets bit 15 when the tag carries a
+# checksum byte (SOURCE-PROFILEASM.TEXT, S7 / C_SUM); the low bits count the
+# data bytes in use.
+TAG_HAS_CHECKSUM = 0x8000
+TAG_CHECKSUM_OFFSET = 11
+SMALLMAP_HEADER = 8
+MAPENTRY_SIZE = 6
 
 BTREE_FSVERSION = 16
 NODE_PAGES = 4
@@ -98,6 +111,29 @@ def parse_tag(raw: bytes) -> Tag:
     )
 
 
+def build_tag(version: int, volume: int, fileid: int, dataused: int, abspage: int,
+              relpage: int, fwdlink: int, bkwdlink: int) -> bytes:
+    """Pack a tag with a zero checksum byte; seal_block() fills it in."""
+    return (struct.pack(">HHhH", version, volume, fileid, dataused)
+            + abspage.to_bytes(3, "big") + b"\0" + struct.pack(">H", relpage)
+            + fwdlink.to_bytes(3, "big") + bkwdlink.to_bytes(3, "big"))
+
+
+def seal_block(block: bytes) -> bytes:
+    """Set the tag checksum so the XOR of all 532 bytes is zero (C_SUM)."""
+    if len(block) != BLOCK_SIZE:
+        raise LisaFSError(f"block must be {BLOCK_SIZE} bytes, got {len(block)}")
+    if not block[6] & (TAG_HAS_CHECKSUM >> 8):
+        return bytes(block)
+    out = bytearray(block)
+    out[TAG_CHECKSUM_OFFSET] = 0
+    checksum = 0
+    for byte in out:
+        checksum ^= byte
+    out[TAG_CHECKSUM_OFFSET] = checksum
+    return bytes(out)
+
+
 def interleave(block: int) -> int:
     return (block & ~15) + INTERLEAVE[block & 15]
 
@@ -119,7 +155,7 @@ class Volume:
             raise LisaFSError(
                 f"image size {len(image)} is not a positive multiple of {BLOCK_SIZE} bytes"
             )
-        self.image = image
+        self.image = bytearray(image)
         self.num_blocks = len(image) // BLOCK_SIZE
         self.mddf_block = self._find_mddf()
         mddf = self.block_data(self.mddf_block)
@@ -140,6 +176,8 @@ class Volume:
         self.leader_offset = struct.unpack(">h", mddf[164:166])[0]
         self.map_offset = struct.unpack(">h", mddf[172:174])[0]
         self.smallmap_offset = struct.unpack(">h", mddf[276:278])[0]
+        self.bitmap_addr, self.bitmap_bits, self.bitmap_bytes, self.bitmap_pages = struct.unpack(
+            ">iihh", mddf[136:148])
         self.root_page = struct.unpack(">i", mddf[302:306])[0]
         self.tree_depth = struct.unpack(">h", mddf[306:308])[0]
 
@@ -153,12 +191,12 @@ class Volume:
     def block_tag(self, block: int) -> Tag:
         self._check_block(block)
         off = block * BLOCK_SIZE
-        return parse_tag(self.image[off:off + TAG_SIZE])
+        return parse_tag(bytes(self.image[off:off + TAG_SIZE]))
 
     def block_data(self, block: int) -> bytes:
         self._check_block(block)
         off = block * BLOCK_SIZE + TAG_SIZE
-        return self.image[off:off + DATA_SIZE]
+        return bytes(self.image[off:off + DATA_SIZE])
 
     def _check_block(self, block: int):
         if not 0 <= block < self.num_blocks:
@@ -239,8 +277,11 @@ class Volume:
             raise LisaFSError(f"file {sfile} ({name}): size {size} does not fit in {blocks} pages")
         return FileEntry(sfile, name, size, blocks, extents)
 
-    def _catalog(self) -> dict:
-        """Walk the catalog B-tree; return {sfile: (name, size, physical_size)}."""
+    def _catalog_records(self) -> dict:
+        """Walk the catalog B-tree; return {sfile: (name, size, physical_size, node_page, offset)}.
+
+        `offset` is the file record's byte offset inside the 4-page node at `node_page`.
+        """
         found = {}
 
         def walk(page: int, level: int):
@@ -276,10 +317,14 @@ class Volume:
                 name = rec[3:3 + MAX_ENAME].rstrip(b"\0").decode("mac_roman")
                 if sfile in found:
                     raise LisaFSError(f"catalog lists file {sfile} twice")
-                found[sfile] = (name, size, phys_size)
+                found[sfile] = (name, size, phys_size, page, offsets[i])
 
         walk(self.root_page, 1)
         return found
+
+    def _catalog(self) -> dict:
+        """Return {sfile: (name, size, physical_size)} from the catalog B-tree."""
+        return {sfile: rec[:3] for sfile, rec in self._catalog_records().items()}
 
     def files(self) -> list:
         """Enumerate files from the s-list + hint pages, cross-checked against the catalog."""
@@ -335,6 +380,151 @@ class Volume:
                 )
             out += self.page_data(page)
         return bytes(out[:entry.size])
+
+    # ---- writing -------------------------------------------------------
+
+    def _write_block(self, page: int, tag: bytes, data: bytes):
+        if len(tag) != TAG_SIZE or len(data) != DATA_SIZE:
+            raise LisaFSError(f"page {page}: tag/data must be {TAG_SIZE}/{DATA_SIZE} bytes")
+        off = self.page_block(page) * BLOCK_SIZE
+        if off + BLOCK_SIZE > len(self.image):
+            raise LisaFSError(f"page {page} is outside the image")
+        self.image[off:off + BLOCK_SIZE] = seal_block(tag + data)
+
+    def _patch_page(self, page: int, offset: int, patch: bytes):
+        """Overwrite bytes inside one page's data, keeping its tag (checksum refreshed)."""
+        if offset < 0 or offset + len(patch) > DATA_SIZE:
+            raise LisaFSError(f"page {page}: patch at {offset}+{len(patch)} leaves the page")
+        data = bytearray(self.page_data(page))
+        data[offset:offset + len(patch)] = patch
+        off = self.page_block(page) * BLOCK_SIZE
+        self._write_block(page, bytes(self.image[off:off + TAG_SIZE]), bytes(data))
+
+    def _patch_span(self, first_page: int, offset: int, patch: bytes):
+        """Like _patch_page, for bytes that may straddle consecutive pages."""
+        while patch:
+            page, in_page = first_page + offset // DATA_SIZE, offset % DATA_SIZE
+            chunk = patch[:DATA_SIZE - in_page]
+            self._patch_page(page, in_page, chunk)
+            offset += len(chunk)
+            patch = patch[len(chunk):]
+
+    def _read_bitmap(self) -> bytearray:
+        if self.bitmap_pages * DATA_SIZE < self.bitmap_bytes or self.bitmap_bytes * 8 < self.bitmap_bits:
+            raise LisaFSError("MDDF bitmap geometry is inconsistent")
+        raw = b"".join(self.page_data(self.bitmap_addr + i) for i in range(self.bitmap_pages))
+        return bytearray(raw[:self.bitmap_bytes])
+
+    def _write_bitmap(self, bitmap: bytes):
+        current = self._read_bitmap()
+        for i in range(self.bitmap_pages):
+            lo, hi = i * DATA_SIZE, min((i + 1) * DATA_SIZE, self.bitmap_bytes)
+            if bitmap[lo:hi] != current[lo:hi]:
+                self._patch_page(self.bitmap_addr + i, 0, bytes(bitmap[lo:hi]))
+
+    def page_in_use(self, page: int) -> bool:
+        if not 0 <= page < self.bitmap_bits:
+            raise LisaFSError(f"page {page} is outside the allocation bitmap (0..{self.bitmap_bits - 1})")
+        # Bit set = allocated, least significant bit first.
+        return bool(self._read_bitmap()[page >> 3] >> (page & 7) & 1)
+
+    def replace_file(self, entry: FileEntry, contents: bytes, min_pages: int = 0) -> FileEntry:
+        """Give `entry` new contents in a freshly allocated contiguous extent.
+
+        The old data pages are released. Updates the bitmap, MDDF free count,
+        hint-page filemap, s-list entry, catalog record, and data page tags.
+        """
+        sfile = entry.fileid
+        hintaddr, _fileaddr, _size, version = self._sentry(sfile)
+        catalog = self._catalog_records()
+        if sfile not in catalog:
+            raise LisaFSError(f"file {sfile} ({entry.name}) has no catalog record")
+        _name, _csize, _cphys, node_page, rec_offset = catalog[sfile]
+
+        fmap_offset = self.smallmap_offset
+        fmap = self.page_data(hintaddr + self.map_offset)[fmap_offset:]
+        _blocks, max_entries, _ecount = struct.unpack(">ihh", fmap[:SMALLMAP_HEADER])
+        if max_entries < 1:
+            raise LisaFSError(f"file {sfile} ({entry.name}): filemap has no room for an extent")
+
+        pages = max(-(-len(contents) // DATA_SIZE), min_pages)
+        bitmap = self._read_bitmap()
+
+        def used(page: int) -> bool:
+            return bool(bitmap[page >> 3] >> (page & 7) & 1)
+
+        old_pages = [addr + i for addr, count in entry.extents for i in range(count)]
+        for page in old_pages:
+            if not 0 <= page < self.bitmap_bits or not used(page):
+                raise LisaFSError(
+                    f"file {sfile} ({entry.name}): page {page} is not marked allocated in the bitmap")
+        if old_pages:
+            tag = self.page_tag(old_pages[0])
+            data_version, data_volume = tag.version, tag.volume
+        else:
+            data_version, data_volume = version, 0
+
+        for page in old_pages:
+            bitmap[page >> 3] &= ~(1 << (page & 7))
+        first = self._find_free_run(bitmap, pages) if pages else 0
+        for page in range(first, first + pages):
+            bitmap[page >> 3] |= 1 << (page & 7)
+
+        # Released pages get the label the OS leaves on a freed page, so a
+        # stale tag never claims the page for this file.
+        for page in old_pages:
+            if not first <= page < first + pages:
+                self._write_block(
+                    page, build_tag(0, 0x0100, 0, TAG_HAS_CHECKSUM, page, 0, NO_LINK, NO_LINK),
+                    self.page_data(page))
+
+        padded = contents.ljust(pages * DATA_SIZE, b"\0")
+        for rel in range(pages):
+            page = first + rel
+            in_use = min(DATA_SIZE, max(0, len(contents) - rel * DATA_SIZE))
+            tag = build_tag(
+                data_version, data_volume, sfile, TAG_HAS_CHECKSUM | in_use, page, rel,
+                page + 1 if rel + 1 < pages else NO_LINK,
+                page - 1 if rel > 0 else NO_LINK)
+            self._write_block(page, tag, padded[rel * DATA_SIZE:(rel + 1) * DATA_SIZE])
+
+        self._write_bitmap(bitmap)
+
+        new_map = struct.pack(">ihh", pages, max_entries, 1 if pages else 0)
+        if pages:
+            new_map += struct.pack(">ih", first, pages)
+        self._patch_page(hintaddr + self.map_offset, fmap_offset, new_map)
+
+        slist_page = self.slist_addr + sfile // self.slist_packing
+        slist_off = (sfile % self.slist_packing) * SENTRY_SIZE
+        self._patch_page(slist_page, slist_off + 4, struct.pack(">ii", first, len(contents)))
+
+        # ObjRec.size / physSize sit 48 bytes into the record.
+        self._patch_span(node_page, rec_offset + 48, struct.pack(">ii", len(contents), pages * DATA_SIZE))
+
+        mddf = self.page_data(0)
+        freecount = struct.unpack(">i", mddf[186:190])[0] + len(old_pages) - pages
+        if freecount < 0:
+            raise LisaFSError("MDDF free count would go negative")
+        self._patch_page(0, 186, struct.pack(">i", freecount))
+
+        new_entry = self.find(str(sfile))
+        if new_entry.fileid != sfile or self.read_file(new_entry) != contents:
+            raise LisaFSError(f"file {sfile} ({entry.name}): read-back after replace does not match")
+        return new_entry
+
+    def _find_free_run(self, bitmap: bytes, pages: int) -> int:
+        run_start, run_len = 0, 0
+        for page in range(self.bitmap_bits):
+            if bitmap[page >> 3] >> (page & 7) & 1:
+                run_len = 0
+                continue
+            if run_len == 0:
+                run_start = page
+            run_len += 1
+            if run_len == pages:
+                return run_start
+        raise LisaFSError(f"no contiguous run of {pages} free pages on the volume")
 
 
 def parse_cdd(raw: bytes) -> list:
@@ -420,6 +610,26 @@ def cmd_extract(image_path: str, name_or_id: str, out_path: str) -> None:
     )
 
 
+def cmd_replace(image_path: str, name_or_id: str, contents_path: str, out_path: str,
+                min_pages: str = "0") -> None:
+    if os.path.exists(out_path) and os.path.samefile(image_path, out_path):
+        raise LisaFSError("refusing to overwrite the source image; give a different output path")
+    if not min_pages.isdigit():
+        raise LisaFSError(f"min-pages must be a non-negative integer, got {min_pages!r}")
+    volume = _load_volume(image_path)
+    with open(contents_path, "rb") as f:
+        contents = f.read()
+    old = volume.find(name_or_id)
+    new = volume.replace_file(old, contents, int(min_pages))
+    with open(out_path, "wb") as f:
+        f.write(volume.image)
+    print(
+        f"replaced file {new.fileid} ({new.name}): {old.size} bytes in {old.blocks} pages -> "
+        f"{new.size} bytes in {new.blocks} pages at {new.extents}; wrote {out_path}",
+        file=sys.stderr,
+    )
+
+
 def cmd_cdd(cdd_path: str) -> None:
     with open(cdd_path, "rb") as f:
         entries = parse_cdd(f.read())
@@ -433,8 +643,9 @@ def cmd_cdd(cdd_path: str) -> None:
 
 
 def main(argv: list) -> int:
-    commands = {"ls": (cmd_ls, 1), "extract": (cmd_extract, 3), "cdd": (cmd_cdd, 1)}
-    if len(argv) < 2 or argv[1] not in commands or len(argv) - 2 != commands[argv[1]][1]:
+    commands = {"ls": (cmd_ls, (1,)), "extract": (cmd_extract, (3,)),
+                "replace": (cmd_replace, (4, 5)), "cdd": (cmd_cdd, (1,))}
+    if len(argv) < 2 or argv[1] not in commands or len(argv) - 2 not in commands[argv[1]][1]:
         print(__doc__, file=sys.stderr)
         return 2
     try:

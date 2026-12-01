@@ -125,3 +125,33 @@ Ref lists:     1752
 References:    2891
 Global data:   $0006D2 bytes
 ```
+
+## Apple ABI Mode
+
+Code that must run inside an Apple-built system (first case: `system.cd_Profile`
+on a stock Lisa OS 3.0 disk) is built by a compile target with
+`apple_abi = true` (`src/toolchain/compile_targets.c`). In this mode:
+
+- **Hermetic compile.** Only the target's own interface units define types,
+  constants and signatures.
+- **Record layout** follows Apple's compiler: one-byte fields (boolean, small
+  enums, subranges within -128..127) take one byte and are not aligned; larger
+  fields start on an even offset; strings occupy an even number of bytes;
+  `packed` records share bytes between sub-byte fields.
+- **Calling convention.** Arguments are pushed left to right, the callee pops
+  them, a function result is returned in a stack slot the caller reserves, and
+  D3-D7/A2-A6 are preserved.
+- **Position independence.** Calls are `JSR d16(PC)`; the assembler encodes
+  `JSR/JMP/LEA/PEA symbol` PC-relative; the linker bases the single segment at
+  0, links only modules reachable from the entry module and the main program,
+  and rejects absolute or unresolved references.
+- **Output** is an Apple executable object file (VersionCtrl, Executable,
+  ModuleName, CodeBlock, EndBlock, EOFMark blocks), written to
+  `build/LisaOS.lisa/<target>/<out_path>`.
+
+Targets without the flag (the from-source kernel and its drivers) still use
+this compiler's legacy internal ABI. Nested procedures and procedural
+parameters are not supported in Apple ABI mode yet; the compiler reports an
+error rather than emitting them.
+
+`src/toolchain/test_apple_abi.c` runs code built this way on the 68000 core.

@@ -495,6 +495,7 @@ typedef struct {
     uint16_t regmask;   /* Register mask for MOVEM */
     char expr[256];     /* Raw expression text (for pass 2 resolution) */
     int ref_sym_idx;    /* Index of .REF symbol if operand references one, -1 otherwise */
+    int pcrel_sym_idx;  /* External symbol a d16(PC) operand is relative to, -1 if none */
 } operand_t;
 
 /* Parse register: Dn or An, returns reg number or -1 */
@@ -551,6 +552,7 @@ static uint16_t parse_reglist(const char *s) {
 static bool parse_operand(asm68k_t *as, const char *str, operand_t *op) {
     memset(op, 0, sizeof(operand_t));
     op->ref_sym_idx = -1;
+    op->pcrel_sym_idx = -1;
     strncpy(op->expr, str, sizeof(op->expr) - 1);
 
     char buf[256];
@@ -728,6 +730,28 @@ static bool parse_operand(asm68k_t *as, const char *str, operand_t *op) {
             op->disp = disp;
             return true;
         }
+        /* LABEL(Dn): PC-relative with index, d8(PC,Dn) — how Apple's
+         * assembler encodes a jump/offset table lookup. */
+        {
+            bool is_long = false;
+            char *dot = strchr(inner, '.');
+            if (dot) {
+                is_long = (toupper((unsigned char)dot[1]) == 'L');
+                *dot = '\0';
+            }
+            int xr = parse_data_reg(inner);
+            if (xr >= 0) {
+                int32_t rel = disp - (int32_t)(as->pc + 2);
+                if (as->pass == 2 && (rel < -128 || rel > 127))
+                    asm_error(as, "'%s' is out of 8-bit PC-relative index range", disp_str);
+                op->type = OP_INDEX_PC;
+                op->xreg = xr;
+                op->xreg_is_addr = false;
+                op->xreg_is_long = is_long;
+                op->disp = rel;
+                return true;
+            }
+        }
     }
 
     /* Absolute address or forward reference */
@@ -803,7 +827,20 @@ static void encode_ea(operand_t *op, int *mode, int *reg) {
 static void emit_ea_extension(asm68k_t *as, operand_t *op, int size) {
     switch (op->type) {
         case OP_DISP_AN:
+            emit16(as, (uint16_t)(int16_t)op->disp);
+            break;
         case OP_DISP_PC:
+            if (op->pcrel_sym_idx >= 0 && as->pass == 2) {
+                if (as->num_relocs >= ASM_MAX_RELOCS) {
+                    asm_error(as, "too many relocations");
+                } else {
+                    asm_reloc_t *r = &as->relocs[as->num_relocs++];
+                    r->offset = as->sections[as->current_section].size;
+                    r->symbol_idx = op->pcrel_sym_idx;
+                    r->size = 2;
+                    r->pc_relative = true;
+                }
+            }
             emit16(as, (uint16_t)(int16_t)op->disp);
             break;
         case OP_INDEX_AN:
@@ -860,6 +897,49 @@ static void emit_ea_extension(asm68k_t *as, operand_t *op, int size) {
             break;
         default:
             break;
+    }
+}
+
+static bool is_bare_symbol(const char *text) {
+    if (!(isalpha((unsigned char)text[0]) || text[0] == '_' || text[0] == '%' || text[0] == '@'))
+        return false;
+    for (const char *c = text + 1; *c; c++)
+        if (!(isalnum((unsigned char)*c) || *c == '_' || *c == '%' || *c == '.' || *c == '$'))
+            return false;
+    return true;
+}
+
+/* Turn an absolute reference to a code symbol into d16(PC). Constants
+ * (EQUs) keep their absolute encoding. A symbol not yet seen in pass 1
+ * is assumed to be a label so both passes agree on the 4-byte size. */
+static void make_pc_relative(asm68k_t *as, operand_t *op) {
+    if (op->type != OP_ABS_LONG) return;
+    char name[ASM_MAX_LABEL];
+    strncpy(name, op->expr, ASM_MAX_LABEL - 1);
+    name[ASM_MAX_LABEL - 1] = '\0';
+    str_trim(name);
+    if (!is_bare_symbol(name)) return;
+
+    int si = find_symbol(as, name);
+    if (si < 0) {
+        if (as->pass == 2) {
+            asm_error(as, "undefined symbol '%s'", name);
+            return;
+        }
+    } else if (as->symbols[si].external) {
+        op->pcrel_sym_idx = si;
+    } else if (as->symbols[si].type == SYM_EQU) {
+        return;
+    }
+    op->type = OP_DISP_PC;
+    op->ref_sym_idx = -1;
+    if (si >= 0 && !as->symbols[si].external) {
+        int32_t disp = as->symbols[si].value - (int32_t)(as->pc + 2);
+        if (as->pass == 2 && (disp < -32768 || disp > 32767))
+            asm_error(as, "'%s' is out of 16-bit PC-relative range", name);
+        op->disp = disp;
+    } else {
+        op->disp = 0;
     }
 }
 
@@ -965,6 +1045,11 @@ static bool assemble_instruction(asm68k_t *as, const char *mnemonic, const char 
     operand_t op1, op2;
     parse_operand(as, op1_str, &op1);
     parse_operand(as, op2_str, &op2);
+
+    if (as->pc_relative_refs &&
+        (strcmp(base, "JSR") == 0 || strcmp(base, "JMP") == 0 ||
+         strcmp(base, "LEA") == 0 || strcmp(base, "PEA") == 0))
+        make_pc_relative(as, &op1);
 
     int src_mode, src_reg, dst_mode, dst_reg;
 
@@ -1374,7 +1459,29 @@ static bool assemble_instruction(asm68k_t *as, const char *mnemonic, const char 
                                && mnemonic[strlen(mnemonic) - 2] == '.';
 
             if (force_short) {
-                /* Explicit .S — always byte displacement */
+                int site = as->short_branch_seq++;
+                if (site >= as->long_branch_capacity) {
+                    int cap = as->long_branch_capacity ? as->long_branch_capacity * 2 : 1024;
+                    while (cap <= site) cap *= 2;
+                    uint8_t *grown = realloc(as->long_branch, (size_t)cap);
+                    if (!grown) {
+                        asm_error(as, "out of memory");
+                        return false;
+                    }
+                    memset(grown + as->long_branch_capacity, 0,
+                           (size_t)(cap - as->long_branch_capacity));
+                    as->long_branch = grown;
+                    as->long_branch_capacity = cap;
+                }
+                if (as->long_branch[site]) {
+                    emit16(as, 0x6000 | (cc << 8));
+                    emit16(as, (uint16_t)(int16_t)disp);
+                    return true;
+                }
+                if (as->pass == 2 && (disp < -128 || disp > 127 || disp == 0)) {
+                    as->long_branch[site] = 1;
+                    as->branch_overflow = true;
+                }
                 emit16(as, 0x6000 | (cc << 8) | (disp & 0xFF));
             } else {
                 /* Always use word displacement (4 bytes) to ensure
@@ -2273,7 +2380,26 @@ void asm68k_free(asm68k_t *as) {
         }
     }
     if (as->output) free(as->output);
+    free(as->long_branch);
     memset(as, 0, sizeof(asm68k_t));
+}
+
+/* Back to a freshly initialized assembler, keeping the caller's settings
+ * and the branches already known to need word form. */
+static void asm_restart(asm68k_t *as) {
+    asm68k_t *keep = malloc(sizeof(asm68k_t));
+    if (!keep) return;
+    memcpy(keep, as, sizeof(asm68k_t));
+    as->long_branch = NULL;
+    asm68k_free(as);
+    asm68k_init(as);
+    as->pc_relative_refs = keep->pc_relative_refs;
+    as->long_branch = keep->long_branch;
+    as->long_branch_capacity = keep->long_branch_capacity;
+    memcpy(as->base_dir, keep->base_dir, sizeof(as->base_dir));
+    memcpy(as->include_paths, keep->include_paths, sizeof(as->include_paths));
+    as->num_include_paths = keep->num_include_paths;
+    free(keep);
 }
 
 void asm68k_set_base_dir(asm68k_t *as, const char *dir) {
@@ -2294,16 +2420,27 @@ bool asm68k_assemble_string(asm68k_t *as, const char *source, const char *filena
     /* Reset multi-definition tracker */
     num_multidef = 0;
 
-    /* Pass 1: collect symbols and sizes */
-    as->pass = 1;
-    as->local_scope = 0;
-    assemble_pass(as, source);
+    /* Each retry widens at least one more `.S` branch, so this ends. */
+    for (;;) {
+        /* Pass 1: collect symbols and sizes */
+        as->pass = 1;
+        as->local_scope = 0;
+        as->short_branch_seq = 0;
+        as->branch_overflow = false;
+        assemble_pass(as, source);
 
-    /* Pass 2: generate code */
-    as->pass = 2;
-    as->local_scope = 0;
-    as->num_errors = 0;
-    assemble_pass(as, source);
+        /* Pass 2: generate code */
+        as->pass = 2;
+        as->local_scope = 0;
+        as->num_errors = 0;
+        as->short_branch_seq = 0;
+        assemble_pass(as, source);
+
+        if (!as->branch_overflow) break;
+        asm_restart(as);
+        strncpy(as->current_file, filename, sizeof(as->current_file) - 1);
+        num_multidef = 0;
+    }
 
     /* Consolidate output */
     if (as->num_sections > 0) {

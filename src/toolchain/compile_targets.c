@@ -222,12 +222,46 @@ static const compile_target_t TARGET_CD_PROFILE = {
     .boot_entry = "DRIVERASM",
 };
 
+/* ---- system.cd_Profile for an Apple-built system ----
+ *
+ * The same driver sources, built with Apple's ABI so the file can replace
+ * Apple's system.cd_Profile on a real Lisa OS disk. SYSTEM.CD_PROFILE above
+ * stays on the legacy ABI because our from-source kernel (and the HLEs
+ * that still prop it up) call it with the legacy convention.
+ *
+ * DRIVERDEFS and DRIVERSUBS are the interface units PROFILE.TEXT uses;
+ * they emit no code. OSINTPASLIB is on Apple's link line as a library;
+ * the linker drops it unless something references it. */
+static const char *const CD_PROFILE_REAL_MODULES[] = {
+    "DRIVERDEFS",
+    "DRIVERSUBS",
+    "OSINTPASLIB",
+    "PROFILE",
+    "DRIVERMAIN",
+    "PROFILEASM",
+    "DRIVERASM",
+    NULL
+};
+
+static const compile_target_t TARGET_CD_PROFILE_REAL = {
+    .name = "SYSTEM.CD_PROFILE.REAL",
+    .out_path = "system.cd_Profile",
+    .modules = CD_PROFILE_REAL_MODULES,
+    .search_dirs = SYSTEM_OS_DIRS,
+    .strict = true,
+    /* The kernel enters a driver at the first code byte: DRIVERASM's
+     * `JMP DRIVER`. */
+    .boot_entry = "DRIVERASM",
+    .apple_abi = true,
+};
+
 /* Registry. New targets (SYS1LIB, LIBQD, Shell, apps...) go here as
  * each ships. */
 static const compile_target_t *const ALL_TARGETS[] = {
     &TARGET_SYSTEM_OS,
     &TARGET_BT_PROFILE,
     &TARGET_CD_PROFILE,
+    &TARGET_CD_PROFILE_REAL,
     /* TODO: SYS1LIB, SYS2LIB, LIBQD, LIBTK, LIBPL, LIBHW (as
      * standalone), LIBOS, APBG, APDM, APIM, APLC, APLD, APLL,
      * APLP, APLT, APLW, APPW, Shell, Desktop. */

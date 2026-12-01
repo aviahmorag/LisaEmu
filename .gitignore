@@ -29,3 +29,6 @@ DerivedData/
 Lisa_Source/
 _inspiration/
 prebuilt/
+
+# Python
+__pycache__/

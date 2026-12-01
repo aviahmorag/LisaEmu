@@ -30,7 +30,9 @@ emulated hardware.
 Replace Apple's files on the working disk with our compiled versions, one
 file at a time, comparing each against Apple's original:
 
-1. ProFile driver
+1. ProFile driver — done: `system.cd_Profile` built from source boots the
+   reference disk to the desktop (see "Replace a file on a disk image" in the
+   README)
 2. Kernel (`SYSTEM.OS`)
 3. System libraries
 4. Desktop shell
@@ -38,4 +40,7 @@ file at a time, comparing each against Apple's original:
 
 Known issues going in: our compiled kernel is about 2.7 times the size of
 Apple's, and our from-source boot currently stops with system error 10102
-while starting the shell.
+while starting the shell. Only the ProFile driver is built with Apple's real
+calling convention and record layout so far (`docs/TOOLCHAIN.md`, "Apple ABI
+Mode"); the kernel has to move to it before it can replace Apple's. Our
+driver is 1.34 times the size of Apple's.

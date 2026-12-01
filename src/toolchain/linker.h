@@ -53,6 +53,7 @@ typedef struct {
     uint8_t *code;
     uint32_t code_size;
     bool is_kernel;          /* True = include in system.os output */
+    bool is_program;         /* Pascal PROGRAM (main program) module */
 
     /* Symbols from this module */
     struct {
@@ -68,6 +69,7 @@ typedef struct {
         uint32_t offset;     /* Offset in code */
         char symbol[64];     /* Symbol name to resolve */
         int size;            /* 2 or 4 bytes */
+        bool pc_relative;    /* value = target - address of the patched field */
     } relocs[16384];
     int num_relocs;
 
@@ -106,6 +108,13 @@ typedef struct {
 
     /* Global data area */
     uint32_t global_data_size;
+
+    /* Link one position-independent code segment the way Apple's linker
+     * builds a driver: based at 0, only modules reachable from module 0,
+     * every reference PC-relative. Absolute references are link errors. */
+    bool position_independent;
+    /* Position-independent link: offset of the main program's entry. */
+    uint32_t program_entry;
 
     /* Error tracking */
     int num_errors;

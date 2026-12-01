@@ -140,6 +140,21 @@ typedef struct {
     uint8_t *output;
     uint32_t output_size;
     uint32_t output_capacity;
+
+    /* Encode JSR/JMP/LEA/PEA references to code symbols as d16(PC), the
+     * way Apple's assembler does for relocatable code. Set before
+     * assembling; needed for code that is loaded at an arbitrary address. */
+    bool pc_relative_refs;
+
+    /* Short-branch relaxation. A `.S` branch whose target turns out to be
+     * out of 8-bit range (or is the next instruction, which the 68000
+     * cannot encode short) is recorded here by its ordinal and the file is
+     * reassembled with that branch in word form, as Apple's assembler
+     * does. */
+    uint8_t *long_branch;        /* long_branch[ordinal] != 0: use word form */
+    int long_branch_capacity;
+    int short_branch_seq;        /* ordinal of the next `.S` branch in this pass */
+    bool branch_overflow;        /* pass 2 found a new out-of-range `.S` branch */
 } asm68k_t;
 
 /* Public API */
