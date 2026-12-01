@@ -24,6 +24,9 @@ static jmp_buf g_fault_jmp;
 #define SR_IMPLEMENTED 0xA71F
 #define CCR_IMPLEMENTED 0x001F
 
+/* Set when the current instruction entered exception processing itself. */
+static bool g_exception_taken;
+
 static void raise_group0(m68k_t *cpu, int vector, uint32_t addr, bool write) {
     if (!g_faithful_hw || !cpu->fault_armed) return;
     if (cpu->fault_stacking) {
@@ -582,6 +585,7 @@ int m68k_exception_histogram[256] = {0};
 int m68k_trap5_selector_histogram[256] = {0};
 
 static void take_exception(m68k_t *cpu, int vector) {
+    g_exception_taken = true;
     /* The tracing below peeks at memory; only the frame pushes are bus cycles. */
     bool armed = cpu->fault_armed;
     cpu->fault_armed = false;
@@ -8462,6 +8466,9 @@ static void execute_loop(m68k_t *cpu, int target_cycles) {
         }
 
         cpu->inst_pc = cpu->pc;
+        /* A 68000 traces an instruction if T was set when it started. */
+        bool trace = (cpu->sr & SR_TRACE) != 0;
+        g_exception_taken = false;
         cpu->fault_armed = true;
         execute_one(cpu);
         cpu->fault_armed = false;
@@ -8512,7 +8519,7 @@ static void execute_loop(m68k_t *cpu, int target_cycles) {
         }
 
         /* Trace exception */
-        if (cpu->sr & SR_TRACE) {
+        if (trace && !g_exception_taken) {
             cpu->fault_armed = cpu->in_exception = true;
             take_exception(cpu, VEC_TRACE);
             cpu->fault_armed = cpu->in_exception = false;

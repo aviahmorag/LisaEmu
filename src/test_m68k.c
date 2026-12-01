@@ -404,6 +404,27 @@ static void test_sr_unimplemented_bits(bool faithful) {
     EXPECT(cpu.sr == 0x271F && cpu.pc == 0x3000, "RTR restores only the five condition codes");
 }
 
+static void test_trace_sampled_at_instruction_start(bool faithful) {
+    RUN1(0, 0x46FC, 0xA700, 0x4E71, 0x4E71);  /* MOVE #$A700,SR; NOP; NOP */
+    poke32(VEC_TRACE * 4, 0x700);
+    poke16(0x700, 0x4E73);  /* RTE */
+    step();
+    EXPECT(cpu.pc == CODE + 4 && cpu.sr == 0xA700, "the instruction that sets T is not itself traced");
+    step();
+    EXPECT(cpu.pc == 0x700 && cpu.sr == 0x2700, "the next instruction runs, then traces");
+    EXPECT(peek16(SUPER_SP - 6) == 0xA700 && peek32(SUPER_SP - 4) == CODE + 6, "trace frame");
+    step();
+    EXPECT(cpu.pc == CODE + 6 && cpu.sr == 0xA700, "RTE back into traced code must not trace before the next instruction");
+    step();
+    EXPECT(cpu.pc == 0x700 && peek32(SUPER_SP - 4) == CODE + 8, "single-stepping makes progress");
+
+    RUN1(0, 0x027C, 0x7FFF, 0x4E71);  /* ANDI #$7FFF,SR */
+    cpu.sr = 0xA700;
+    poke32(VEC_TRACE * 4, 0x700);
+    step();
+    EXPECT(cpu.pc == 0x700 && peek16(SUPER_SP - 6) == 0x2700, "an instruction that clears T is still traced");
+}
+
 static void test_link_a7(bool faithful) {
     RUN1(0, 0x4E57, 0xFFF8);  /* LINK A7,#-8 */
     step();
@@ -496,6 +517,7 @@ static void test_instruction_semantics(bool faithful) {
     test_addx_subx_negx(faithful);
     test_cmpm_a7(faithful);
     test_sr_unimplemented_bits(faithful);
+    test_trace_sampled_at_instruction_start(faithful);
     test_link_a7(faithful);
     test_movem_predec_base_in_list(faithful);
     test_roxl_zero_count(faithful);
