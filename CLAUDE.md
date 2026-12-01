@@ -144,16 +144,26 @@ linkmaps; (3) only then resume the compile-from-source climb.
 **Track 1 — real image** (`--image`, sets `faithful_hw`: accurate
 hardware, no symbol map, no HLEs/probes):
 - `prebuilt/los_compilation_base.image` boots Apple's loader → kernel →
-  LisaBug (deliberate dev-disk stop; type `g` Return) → startup loads
-  Apple's SYSTEM.CD_PROFILE → **SYSTEM ERROR 10740** (driver init fails
-  against our ProFile emulation). Next: make `src/profile.c` faithful.
-- Fixed so far: retrace interrupt latch, video page latch, parameter
-  memory names Apple's ProFile driver ID (35).
+  LisaBug twice (deliberate `debugmode` stops; type `g` Return each
+  time) → real ProFile driver → `system.shell` draws the
+  **Environments window** on the main screen (2026-12-01).
+- Next: mouse/keyboard input to press Start and launch
+  `shell.Workshop` / `shell.Office System`; then disk write-back, speed,
+  macOS app wiring.
+- Accurate-mode pieces in place: retrace latch, video page latch,
+  PRAM/ProFile driver ID 35, signal-level ProFile (`src/profile.c`),
+  MMU contexts + setup decode + bus/address errors, Lisa 2/5 machine ID
+  and floppy controller RAM (`src/floppy.c`, empty drive only).
+- CPU core passes the SingleStepTests 68000 suite
+  (`sh scripts/fetch_m68k_tests.sh && make test-m68k-suite`).
 - Headless workflow:
-  `LISA_KEYS="300:6A,320:48" LISA_DUMP_RAM=.claude-tmp/ram.bin ./build/lisaemu --headless --image prebuilt/los_compilation_base.image 1500`
-  then `python3 -I scripts/render_screen.py .claude-tmp/ram.bin 1F0000 out.png`
-  (alt/LisaBug screen; `1F8000` = main). `LISA_DUMP_SEG=<path>` dumps
+  `LISA_KEYS="300:6A,320:48,800:6A,820:48" LISA_DUMP_RAM=.claude-tmp/ram.bin ./build/lisaemu --headless --image prebuilt/los_compilation_base.image 3000`
+  then `python3 -I scripts/render_screen.py .claude-tmp/ram.bin 1F8000 out.png`
+  (main screen; `1F0000` = alt/LisaBug). `LISA_DUMP_SEG=<path>` dumps
   the 128 KB segment at PC.
+- Apple's kernel has no symbol map: `system.os` is an object file
+  ($80 ModuleName + $85 CodeBlock per segment); disassemble with
+  capstone and anchor on source constants or write watchpoints.
 
 **Track 3 — from source:**
 - **27/27** kernel milestones reached natively.
