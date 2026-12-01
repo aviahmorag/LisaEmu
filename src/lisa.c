@@ -1790,6 +1790,8 @@ void lisa_destroy(lisa_t *lisa) {
 void lisa_set_faithful_hw(lisa_t *lisa, bool on) {
     lisa->faithful_hw = on;
     lisa->mem.faithful_hw = on;
+    extern bool g_faithful_hw;
+    g_faithful_hw = on;
 }
 
 void lisa_reset(lisa_t *lisa) {
@@ -4476,6 +4478,9 @@ bool lisa_hle_intercept(lisa_t *lisa, m68k_t *cpu) {
     /* ALWAYS intercept prof_entry at $FE0090 (ROM PROM routine) */
     if (pc == 0xFE0090)
         return hle_prof_entry(lisa, cpu);
+
+    /* Everything below is keyed to our own build's addresses. */
+    if (lisa->faithful_hw) return false;
 
     /* P120 step-2 + step-3: emulated Level1 IRQ handler.
      * INT1V ($64) points here; RTE stub ($4E73) is at $3F4 and the

@@ -13,6 +13,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Set by lisa_set_faithful_hw: legacy address-keyed shortcuts stay off. */
+bool g_faithful_hw = false;
+
 /* ========================================================================
  * Internal helpers
  * ======================================================================== */
@@ -2789,24 +2792,11 @@ static void execute_one(m68k_t *cpu) {
             if ((op & 0xFFC0) == 0x4EC0) { op_jmp(cpu); break; }
             if ((op & 0xFFC0) == 0x4E80) { op_jsr(cpu); break; }
 
-            if ((op & 0xFFC0) == 0x4180) { op_chk(cpu); break; }
+            if ((op & 0xF1C0) == 0x4180) { op_chk(cpu); break; }
 
             if ((op & 0xF1C0) == 0x41C0) { op_lea(cpu); break; }
 
             if ((op & 0xFFC0) == 0x4800) { op_nbcd(cpu); break; }
-
-            /* HLE: $4FBC is a Lisa Pascal INLINE custom opcode used in
-             * Workshop init code. It's illegal on plain 68000. The operand
-             * word follows immediately (e.g. $4FBC $000C). Skip as NOP so
-             * the init loop completes and boot continues past Lisabug. */
-            if (op == 0x4FBC) {
-                DBGSTATIC(int, hle_4fbc_count, 0);
-                if (hle_4fbc_count++ < 5)
-                    fprintf(stderr, "[HLE] $%04X NOP-skip at PC=$%06X (operand=$%04X)\n",
-                            op, cpu->pc - 2, cpu_read16(cpu, cpu->pc));
-                cpu->pc += 2;
-                break;
-            }
 
             illegal_instruction(cpu);
             break;
@@ -8351,7 +8341,7 @@ int m68k_execute(m68k_t *cpu, int target_cycles) {
          *
          * Scoped to prebuilt Workshop images; source-compiled boots
          * won't link SYSTEM.DEBUG and won't hit this path. */
-        if ((cpu->pc & 0xFFFFFF) == 0x234) {
+        if (!g_faithful_hw && (cpu->pc & 0xFFFFFF) == 0x234) {
             uint16_t stacked_sr = cpu_read16(cpu, cpu->a[7] & 0xFFFFFF);
             uint32_t stacked_pc = cpu_read32(cpu, (cpu->a[7] + 2) & 0xFFFFFF);
             int ipl = (stacked_sr >> 8) & 7;
