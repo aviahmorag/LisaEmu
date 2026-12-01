@@ -171,6 +171,29 @@ hardware, no symbol map, no HLEs/probes):
   ($80 ModuleName + $85 CodeBlock per segment); disassemble with
   capstone and anchor on source constants or write watchpoints.
 
+**Track 2 — substitution (the route to the real goal):** replace
+Apple's files on a COPY of the reference disk with ours, one at a time.
+The reference disk is a test scaffold only; the deliverable is a system
+built entirely from `Lisa_Source`.
+- **Done (2026-12-01): ProFile driver.** Target `SYSTEM.CD_PROFILE.REAL`
+  (7274 bytes of our code vs Apple's 5422) boots Apple's LOS 3.0 to the
+  desktop. Reproduce:
+  `./build/lisaemu --headless Lisa_Source 1` then
+  `python3 scripts/lisafs.py replace prebuilt/los_compilation_base.image system.cd_profile build/LisaOS.lisa/SYSTEM.CD_PROFILE.REAL/system.cd_Profile .claude-tmp/work.image`
+  and boot `.claude-tmp/work.image` with the headless workflow above.
+- The compiler now has two ABIs behind a per-target flag: legacy (used by
+  the from-source kernel and its HLEs) and **Apple ABI** (Apple's record
+  layout, left-to-right push, callee pops, result in caller-reserved
+  slot, PC-relative, position-independent link, real object files).
+  Apple-ABI limits today: nested procedures and EXIT from an enclosing
+  procedure are compile errors; procedural parameters unhandled.
+- **Next: the kernel (`system.os`) in Apple ABI**, written as a real
+  multi-segment object file, swapped onto the disk. Needs nested procs /
+  non-local EXIT / GOTO in Apple ABI, Apple's segment layout, and the
+  size gap closed (register allocation is the main cause; see
+  `docs/TOOLCHAIN.md`).
+- No LOS 3.1-vs-3.0 interface mismatch was found for the driver.
+
 **Track 3 — from source:**
 - **27/27** kernel milestones reached natively.
 - P117 fixed two compiler bugs that left 16 nested `Recover` procs linked
