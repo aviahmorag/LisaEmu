@@ -753,6 +753,8 @@ static void take_exception(m68k_t *cpu, int vector) {
 }
 
 static void privilege_violation(m68k_t *cpu) {
+    /* Like an illegal instruction, the frame points at the offending opcode. */
+    cpu->pc -= 2;
     take_exception(cpu, VEC_PRIVILEGE);
 }
 

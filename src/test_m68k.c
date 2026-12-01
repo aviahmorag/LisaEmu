@@ -511,6 +511,27 @@ static void test_divide_by_zero_flags(bool faithful) {
     EXPECT(peek16(SUPER_SP - 6) == (0x2700 | SR_EXTEND), "divide by zero clears N, Z, V and C");
 }
 
+static void test_privilege_violation_pc(bool faithful) {
+    static const uint16_t code[] = { 0x46FC, 0x2700, 0x4E73, 0x4E72, 0x2000, 0x4E70, 0x4E60, 0x027C, 0xFFFF };
+    static const struct { const char *name; uint32_t at; } cases[] = {
+        { "MOVE to SR", CODE }, { "RTE", CODE + 4 }, { "STOP", CODE + 6 },
+        { "RESET", CODE + 10 }, { "MOVE An,USP", CODE + 12 }, { "ANDI to SR", CODE + 14 },
+    };
+    for (int i = 0; i < 6; i++) {
+        start(true, code, 9);
+        g_faithful_hw = faithful;
+        mode_name = faithful ? "faithful" : "legacy";
+        poke32(VEC_PRIVILEGE * 4, 0x740);
+        cpu.pc = cases[i].at;
+        step();
+        CHECK(cpu.pc == 0x740 && (cpu.sr & SR_SUPERVISOR) && cpu.a[7] == SUPER_SP - 6 && cpu.usp == USER_SP,
+              "%s in user state must take the privilege-violation vector (%s; PC=$%X)", cases[i].name, mode_name, cpu.pc);
+        CHECK(peek32(SUPER_SP - 4) == cases[i].at && peek16(SUPER_SP - 6) == 0x0000,
+              "%s: the frame must point at the privileged instruction (%s; got $%X)", cases[i].name, mode_name,
+              peek32(SUPER_SP - 4));
+    }
+}
+
 static void test_instruction_semantics(bool faithful) {
     test_byte_logic_to_memory(faithful);
     test_tas(faithful);
@@ -524,6 +545,7 @@ static void test_instruction_semantics(bool faithful) {
     test_chk_flags(faithful);
     test_bcd(faithful);
     test_divide_by_zero_flags(faithful);
+    test_privilege_violation_pc(faithful);
 }
 
 int main(void) {
