@@ -8,8 +8,11 @@ It does two things:
    original software to the desktop, with keyboard and mouse.
 2. **Builds Lisa OS from source** (work in progress). A cross-assembler,
    Lisa Pascal compiler, and linker turn Apple's released Lisa OS 3.1 source
-   code into a bootable system. Today that system boots through kernel
-   startup and then stops; it does not reach the desktop yet.
+   code into the files of a Lisa system. Today everything that runs from
+   power-on until the kernel is up (boot blocks, loader, kernel, drivers) is
+   built from source and boots a real disk to the desktop. The shell,
+   libraries and applications are next. `docs/SUBSTITUTION.md` lists every
+   file and whether it is ours yet.
 
 No Apple ROM is needed. The emulator generates its own boot ROM.
 
@@ -51,17 +54,19 @@ make audit                                       # toolchain report (needs Lisa_
 ./build/lisaemu --headless Lisa_Source 3000      # build from source and boot it
 ```
 
-### Replace a file on a disk image
+### Build the disk with our compiled files
 
-`scripts/lisafs.py` lists, extracts and replaces files on a Lisa disk image.
-`replace` writes a modified copy and never touches the original:
+Start from a working Apple-built disk and replace its files with the ones
+compiled from source. The original image is never modified:
 
 ```bash
-./build/lisaemu --headless Lisa_Source 1      # build everything from source
-python3 scripts/lisafs.py replace path/to/disk.image system.cd_profile \
-    build/LisaOS.lisa/SYSTEM.CD_PROFILE.REAL/system.cd_Profile my-copy.image
-./build/lisaemu --image my-copy.image         # boots with our ProFile driver
+make substituted-image REFERENCE_IMAGE=path/to/disk.image   # writes build/substituted.image
+./build/lisaemu --image build/substituted.image
 ```
+
+The command prints which files are ours and which are still Apple's.
+`scripts/lisafs.py` lists, extracts, replaces and deletes single files on a
+disk image.
 
 ## Layout
 

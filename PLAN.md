@@ -25,22 +25,28 @@ emulated hardware.
 - [ ] Automated boot test that compares a screenshot
 - [ ] Exercise the desktop: menus, windows, Workshop, applications
 
-## Stage 3: Build it from source
+## Stage 3: Build it from source — current focus
 
-Replace Apple's files on the working disk with our compiled versions, one
-file at a time, comparing each against Apple's original:
+The end result is a Lisa system made only of files built from Apple's
+released source, plus our own work wherever Apple released no source. No
+file from a downloaded disk stays in it.
 
-1. ProFile driver — done: `system.cd_Profile` built from source boots the
-   reference disk to the desktop (see "Replace a file on a disk image" in the
-   README)
-2. Kernel (`SYSTEM.OS`)
-3. System libraries
-4. Desktop shell
-5. Applications
+How we get there: take the working disk and replace Apple's files with our
+compiled ones, a few at a time, booting to the desktop after each step.
+`docs/SUBSTITUTION.md` is the scoreboard, one row per file.
 
-Known issues going in: our compiled kernel is about 2.7 times the size of
-Apple's, and our from-source boot currently stops with system error 10102
-while starting the shell. Only the ProFile driver is built with Apple's real
-calling convention and record layout so far (`docs/TOOLCHAIN.md`, "Apple ABI
-Mode"); the kernel has to move to it before it can replace Apple's. Our
-driver is 1.34 times the size of Apple's.
+- [x] Hard-disk driver
+- [x] Kernel (`system.os`)
+- [x] Boot blocks and loader
+- [x] Low-level drivers and the other device drivers
+- [x] LisaBug (no source released): left out; the system boots without it
+- [ ] Shared ("intrinsic") libraries
+- [ ] Shell
+- [ ] System libraries, print system
+- [ ] Office System desktop and applications
+- [ ] Fonts and data files: find the source or generator for each, or
+      make our own
+- [ ] Build the final disk from scratch instead of from a copy
+
+Known issue: our compiled code is about 1.7 times the size of Apple's, and
+some size limits are close (the boot loader fits with 128 bytes to spare).
