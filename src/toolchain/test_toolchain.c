@@ -101,7 +101,7 @@ static uint32_t test_peephole_disable = 0;
 
 static int test_iu_table(const char *name) {
     static const struct { const char *name; int number; } units[] = {
-        { "SHAPES", 3 }, { "PASLIB", 1 }, { "UCLASCAL", 47 }, { "BLKIOINT", 102 },
+        { "SHAPES", 3 }, { "ZOO", 4 }, { "PASLIB", 1 }, { "UCLASCAL", 47 }, { "BLKIOINT", 102 },
         { "BLOCKIO", 103 }, { "PASHEAP", 104 }, { NULL, 0 }
     };
     for (int i = 0; units[i].name; i++)
@@ -2070,11 +2070,18 @@ static void test_intrinsic_unit_and_class(void) {
     }
     CHECK(all_in_segment && covered == cg->code_size,
           "a {$S} before the UNIT header must place all the unit's code (%u of %u bytes covered)", covered, cg->code_size);
-    bool method_symbol = false;
-    for (int i = 0; i < cg->num_globals; i++)
+    /* A method's linker name is private to the unit: the class-init routine reaches it by relocation. */
+    bool plain_symbol = false, private_symbols = false;
+    for (int i = 0; i < cg->num_globals; i++) {
         if (strcasecmp(cg->globals[i].name, "Reset") == 0 || strcasecmp(cg->globals[i].name, "Grow") == 0)
-            method_symbol = true;
-    CHECK(!method_symbol, "a method must not be a linker symbol");
+            plain_symbol = true;
+        if (strcmp(cg->globals[i].name, "Reset.TShape.0.1") == 0) private_symbols = true;
+    }
+    CHECK(!plain_symbol && private_symbols, "a method must be the linker symbol Name.Class.0.unit, never its bare name");
+    bool init_reloc = false;
+    for (int i = 0; i < cg->num_relocs; i++)
+        if (strcmp(cg->relocs[i].symbol, "Grow.TShape.0.1") == 0 && cg->relocs[i].pc_relative) init_reloc = true;
+    CHECK(init_reloc, "the class-init routine's JSR to a method is not a relocation");
     codegen_free(cg);
     free(cg);
     parser_free(&p);
@@ -2099,18 +2106,45 @@ static void test_intrinsic_unit_and_class(void) {
     test_iu_number_of = test_iu_table;
     expect_compile_error("an INTRINSIC unit with variables but no number in the directory",
         "unit nosuch; intrinsic; interface var v: integer; implementation end.\n");
-    expect_compile_error("a class with a superclass",
+    expect_compile_error("a subclass of a class the unit does not declare",
         "unit shapes; intrinsic; interface\n"
-        "type TA = subclass of NIL procedure P; end; TB = subclass of TA procedure Q; end;\n"
-        "implementation methods of TA; procedure P; begin end; end; end.\n");
-    expect_compile_error("an OVERRIDE method",
+        "type TB = subclass of TNope procedure Q; end;\n"
+        "implementation methods of TB; procedure Q; begin end; end; end.\n");
+    expect_compile_error("an OVERRIDE of a method no superclass has",
         "unit shapes; intrinsic; interface\n"
         "type TA = subclass of NIL procedure P; override; end;\n"
         "implementation methods of TA; procedure P; begin end; end; end.\n");
-    expect_compile_error("a class with fields",
+    expect_compile_error("an inherited method redeclared without OVERRIDE",
         "unit shapes; intrinsic; interface\n"
-        "type TA = subclass of NIL size: integer; procedure P; end;\n"
+        "type TA = subclass of NIL procedure P; end; TB = subclass of TA procedure P; end;\n"
+        "implementation methods of TA; procedure P; begin end; end;\n"
+        "methods of TB; procedure P; begin end; end; end.\n");
+    expect_compile_error("a body for an ABSTRACT method",
+        "unit shapes; intrinsic; interface\n"
+        "type TA = subclass of NIL procedure P; abstract; end;\n"
         "implementation methods of TA; procedure P; begin end; end; end.\n");
+    expect_compile_error("a method without a body",
+        "unit shapes; intrinsic; interface\n"
+        "type TA = subclass of NIL procedure P; procedure Q; end;\n"
+        "implementation methods of TA; procedure P; begin end; end; end.\n");
+    expect_compile_error("a name that is both a field and a method",
+        "unit shapes; intrinsic; interface\n"
+        "type TA = subclass of NIL size: integer; function Size: integer; end;\n"
+        "implementation methods of TA; function Size; begin Size := 1 end; end; end.\n");
+    expect_compile_error("SUPERSELF in a class without a superclass",
+        "unit shapes; intrinsic; interface\n"
+        "type TA = subclass of NIL procedure P; end;\n"
+        "implementation methods of TA; procedure P; begin SUPERSELF.P end; end; end.\n");
+    expect_compile_error("CREATE called on a class whose CREATE is ABSTRACT",
+        "unit shapes; intrinsic; interface\n"
+        "type TA = subclass of NIL function CREATE: TA; abstract; procedure P; end; var a: TA;\n"
+        "implementation procedure X; begin a := TA.CREATE end;\n"
+        "methods of TA; procedure P; begin end; end; end.\n");
+    expect_compile_error("THISCLASS outside METHODS OF",
+        "unit shapes; intrinsic; interface\n"
+        "type TA = subclass of NIL procedure P; end; var v: longint;\n"
+        "implementation procedure X; begin v := THISCLASS end;\n"
+        "methods of TA; procedure P; begin end; end; end.\n");
     expect_compile_error("a class without its METHODS OF block",
         "unit shapes; intrinsic; interface\n"
         "type TA = subclass of NIL procedure P; end;\n"
@@ -2123,6 +2157,493 @@ static void test_intrinsic_unit_and_class(void) {
     expect_compile_error("a FILE OF variable",
         "unit shapes; intrinsic; interface var f: file of integer; implementation end.\n");
     test_iu_number_of = NULL;
+}
+
+/* ---- compile-time expressions: numbers and comparisons ---------------- */
+
+/* UUniversalText sets `LibraryVersion := 30` and tests `LibraryVersion <= 20`. */
+static const char *CT_PASCAL =
+    "unit ct; interface\n"
+    "type arr = array[0..7] of integer; parr = ^arr;\n"
+    "procedure Run(o: parr);\n"
+    "implementation\n"
+    "{$SETC Version := 30}\n"
+    "{$SETC IsOld := Version <= 20}\n"
+    "{$SETC Both := (Version > 20) AND NOT IsOld}\n"
+    "procedure Run;\n"
+    "begin\n"
+    "  {$IFC Version <= 20} o^[0] := 1; {$ELSEC} o^[0] := 2; {$ENDC}\n"
+    "  {$IFC Version > 20} o^[1] := 1; {$ELSEC} o^[1] := 2; {$ENDC}\n"
+    "  {$IFC Version <= 20 AND FALSE} o^[2] := 1; {$ELSEC} o^[2] := 2; {$ENDC}\n"
+    "  {$IFC IsOld} o^[3] := 1; {$ELSEC} o^[3] := 2; {$ENDC}\n"
+    "  {$IFC Both} o^[4] := 1; {$ELSEC} o^[4] := 2; {$ENDC}\n"
+    "  {$IFC Version = 30} o^[5] := 1; {$ELSEC} o^[5] := 2; {$ENDC}\n"
+    "  {$IFC Version <> 30 OR Version >= 30} o^[6] := 1; {$ELSEC} o^[6] := 2; {$ENDC}\n"
+    "  {$IFC NOT IsOld AND TRUE} o^[7] := 1; {$ELSEC} o^[7] := 2; {$ENDC}\n"
+    "end;\n"
+    "end.\n";
+
+static const char *CT_HARNESS =
+    "        .PROC   HARNESS\n"
+    "        .REF    RUN\n"
+    "        PEA     $7000\n"
+    "        JSR     RUN\n"
+    "DONE    BRA.S   DONE\n"
+    "        .END\n";
+
+static void check_ct(uint32_t base) {
+    (void)base;
+    static const uint16_t want[8] = { 2, 1, 2, 2, 1, 1, 1, 1 };
+    for (int i = 0; i < 8; i++)
+        CHECK(r16(OUT + 2 * (uint32_t)i) == want[i], "compile-time test %d took branch %u, want %u", i,
+              r16(OUT + 2 * (uint32_t)i), want[i]);
+}
+
+static void test_compile_time_expressions(void) {
+    printf("test_compile_time_expressions\n");
+    linker_t *lk = build(CT_HARNESS, CT_PASCAL);
+    if (lk) run_both(lk, check_ct);
+    /* A symbol nobody set is an error when the lexer is strict, also inside a comparison. */
+    parser_t p;
+    parser_init(&p, "unit u; interface\n{$IFC Nope <= 20} const k = 1; {$ENDC}\nimplementation end.\n", "unit");
+    p.lex.strict_symbols = true;
+    (void)parser_parse(&p);
+    CHECK(strcmp(p.lex.undefined_symbol, "Nope") == 0, "undefined symbol in a comparison reported as '%s'", p.lex.undefined_symbol);
+    parser_free(&p);
+    expect_compile_error("SIZEOF of something that is neither a type nor a variable",
+        "unit u; interface implementation\n"
+        "procedure P; var n: integer; begin n := sizeof(nosuch) end;\n"
+        "end.\n");
+}
+
+/* ---- Clascal: subclasses, fields, OVERRIDE, DEFAULT, CREATE, SUPERSELF ---- */
+
+/* Four classes shaped like UUniversalText's: a root with fields and an
+ * ABSTRACT and two DEFAULT methods, a subclass that overrides, a subclass
+ * of that, and a second subclass of the root. */
+static const char *ZOO_PASCAL =
+    "{$S ZooSeg}\n"
+    "unit zoo; intrinsic;\n"
+    "interface\n"
+    "type\n"
+    "  TAnimal = subclass of NIL\n"
+    "      legs: integer;\n"
+    "      weight: longint;\n"
+    "      function CREATE(obj: TAnimal; itsLegs: integer): TAnimal;\n"
+    "      function LegCount: integer;\n"
+    "      function Sound: integer; abstract;\n"
+    "      function Speed: integer; default;\n"
+    "      procedure Feed(amount: longint);\n"
+    "      procedure Rest; default;\n"
+    "      end;\n"
+    "  TDog = subclass of TAnimal\n"
+    "      tricks: integer;\n"
+    "      good: boolean;\n"
+    "      function CREATE(obj: TAnimal; itsTricks: integer): TDog;\n"
+    "      function Sound: integer; override;\n"
+    "      procedure Feed(amount: longint); override;\n"
+    "      function Tricks2: integer;\n"
+    "      end;\n"
+    "  TPuppy = subclass of TDog\n"
+    "      age: integer;\n"
+    "      function CREATE(itsAge: integer): TPuppy;\n"
+    "      function Speed: integer; override;\n"
+    "      function Sound: integer; override;\n"
+    "      end;\n"
+    "  TCat = subclass of TAnimal\n"
+    "      function CREATE: TCat;\n"
+    "      function Sound: integer; override;\n"
+    "      end;\n"
+    "  TTag = record id: integer; flag: boolean; mark: -128..127 end;\n"
+    "var r: array[0..23] of longint;\n"
+    "    started: integer;\n"
+    "procedure Run;\n"
+    "implementation\n"
+    "function NewObj(cls: longint): longint; external;\n"
+    "function Raw(n: longint): longint; begin Raw := n end;\n"
+    "methods of TAnimal;\n"
+    "  function CREATE;\n"
+    "  begin\n"
+    "    SELF := obj;\n"
+    "    with SELF do begin legs := itsLegs; weight := 100 end;\n"
+    "  end;\n"
+    "  function LegCount; begin LegCount := SELF.legs end;\n"
+    "  function Speed; begin Speed := 10 * SELF.legs end;\n"
+    "  procedure Feed; begin SELF.weight := SELF.weight + amount end;\n"
+    "  procedure Rest; begin SELF.weight := SELF.weight - 1 end;\n"
+    "begin\n"
+    "  started := started + 1;\n"
+    "end;\n"
+    "methods of TDog;\n"
+    "  function CREATE(obj: TAnimal; itsTricks: integer): TDog;\n"
+    "  begin\n"
+    "    if obj = nil then obj := TAnimal(NewObj(THISCLASS));\n"
+    "    SELF := TDog(TAnimal.CREATE(obj, 4));\n"
+    "    SELF.tricks := itsTricks;\n"
+    "    SELF.good := true;\n"
+    "  end;\n"
+    "  function Sound; begin Sound := 300 + SELF.tricks end;\n"
+    "  procedure Feed(amount: longint);\n"
+    "  begin SUPERSELF.Feed(amount + amount); SELF.tricks := SELF.tricks + 1 end;\n"
+    "  function Tricks2; begin Tricks2 := 2 * SELF.tricks end;\n"
+    "end;\n"
+    "methods of TPuppy;\n"
+    "  function CREATE(itsAge: integer): TPuppy;\n"
+    "  begin\n"
+    "    SELF := TPuppy(TDog.CREATE(TAnimal(NewObj(THISCLASS)), 1));\n"
+    "    SELF.age := itsAge;\n"
+    "  end;\n"
+    "  function Speed; begin Speed := SUPERSELF.Speed + SELF.age end;\n"
+    "  function Sound; begin Sound := SUPERSELF.Sound + 1000 end;\n"
+    "end;\n"
+    "methods of TCat;\n"
+    "  function CREATE: TCat;\n"
+    "  begin SELF := TCat(TAnimal.CREATE(TAnimal(NewObj(THISCLASS)), 4)) end;\n"
+    "  function Sound; begin Sound := 77 end;\n"
+    "end;\n"
+    "procedure Run;\n"
+    "var d: TDog; p: TPuppy; c: TCat; a: TAnimal;\n"
+    "begin\n"
+    "  d := TDog.CREATE(nil, 5);\n"
+    "  p := TPuppy.CREATE(3);\n"
+    "  c := TCat.CREATE;\n"
+    "  r[0] := d.Sound;\n"
+    "  r[1] := d.LegCount;\n"
+    "  r[2] := d.Speed;\n"
+    "  d.Feed(7);\n"
+    "  r[3] := d.weight;\n"
+    "  r[4] := d.Tricks2;\n"
+    "  r[5] := p.Speed;\n"
+    "  r[6] := p.Sound;\n"
+    "  r[7] := c.Sound;\n"
+    "  a := p;\n"
+    "  r[8] := a.Sound;\n"
+    "  a := c;\n"
+    "  r[9] := a.Sound;\n"
+    "  a.Rest;\n"
+    "  r[10] := a.weight;\n"
+    "  r[11] := ord(d.good) + 256 * p.age;\n"
+    "  with p do begin age := age + 1; tricks := tricks + 10 end;\n"
+    "  r[12] := p.age * 100 + p.tricks;\n"
+    "  r[13] := started;\n"
+    "  p.Feed(1);\n"
+    "  r[14] := p.weight;\n"
+    "  r[15] := p.tricks;\n"
+    "  r[16] := sizeof(d.weight) * 100 + sizeof(p.good) * 10 + sizeof(TTag);\n"
+    "  r[17] := TTag(Raw(305419896)).mark;\n"
+    "end;\n"
+    "end.\n";
+
+/* The harness plays the system as UCLASCAL and CLASLIB do it: %_CLASS
+ * registers the class, builds a method array for each of its slices (the
+ * superclass's entries, or a trap where a method is ABSTRACT) and reads the
+ * JSR list after its call; the dispatcher behind the JMP at 0(A5) and
+ * %_SUPER are CLASLIB's %_MethodCall and %_Super instruction for
+ * instruction (without the debug check). NEWOBJ makes a handle whose data
+ * starts with the class pointer.
+ * $7100: class registry, 40 bytes each: name, slice table, own even slice,
+ * object size, methods per slice. $7200: method arrays. $7300: objects. */
+static const char *ZOO_HARNESS =
+    "        .PROC   HARNESS\n"
+    "        .REF    ZOO,RUN\n"
+    "        .DEF    %_UNIT,%_CLASS,%_SUPER,NEWOBJ\n"
+    "        LEA     $7400,A5\n"
+    "        MOVE.L  #$7C00,$20C(A5)\n"
+    "        LEA     DISP,A0\n"
+    "        MOVE.W  #$4EF9,(A5)\n"
+    "        MOVE.L  A0,2(A5)\n"
+    "        MOVE.L  #$7200,$70F4\n"
+    "        MOVE.L  #$7300,$70F8\n"
+    "        JSR     ZOO\n"
+    "        JSR     RUN\n"
+    "        MOVE.L  SP,$7008\n"
+    "DONE    BRA.S   DONE\n"
+    "ABSTR   MOVE.W  #$DEAD,$7036\n"
+    "ABS1    BRA.S   ABS1\n"
+    "%_UNIT  ADDQ.W  #1,$7030\n"
+    "        RTS\n"
+    "%_CLASS MOVEA.L (SP)+,A1\n"
+    "        MOVE.W  (SP)+,D5\n"
+    "        MOVE.W  (SP)+,D4\n"
+    "        MOVE.W  (SP)+,D3\n"
+    "        MOVEA.L (SP)+,A2\n"
+    "        MOVEA.L (SP)+,A3\n"
+    "        MOVEA.L (SP)+,A4\n"
+    "        MOVE.W  $70F0,D0\n"
+    "        MULU    #40,D0\n"
+    "        LEA     $7100,A0\n"
+    "        ADDA.W  D0,A0\n"
+    "        ADDQ.W  #1,$70F0\n"
+    "        MOVEQ   #7,D0\n"
+    "        MOVEQ   #0,D1\n"
+    "CN1     MOVE.B  1(A4,D1.W),0(A0,D1.W)\n"
+    "        ADDQ.W  #1,D1\n"
+    "        DBRA    D0,CN1\n"
+    "        MOVE.L  A2,8(A0)\n"
+    "        MOVE.W  D5,14(A0)\n"
+    "        PEA     ABSTR\n"
+    "        MOVE.L  (SP)+,D5\n"
+    "        MOVEQ   #0,D6\n"
+    "        CMPI.B  #$4E,1(A3)\n"
+    "        BNE.S   CS0\n"
+    "        CMPI.B  #$49,2(A3)\n"
+    "        BNE.S   CS0\n"
+    "        CMPI.B  #$4C,3(A3)\n"
+    "        BNE.S   CS0\n"
+    "        CMPI.B  #$20,4(A3)\n"
+    "        BEQ.S   CS9\n"
+    "CS0     LEA     $7100,A4\n"
+    "CS1     CMPA.L  A0,A4\n"
+    "        BEQ     CBAD\n"
+    "        MOVEQ   #7,D0\n"
+    "        MOVEQ   #0,D1\n"
+    "CS2     MOVE.B  1(A3,D1.W),D2\n"
+    "        CMP.B   0(A4,D1.W),D2\n"
+    "        BNE.S   CS3\n"
+    "        ADDQ.W  #1,D1\n"
+    "        DBRA    D0,CS2\n"
+    "        MOVE.L  A4,D6\n"
+    "        BRA.S   CS9\n"
+    "CS3     ADDA.W  #40,A4\n"
+    "        BRA.S   CS1\n"
+    "CS9     MOVEQ   #0,D7\n"
+    "        TST.L   D6\n"
+    "        BEQ.S   CL0\n"
+    "        MOVEA.L D6,A4\n"
+    "        MOVE.W  12(A4),D7\n"
+    "        ADDQ.W  #2,D7\n"
+    "        MOVEQ   #11,D0\n"
+    "        MOVEQ   #0,D1\n"
+    "CL1     MOVE.W  16(A4,D1.W),16(A0,D1.W)\n"
+    "        ADDQ.W  #2,D1\n"
+    "        DBRA    D0,CL1\n"
+    "CL0     MOVE.W  D7,12(A0)\n"
+    "        MOVE.W  D7,D1\n"
+    "        ADD.W   D1,D1\n"
+    "        MOVE.W  D3,16(A0,D1.W)\n"
+    "        MOVE.W  D4,18(A0,D1.W)\n"
+    "        CLR.L   -4(A2)\n"
+    "        TST.L   D6\n"
+    "        BEQ.S   CT0\n"
+    "        MOVEA.L D6,A4\n"
+    "        MOVE.L  8(A4),-4(A2)\n"
+    "CT0     MOVEQ   #0,D1\n"
+    "CT1     MOVEA.L $70F4,A3\n"
+    "        MOVE.W  D1,D0\n"
+    "        LSL.W   #2,D0\n"
+    "        MOVE.L  A3,0(A2,D0.W)\n"
+    "        MOVE.W  D1,D0\n"
+    "        ADD.W   D0,D0\n"
+    "        MOVE.W  16(A0,D0.W),D2\n"
+    "        BEQ.S   CT5\n"
+    "        SUBQ.W  #1,D2\n"
+    "        SUBA.L  A4,A4\n"
+    "        CMP.W   D7,D1\n"
+    "        BGE.S   CT3\n"
+    "        MOVEA.L D6,A4\n"
+    "        MOVEA.L 8(A4),A4\n"
+    "        MOVE.W  D1,D0\n"
+    "        LSL.W   #2,D0\n"
+    "        MOVEA.L 0(A4,D0.W),A4\n"
+    "CT3     MOVE.L  D5,(A3)\n"
+    "        MOVE.L  A4,D0\n"
+    "        BEQ.S   CT4\n"
+    "        MOVE.L  (A4)+,(A3)\n"
+    "CT4     ADDQ.L  #4,A3\n"
+    "        DBRA    D2,CT3\n"
+    "CT5     MOVE.L  A3,$70F4\n"
+    "        ADDQ.W  #1,D1\n"
+    "        MOVE.W  D7,D0\n"
+    "        ADDQ.W  #1,D0\n"
+    "        CMP.W   D0,D1\n"
+    "        BLE.S   CT1\n"
+    "        MOVE.W  D7,D6\n"
+    "        MOVEQ   #0,D4\n"
+    "CI1     CMPI.W  #$3F3C,(A1)\n"
+    "        BNE.S   CI2\n"
+    "        MOVEQ   #0,D6\n"
+    "        MOVE.B  2(A1),D6\n"
+    "        MOVEQ   #0,D4\n"
+    "        MOVE.B  3(A1),D4\n"
+    "        SUBQ.W  #1,D4\n"
+    "        ADDQ.L  #4,A1\n"
+    "        BRA.S   CI1\n"
+    "CI2     CMPI.W  #$4EBA,(A1)\n"
+    "        BNE.S   CBAD\n"
+    "        MOVEA.L A1,A3\n"
+    "        ADDQ.L  #2,A3\n"
+    "        ADDA.W  (A3),A3\n"
+    "        ADDQ.L  #4,A1\n"
+    "        LEA     %_CLASS,A4\n"
+    "        CMPA.L  A4,A3\n"
+    "        BEQ.S   CI9\n"
+    "        ADDQ.W  #1,D4\n"
+    "        MOVE.W  D6,D0\n"
+    "        LSL.W   #2,D0\n"
+    "        MOVEA.L 0(A2,D0.W),A4\n"
+    "        MOVE.W  D4,D0\n"
+    "        LSL.W   #2,D0\n"
+    "        MOVE.L  A3,-4(A4,D0.W)\n"
+    "        BRA.S   CI1\n"
+    "CI9     ADDQ.W  #1,$7032\n"
+    "        JMP     (A1)\n"
+    "CBAD    MOVE.W  #$DEAD,$7034\n"
+    "CBAD1   BRA.S   CBAD1\n"
+    "DISP    MOVEA.L (SP)+,A1\n"
+    "        MOVEQ   #0,D0\n"
+    "        MOVE.B  (A1)+,D0\n"
+    "        LSL.W   #2,D0\n"
+    "        MOVEQ   #0,D1\n"
+    "        MOVE.B  (A1)+,D1\n"
+    "        LSL.W   #2,D1\n"
+    "        MOVE.L  A1,-(SP)\n"
+    "        MOVEA.L 4(SP),A0\n"
+    "        MOVEA.L (A0),A0\n"
+    "        MOVEA.L (A0),A0\n"
+    "        MOVEA.L 0(A0,D0.W),A0\n"
+    "        MOVEA.L -4(A0,D1.W),A0\n"
+    "        JMP     (A0)\n"
+    "%_SUPER MOVEA.L (SP)+,A1\n"
+    "        MOVEQ   #0,D1\n"
+    "        MOVE.B  1(SP),D1\n"
+    "        LSL.W   #2,D1\n"
+    "        MOVEQ   #0,D0\n"
+    "        MOVE.B  (SP)+,D0\n"
+    "        LSL.W   #2,D0\n"
+    "        MOVE.W  (SP)+,D2\n"
+    "        MOVEA.L (SP)+,A0\n"
+    "        MOVE.L  A1,-(SP)\n"
+    "        BRA.S   SU2\n"
+    "SU1     MOVEA.L -4(A0),A0\n"
+    "SU2     DBRA    D2,SU1\n"
+    "        MOVEA.L 0(A0,D0.W),A0\n"
+    "        MOVEA.L -4(A0,D1.W),A0\n"
+    "        JMP     (A0)\n"
+    "NEWOBJ  MOVEA.L (SP)+,A1\n"
+    "        MOVE.L  (SP)+,D0\n"
+    "        LEA     $7100,A0\n"
+    "NO1     CMP.L   8(A0),D0\n"
+    "        BEQ.S   NO2\n"
+    "        ADDA.W  #40,A0\n"
+    "        BRA.S   NO1\n"
+    "NO2     MOVEQ   #0,D1\n"
+    "        MOVE.W  14(A0),D1\n"
+    "        MOVEA.L $70F8,A0\n"
+    "        MOVE.L  A0,(SP)\n"
+    "        MOVE.L  A0,D2\n"
+    "        ADDQ.L  #4,D2\n"
+    "        MOVE.L  D2,(A0)\n"
+    "        MOVEA.L D2,A0\n"
+    "        MOVE.L  D0,(A0)\n"
+    "        ADD.L   D1,D2\n"
+    "        MOVE.L  D2,$70F8\n"
+    "        JMP     (A1)\n"
+    "        .END\n";
+
+static void check_zoo(uint32_t base) {
+    (void)base;
+    const uint32_t R = 0x7C00 - 96;                 /* r: the unit's first variable */
+    CHECK(r16(0x7030) == 1, "%%_UNIT called %u times, want 1", r16(0x7030));
+    CHECK(r16(0x7034) == 0 && r16(0x7032) == 4, "%u of 4 class-init JSR lists ended at JSR %%_CLASS (bad list: $%X)",
+          r16(0x7032), r16(0x7034));
+    CHECK(r16(0x7036) == 0, "an ABSTRACT method was called");
+    /* Classes in Apple's order (a class, then its subclasses, last declared first), tables downward. */
+    static const struct { const char *name; uint32_t stp; int level, size; } want[] = {
+        { "TANIMAL ", 0x7C00 - 106, 0, 10 }, { "TCAT    ", 0x7C00 - 126, 2, 10 },
+        { "TDOG    ", 0x7C00 - 146, 2, 14 }, { "TPUPPY  ", 0x7C00 - 174, 4, 16 },
+    };
+    CHECK(r16(0x70F0) == 4, "%u classes registered, want 4", r16(0x70F0));
+    for (int i = 0; i < 4; i++) {
+        uint32_t e = 0x7100 + 40 * (uint32_t)i;
+        CHECK(memcmp(ram + e, want[i].name, 8) == 0, "class %d is '%.8s', want '%s'", i, (const char *)ram + e, want[i].name);
+        CHECK(r32(e + 8) == want[i].stp && r16(e + 12) == want[i].level && r16(e + 14) == want[i].size,
+              "%s: slice table $%X, even slice %u, object size %u; want $%X, %d, %d", want[i].name,
+              r32(e + 8), r16(e + 12), r16(e + 14), want[i].stp, want[i].level, want[i].size);
+    }
+    /* TAnimal: 2 plain methods, 3 in the odd slice (one ABSTRACT, two DEFAULT); TDog adds one plain. */
+    CHECK(r16(0x7100 + 16) == 2 && r16(0x7100 + 18) == 3, "TAnimal: %u even and %u odd methods, want 2 and 3",
+          r16(0x7100 + 16), r16(0x7100 + 18));
+    CHECK(r16(0x7100 + 80 + 20) == 1 && r16(0x7100 + 80 + 22) == 0, "TDog: %u even and %u odd methods, want 1 and 0",
+          r16(0x7100 + 80 + 20), r16(0x7100 + 80 + 22));
+    static const uint32_t results[] = {
+        305,        /* d.Sound: OVERRIDE of an ABSTRACT method, reading a field of the subclass */
+        4,          /* d.LegCount: inherited method, inherited field */
+        40,         /* d.Speed: a DEFAULT method nobody overrode */
+        114,        /* d.weight after d.Feed(7): the override passed 14 to SUPERSELF.Feed */
+        12,         /* d.Tricks2: the subclass's own slice */
+        43,         /* p.Speed: DEFAULT overridden two classes down; SUPERSELF finds TAnimal's through TDog */
+        1301,       /* p.Sound: override of an override, SUPERSELF is TDog's */
+        77,         /* c.Sound */
+        1301,       /* a.Sound with a = p: dispatch by the object's class, not the variable's */
+        77,         /* a.Sound with a = c */
+        99,         /* a.weight after a.Rest (DEFAULT, procedure) */
+        1 + 256 * 3,/* d.good, p.age: fields of two subclass levels */
+        4 * 100 + 11,/* WITH p DO: fields of TPuppy and of TDog by bare name */
+        1,          /* the creation block of TAnimal ran once */
+        102,        /* p.weight after p.Feed(1): TDog's override inherited by TPuppy */
+        12,         /* p.tricks after it */
+        4 * 100 + 1 * 10 + 4,   /* SIZEOF of fields and of a record type */
+        0x78,       /* the last byte of a function result seen as a 4-byte record */
+    };
+    for (size_t i = 0; i < sizeof(results) / sizeof(results[0]); i++)
+        CHECK(r32(R + 4 * (uint32_t)i) == results[i], "r[%zu] = %u, want %u", i, r32(R + 4 * (uint32_t)i), results[i]);
+    /* The first object is the dog: handle $7300, data at $7304: class, legs, weight, tricks, good. */
+    CHECK(r32(0x7300) == 0x7304 && r32(0x7304) == 0x7C00 - 146, "the dog's data does not start with TDog's slice table");
+    CHECK(r16(0x7308) == 4 && r32(0x730A) == 114 && r16(0x730E) == 6 && r8(0x7310) == 1,
+          "dog fields: legs %u at 4, weight %u at 6, tricks %u at 10, good %u at 12; want 4, 114, 6, 1",
+          r16(0x7308), r32(0x730A), r16(0x730E), r8(0x7310));
+    /* The puppy follows: 14 bytes of TDog, then age at 14. */
+    CHECK(r32(0x7312) == 0x7316 && r32(0x7316) == 0x7C00 - 174 && r16(0x7316 + 14) == 4,
+          "puppy: class $%X, age %u at 14; want $%X, 4", r32(0x7316), r16(0x7316 + 14), 0x7C00 - 174);
+    CHECK(r32(OUT + 8) == STACK, "stack not balanced after the method calls (SP=$%X)", r32(OUT + 8));
+}
+
+static void test_clascal_objects(void) {
+    printf("test_clascal_objects\n");
+    test_iu_number_of = test_iu_table;
+    test_stack_probe = true;
+    parser_t p;
+    codegen_t *cg = compile_only(ZOO_PASCAL, &p);
+    CHECK(cg->num_errors == 0, "%d codegen errors (first: %s)", cg->num_errors, cg->num_errors ? cg->errors[0] : "");
+    /* 96 + 2 bytes of variables, then the four slice tables: 12 + 20 + 20 + 28. */
+    CHECK(cg->apple_iu_data_size == 178, "unit data is %d bytes, want 178", cg->apple_iu_data_size);
+    /* d.Sound is slice 1 method 1 (the root's ABSTRACT slot), d.Tricks2 slice 2 method 1,
+     * p.Speed slice 1 method 2 (a DEFAULT slot), Feed slice 0 method 2. */
+    static const uint8_t sound[] = { 0x4E, 0x95, 0x01, 0x01 }, tricks[] = { 0x4E, 0x95, 0x02, 0x01 };
+    static const uint8_t speed[] = { 0x4E, 0x95, 0x01, 0x02 }, feed[] = { 0x4E, 0x95, 0x00, 0x02 };
+    CHECK(code_has(cg, sound, 4) && code_has(cg, tricks, 4) && code_has(cg, speed, 4) && code_has(cg, feed, 4),
+          "method calls do not carry Apple's slice and method numbers");
+    /* SUPERSELF.Feed in TDog: PEA TDog's table; MOVE.W #1,-(SP); MOVE.W #$0002,-(SP). */
+    static const uint8_t super[] = { 0x20, 0x6D, 0x02, 0x0C, 0x48, 0x68, 0xFF, 0x6E, 0x3F, 0x3C, 0x00, 0x01, 0x3F, 0x3C, 0x00, 0x02 };
+    CHECK(code_has(cg, super, sizeof(super)), "SUPERSELF.Feed does not pass TDog's slice table, 1, and slice 0 method 2");
+    /* TDog's class-init: PEA table; 1 even, 0 odd, 14 bytes; then #$0101 Sound, #$0002 Feed, #$0201 Tricks2. */
+    static const uint8_t init[] = { 0x20, 0x6D, 0x02, 0x0C, 0x48, 0x68, 0xFF, 0x6E,
+                                    0x3F, 0x3C, 0x00, 0x01, 0x3F, 0x3C, 0x00, 0x00, 0x3F, 0x3C, 0x00, 0x0E };
+    CHECK(code_has(cg, init, sizeof(init)), "TDog's class-init does not pass its table, 1, 0 and 14");
+    static const uint8_t list[] = { 0x3F, 0x3C, 0x01, 0x01, 0x4E, 0xBA, 0x00, 0x00, 0x3F, 0x3C, 0x00, 0x02, 0x4E, 0xBA, 0x00, 0x00,
+                                    0x3F, 0x3C, 0x02, 0x01, 0x4E, 0xBA, 0x00, 0x00 };
+    CHECK(code_has(cg, list, sizeof(list)), "TDog's class-init does not list its overrides first, then its own slice");
+    /* THISCLASS as an argument: MOVEA.L $20C(A5),A0; PEA table(A0) (Apple: LEA, then MOVE.L A0,-(SP)). */
+    static const uint8_t thisclass[] = { 0x20, 0x6D, 0x02, 0x0C, 0x48, 0x68, 0xFF, 0x52 };
+    CHECK(code_has(cg, thisclass, sizeof(thisclass)), "THISCLASS in TPuppy is not the address of its slice table");
+    /* A class's CREATE is a function named after the class; an ABSTRACT one would have none. */
+    bool creates = true;
+    static const char *const names[] = { "TAnimal", "TDog", "TPuppy", "TCat", "Sound.TPuppy.0.1", "%_CR3000.TPuppy.0.1" };
+    for (size_t n = 0; n < sizeof(names) / sizeof(names[0]); n++) {
+        bool found = false;
+        for (int i = 0; i < cg->num_globals; i++)
+            if (strcmp(cg->globals[i].name, names[n]) == 0) found = true;
+        if (!found) creates = false;
+    }
+    CHECK(creates, "CREATE functions, methods and class-init routines do not have their linker names");
+    codegen_free(cg);
+    free(cg);
+    parser_free(&p);
+
+    linker_t *lk = build(ZOO_HARNESS, ZOO_PASCAL);
+    if (lk) run_both(lk, check_zoo);
+    test_iu_number_of = NULL;
+    test_stack_probe = false;
 }
 
 /* ---- record layout Apple's FIB needs, big sets, casts, string temporaries -- */
@@ -3623,6 +4144,8 @@ int main(void) {
     test_asm_sys1lib_fixes();
     test_shell_constructs();
     test_intrinsic_unit_and_class();
+    test_compile_time_expressions();
+    test_clascal_objects();
     test_library_constructs();
     test_iospaslib_units();
     test_asm_apple_assembler_rules();

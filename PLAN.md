@@ -42,7 +42,8 @@ compiled ones, a few at a time, booting to the desktop after each step.
 - [x] LisaBug (no source released): left out; the system boots without it
 - [x] First shared ("intrinsic") library (the Pascal runtime) and the start-up shell
 - [x] One emulator, one compiler mode, one disk: the old shortcut-based boot path is retired
-- [ ] The other shared libraries (QuickDraw and the rest of `Sys1Lib`, `Sys2Lib`)
+- [x] The graphics and window library (`Sys1Lib`: QuickDraw, fonts, windows, alerts)
+- [ ] The other shared libraries (`Sys2Lib` and the rest)
 - [ ] System libraries, print system
 - [ ] Office System desktop and applications
 - [ ] Fonts and data files: find the source or generator for each, or
@@ -50,4 +51,4 @@ compiled ones, a few at a time, booting to the desktop after each step.
 - [ ] Build the final disk from scratch instead of from a copy
 
 Known issue: our compiled code is about 1.5 times the size of Apple's, and
-some size limits are close (the boot loader fits with 264 bytes to spare).
+some size limits are close (the boot loader fits with 2,076 bytes to spare).

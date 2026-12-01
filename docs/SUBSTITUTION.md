@@ -14,7 +14,8 @@ make check      # the whole regression, including both boots to the desktop
 ```
 
 `make disk` extracts Apple's libraries that our programs are still linked
-against from the reference image, runs the toolchain over `Lisa_Source`
+against from the reference image (none today: the two libraries our
+programs use are ours), runs the toolchain over `Lisa_Source`
 (output in `build/system/<TARGET>/`), and then `scripts/build_disk.py`
 puts each file we build onto a copy of the reference image, writes our
 boot loader into the boot blocks, leaves out LisaBug (`system.debug`,
@@ -40,19 +41,17 @@ The reference disk has 389 files (3,871,068 bytes) plus the boot blocks.
 
 | | Files | Bytes (Apple's versions) |
 |---|---|---|
-| Ours | 17 + the boot blocks | 328,704 + 11,512 |
-| Partly ours | 1 (`Sys1Lib.Obj`: 21 of its 23 code segments) | 275,968 |
+| Ours | 18 + the boot blocks | 604,672 + 11,512 |
 | Updated (directory rows rewritten for our libraries) | 1 (`Intrinsic.Lib`) | 5,120 |
 | Apple's | 368 | 3,212,124 |
 | Left out (LisaBug) | 2 | 49,152 |
 
-A boot to the desktop reads 31 files and the boot blocks. Of those, 7 files
+A boot to the desktop reads 31 files and the boot blocks. Of those, 8 files
 and the boot blocks are ours: the loader, the kernel, the low-level
 drivers, the three configurable drivers the boot loads, the Pascal runtime
-library `iospaslib.obj` and `system.shell` (the Environments window). An
-eighth, `Sys1Lib.Obj` (QuickDraw, fonts, windows, storage, alerts), is ours
-in 21 of its 23 segments. The other libraries, the Desktop Manager, fonts
-and data are still Apple's.
+library `iospaslib.obj`, `Sys1Lib.Obj` (QuickDraw, fonts, windows, storage,
+alerts: all 23 segments) and `system.shell` (the Environments window). The
+other libraries, the Desktop Manager, fonts and data are still Apple's.
 
 Which files a boot reads is measured, not guessed: `LISA_DISKTRACE=<file>`
 records every block the guest reads and `scripts/lisafs.py usage <image>
@@ -73,9 +72,9 @@ reads; for those the evidence is the comparison with Apple's binary only.
 | boot blocks (loader) | `SYSTEM.BT_PROFILE` | 12,772 (11,512) | yes | Screen. RAM at frame 150: 132/134 windows of ours. `lisafs.py bootwrite` given Apple's `system.bt_Profile` reproduces Apple's boot blocks byte for byte. |
 | `system.os` | `SYSTEM.OS` | 240,314 (181 K) | yes | Screen. RAM: 2529/2548 windows of ours; with Apple's kernel running, 106/2548 of ours are found (identical assembly). |
 | `system.lld` | `SYSTEM.LLD` | 9,496 (9,506) | yes | Screen. The 9,454 bytes of LIBHW DRIVERS are byte-identical to Apple's file, so RAM cannot tell them apart. The dummy program DRVRMAIN is linked against our IOSPASLIB as Apple's is against theirs: same block sequence (VersionCtrl, UnitTable, Executable, SegmentTable, ...), same segment address ($240000) and jump-table entry ($2424F6), four intrinsic call words. The program is never executed, by Apple's file or ours. |
-| `iospaslib.obj` | `IOSPASLIB` | 37,142 (30,488) | yes | Screen (6000 and 9000 frames), both on the full substituted image and with this file as the only change to Apple's disk. RAM: 61/61 windows of our PASLIB1 and 324/324 of our PASIOLIB; Apple's 35/56 and 15/211 (the shared windows are assembly that is identical). All 269 entry points have the names and addresses of Apple's file (`build_disk.py` refuses a library that moves one). Unit data sizes equal Apple's ($4E, $D8, $5C4, $22). The assembly modules match Apple's code instruction for instruction (2,178 of 2,182 instructions lie in a run of four that also occurs in Apple's file; the other four are at the edges of such runs). The third segment, SgPASini (Clascal class initialization), is not loaded by the boot: not run. See the notes on its sources. |
-| `system.shell` | `SYSTEM.SHELL` | 9,674 (7,338) | yes | Screen: the Environments window at frame 1800 is byte-identical to the one Apple's shell draws, and the scripted click on Start reaches the byte-identical desktop at 6000 and 9000 frames. RAM at frame 1800: 43/43 and 72/72 windows of our two segments, 3/31 and 4/44 of Apple's. Calls into the libraries were compared with Apple's unpacked shell routine by routine (same sequence, same argument sizes). It is linked against our IOSPASLIB and against **Apple's** `Sys1Lib.Obj` (entry addresses read from the reference disk at build time), stored unpacked. The alert, set-default, power-off and restart paths are not exercised by the boot. |
-| `Sys1Lib.Obj` | `SYS1LIB` | 192,492 in 21 segments (149,378); 2 segments are Apple's | yes | Partly ours: see "Sys1Lib.Obj, segment by segment" below. Screen (6000 and 9000 frames) with all 21 segments in. RAM: 16 segments are loaded by the boot and every sampled window of each is ours; 5 are never loaded. |
+| `iospaslib.obj` | `IOSPASLIB` | 37,350 (30,488) | yes | Screen (6000 and 9000 frames), both on the full substituted image and with this file as the only change to Apple's disk. RAM: 61/61 windows of our PASLIB1 and 324/324 of our PASIOLIB; Apple's 35/56 and 15/211 (the shared windows are assembly that is identical). All 269 entry points have the names and addresses of Apple's file (`build_disk.py` refuses a library that moves one). Unit data sizes equal Apple's ($4E, $D8, $5C4, $22). The assembly modules match Apple's code instruction for instruction (2,178 of 2,182 instructions lie in a run of four that also occurs in Apple's file; the other four are at the edges of such runs). The third segment, SgPASini (Clascal class initialization), is not loaded by the boot: not run. See the notes on its sources. |
+| `system.shell` | `SYSTEM.SHELL` | 9,674 (7,338) | yes | Screen: the Environments window at frame 1800 is byte-identical to the one Apple's shell draws, and the scripted click on Start reaches the byte-identical desktop at 6000 and 9000 frames. RAM at frame 1800: 43/43 and 72/72 windows of our two segments, 3/31 and 4/44 of Apple's. Calls into the libraries were compared with Apple's unpacked shell routine by routine (same sequence, same argument sizes). It is linked against our IOSPASLIB and our `Sys1Lib.Obj` (the file is byte for byte the one linked against the entry addresses of Apple's `Sys1Lib.Obj`: ours has every entry there), stored unpacked. The alert, set-default, power-off and restart paths are not exercised by the boot. |
+| `Sys1Lib.Obj` | `SYS1LIB` | 213,600 in 23 segments (164,826) | yes | The whole file is written by the toolchain: see "Sys1Lib.Obj, segment by segment" below. Screen (6000 and 9000 frames). RAM: 17 segments are loaded by the boot and every sampled window of each is ours; 6 are never loaded. All 854 entry points are at Apple's addresses and all 34 units have Apple's data sizes (`build_disk.py` refuses the file otherwise). |
 | `Intrinsic.Lib` | (updated) | n/a | yes | Not built from source: Apple's directory with the rows of `iospaslib.obj` and `Sys1Lib.Obj` (segment locations and sizes, unit data sizes) rewritten from our files by `lisaobj.install_library`. The same operation on Apple's own libraries returns Apple's directory byte for byte. The trap handler code in it is Apple's. |
 | `system.cd_Profile` | `SYSTEM.CD_PROFILE` | 6,106 (5,422) | yes | Screen. RAM: 64/65 ours. |
 | `system.cd_Console` | `SYSTEM.CD_CONSOLE` | 5,284 (4,646) | yes | Screen. RAM: 52/53 ours. |
@@ -126,14 +125,19 @@ Notes:
   and no `{$R+}` range checks in the Pascal code; the unit data pointer is
   reloaded at each use instead of being kept in A4; the UnitBlocks'
   interface text is the 3.1 source's, without Apple's page padding. The
-  largest segment, PASIOLIB, is 25,376 bytes of the 32,759 a segment
-  holds.
-- **Programs against Apple's libraries.** A program that uses SYS1LIB is
-  linked with the entry addresses of Apple's `Sys1Lib.Obj` (written by
-  `scripts/build_disk.py libraries`, which `make disk` runs; the toolchain
-  is given the folder that holds the table). The library on the disk has
-  every entry at that address, ours or Apple's. Without the table the build
-  stops with an error naming the library.
+  largest segment, PASIOLIB, is 25,584 bytes of the 32,759 a segment
+  holds. Until 2026-12-01 it was 208 bytes smaller and wrong: the two
+  methods of blkiointr's TTerminal had no linker name, were dropped as
+  unreferenced, and the class-init routine's JSRs to them pointed at
+  whatever came to stand there. The class is never initialized during the
+  boot, so nothing showed. The JSRs are relocations now.
+- **Programs against Apple's libraries.** None today: `system.shell` is
+  linked against our SYS1LIB and IOSPASLIB, which are built before it. The
+  mechanism stays for the libraries to come: `scripts/build_disk.py
+  libraries` (which `make disk` runs) writes the entry table of each of
+  Apple's libraries named in its `APPLE_LIBRARIES` into the folder the
+  toolchain is given, and a program whose library is neither built nor
+  there stops the build with an error naming the library.
 - **Packed code.** We store code unpacked; the loader takes a segment
   whose packed size is 0 as is (Apple's own shell, unpacked and put back,
   boots to the same desktop). `SYSTEM.UNPACK` is therefore only needed by
@@ -156,44 +160,45 @@ Notes:
 ## Sys1Lib.Obj, segment by segment
 
 Apple's file has 34 units, 23 code segments and 854 entry points. The
-toolchain compiles 33 of the units (70 source files, in the order of
-Apple's own link: `Linkmaps and Misc. 3.0/linkmap-sys1lib`) and links all
-of it, but writes only the segments that are ours; `scripts/build_disk.py`
-(`lisaobj.merge_library`) puts their code into Apple's file in place of
-Apple's. The merge refuses unless, for every segment of ours, the entry
-points are exactly Apple's at Apple's addresses, and every unit has the
-data size of Apple's unit (all 33 do, which is the evidence that both sides
-see the same variables at the same offsets).
+toolchain compiles all 34 units (72 source files and the interface of UClascal, in the order of Apple's
+own link: `Linkmaps and Misc. 3.0/linkmap-sys1lib`), links them and writes
+the whole file; nothing of Apple's file is in it. `scripts/build_disk.py`
+puts it on the disk only if every entry point of Apple's file is in ours at
+the same address and every unit has the data size of Apple's unit (all 854
+and all 34 do, which is the evidence that both sides see the same routines
+and the same variables at the same places). `system.shell`, linked against
+our entry table, is byte for byte what it was when linked against Apple's.
 
 Sizes are bytes of code. "Loaded" is what a boot to the desktop has in
 memory at 6000 frames (windows of our code found / sampled); a loaded
 segment has run at least in part, an unloaded one has never run.
 
-| Segment | Ours | Apple's | Whose | Loaded by the boot | What is in it |
-|---|---|---|---|---|---|
-| `GRAFSEG` | 28,280 | 27,958 | **ours** | 294/294 | QuickDraw and the hardware interface (assembly), a little Pascal |
-| `OTHRWORK` | 27,966 | 20,610 | **ours** | 291/291 | field editor and others |
-| `WORKSET` | 24,252 | 18,674 | **ours** | 251/251 | storage, font and window managers' working set |
-| `SYSINIT` | 21,086 | 12,630 | **ours** | 218/218 | initialization of every manager |
-| `alert` | 12,046 | 8,504 | **ours** | 125/125 | Alert Manager |
-| `SUcold` | 11,122 | 8,210 | **ours** | 115/115 | scrap and file utilities |
-| `LWWORK` | 10,476 | 7,794 | **ours** | 109/109 | storage and format utilities |
-| `WMcold` | 10,360 | 8,488 | **ours** | 107/107 | window and font managers, filer communication |
-| `SCROLL` | 5,174 | 3,654 | **ours** | 53/53 | scroll bars |
-| `ALRTDIAL` | 4,588 | 3,736 | **ours** | 47/47 | windows under alerts and dialogs |
-| `OPEN1LW` | 4,574 | 3,342 | **ours** | 47/47 | file opening |
-| `OPENSEG2` | 2,780 | 2,188 | **ours** | 27/27 | |
-| `INcold` | 2,434 | 2,366 | **ours** | 23/23 | international comparison (assembly) |
-| `ACTIVATE` | 2,326 | 1,988 | **ours** | 24/24 | |
-| `PMMSeg` | 1,756 | 1,506 | **ours** | 18/18 | parameter memory |
-| `SMcold` | 1,430 | 1,062 | **ours** | 14/14 | |
-| `NEVER` | 8,178 | 6,684 | **ours** | not loaded | debugging and journal code |
-| `FEcold` | 5,374 | 3,552 | **ours** | not loaded | field editor |
-| `FEcutCop` | 4,762 | 3,604 | **ours** | not loaded | field editor cut and paste |
-| `SBcold` | 2,002 | 1,558 | **ours** | not loaded | scroll bars |
-| `MOVERS` | 1,526 | 1,270 | **ours** | 2/15: not counted as loaded | |
-| `OPENSEG1` | 8,086 without UUNIVTEXT | 6,632 | Apple's | (Apple's is) | holds UUNIVTEXT's class initialization |
-| `UT` | not compiled | 8,816 | Apple's | not loaded | UUNIVTEXT |
+| Segment | Ours | Apple's | Loaded by the boot | What is in it |
+|---|---|---|---|---|
+| `GRAFSEG` | 28,280 | 27,958 | 294/294 | QuickDraw and the hardware interface (assembly), a little Pascal |
+| `OTHRWORK` | 27,966 | 20,610 | 291/291 | field editor and others |
+| `WORKSET` | 24,252 | 18,674 | 251/251 | storage, font and window managers' working set |
+| `SYSINIT` | 21,086 | 12,630 | 218/218 | initialization of every manager |
+| `UT` | 12,102 | 8,816 | not loaded | UUniversalText (Clascal): 7 classes, their methods |
+| `alert` | 12,046 | 8,504 | 125/125 | Alert Manager |
+| `SUcold` | 11,122 | 8,210 | 115/115 | scrap and file utilities |
+| `LWWORK` | 10,476 | 7,794 | 109/109 | storage and format utilities |
+| `WMcold` | 10,360 | 8,488 | 107/107 | window and font managers, filer communication |
+| `OPENSEG1` | 9,006 | 6,632 | 93/93 | what an application opens first: fonts, menus, alerts, phrase file; UUniversalText's class initialization |
+| `NEVER` | 8,178 | 6,684 | not loaded | debugging and journal code |
+| `FEcold` | 5,374 | 3,552 | not loaded | field editor |
+| `SCROLL` | 5,174 | 3,654 | 53/53 | scroll bars |
+| `FEcutCop` | 4,762 | 3,604 | not loaded | field editor cut and paste |
+| `ALRTDIAL` | 4,588 | 3,736 | 47/47 | windows under alerts and dialogs |
+| `OPEN1LW` | 4,574 | 3,342 | 47/47 | file opening |
+| `OPENSEG2` | 2,780 | 2,188 | 27/27 | |
+| `INcold` | 2,434 | 2,366 | 23/23 | international comparison (assembly) |
+| `ACTIVATE` | 2,326 | 1,988 | 24/24 | |
+| `SBcold` | 2,002 | 1,558 | not loaded | scroll bars |
+| `PMMSeg` | 1,756 | 1,506 | 18/18 | parameter memory |
+| `MOVERS` | 1,526 | 1,270 | 2/15: not counted as loaded | |
+| `SMcold` | 1,430 | 1,062 | 14/14 | |
+| all 23 | 213,600 | 164,826 | | |
 
 - **How it was proven.** In steps, each booting to the byte-identical
   desktop: first `GRAFSEG`, `OPENSEG2`, `ACTIVATE`, `SCROLL`, `PMMSeg`,
@@ -204,45 +209,75 @@ segment has run at least in part, an unloaded one has never run.
   then all 20, at 6000 and 9000 frames. Then the compiler changed (the
   peephole pass, conditions as branches, nested procedures in their own
   segment): the 20 were booted again as rebuilt, and `OTHRWORK`, which
-  now fits a segment, was added: 21, at 6000 and 9000 frames. That is
-  what "ours" means here. It does not prove the code paths the boot never
-  takes, and proves nothing at all for the five segments the boot does
-  not load.
-- **Relinking.** Apple's segments call each other mostly through
-  jump-table slots, which we keep, but also by the address of a routine
-  that is not an entry (and take such addresses with `@`). From our segments into Apple's two,
-  the linker uses the routine's address in Apple's file (Apple's link
-  map). From Apple's two into ours, the merge rewrites the call (6 of
-  them) to our routine of the same name; a call it cannot place stops
-  the build. Apple's segments are otherwise byte for byte Apple's.
+  now fits a segment, was added: 21, at 6000 and 9000 frames. Then
+  UUniversalText compiled (Clascal): `OPENSEG1` was added with `UT` still
+  Apple's (22; identical desktop at 6000 frames), then `UT` (23, merged
+  into Apple's file), then the file written whole by the toolchain: the
+  identical desktop at 6000 and 9000 frames. Until then a segment of ours
+  sat inside Apple's file (`lisaobj.merge_library`), with calls between
+  ours and Apple's that bypass the jump table redirected; that machinery
+  is still in the toolchain for the libraries to come.
+  That is what "ours" means here. It does not prove the code paths the
+  boot never takes, and proves nothing at all for the six segments the
+  boot does not load.
+- **`OPENSEG1` found a miscompile.** With it ours the first boot had an
+  empty menu bar: AlertMgr's initMP read 2 bytes where
+  `sizeOf(myMenus^[x].enableFlags)` is 4. `SIZEOF` of anything but a plain
+  name was silently 2. It is the argument's real size now and an error
+  when it has none; the same defect was in two places of UnitCS's InitCs
+  (`SYSINIT`, which the boot runs: the screen was the same with the wrong
+  size and is the same with the right one) and in one of the kernel
+  (`sizeof(SetParms.newPassword)` in FSINIT2's trans_psw: 34, was 2; the
+  boot does not write a password).
+- **UUniversalText (`UT` and 916 bytes of `OPENSEG1`) has never run.**
+  The boot loads `OPENSEG1` but never calls the unit's entry (a trace of
+  every routine of the segment entered during the boot shows it), and
+  nothing loads `UT`. The evidence is therefore indirect:
+  the interface is Apple's (the unit's entries at Apple's addresses: the
+  six CREATE functions, NewUTObject and the unit's own entry; $222 bytes
+  of unit data like Apple's; the seven slice tables
+  at the offsets Apple's code uses, the same object sizes and the same
+  slice and method numbers in every class-init routine: all read out of
+  Apple's code, see docs/TOOLCHAIN.md); in `UT`, 56 of 58 routines call
+  the same things in the same order with the same argument sizes as
+  Apple's (the two others lack Apple's `%_CkObCP` range check of a class
+  cast, which we do not emit), in `OPENSEG1` 31 of 34 (the three others
+  compare strings inline where Apple calls `%S_EQ`, or call a routine the
+  link map places a few bytes off): `scripts/compare/callseq.py`; and
+  `make test` runs classes of the same shape (fields at two levels of
+  subclass, OVERRIDE, DEFAULT, ABSTRACT, CREATE chains, SUPERSELF, WITH on
+  an object) on the 68000 core against a runtime that follows UCLASCAL
+  and CLASLIB. What is not shown: UUniversalText's own logic, and the
+  real runtime (our `iospaslib.obj`'s UCLASCAL, which has not run either)
+  under it.
 - **Apple's link map is not exactly the disk's build.** Every entry is
   where the map says, but in the file `GRAFSEG` is 16 bytes shorter from
-  some point on and `alert` drifts by 0 to 16 bytes. A routine that is
-  not an entry is therefore located only between two entry routines that
-  the file moves by the same amount (2 of 263 cannot be located; nothing
-  needs them).
+  some point on and `alert` drifts by 0 to 16 bytes. (This mattered while
+  the file was partly Apple's: a routine that is not an entry was located
+  only between two entry routines that the file moves by the same
+  amount.)
 - **Nested procedures.** A nested procedure is placed by its own `{$S}`,
   as Apple's compiler places it (FontMgr's FMSwapNIn is in one segment,
   its nested SpokeName in another). Of the routines Apple's link map
-  names, the 930 we also have are each in the segment Apple has them in;
-  of the 74 we lack, 61 are UUNIVTEXT's (`UT`, `OPENSEG1`); 12 debugging
-  routines of `NEVER` (PXN, HEAPERR, CHECKPTR, ...) and `WMcold`'s
-  CHECKSUM are in Apple's file and not in ours. Nothing in our link
-  references those 13; why Apple's link kept them was not looked into.
+  names, the ones we also have are each in the segment Apple has them in
+  (930 before UUniversalText; the 58 routines of `UT` and the 34 of
+  `OPENSEG1` are paired by `callseq.py` with none left over); 12
+  debugging routines of `NEVER` (PXN, HEAPERR, CHECKPTR, ...) and
+  `WMcold`'s CHECKSUM are in Apple's file and not in ours. Nothing in our
+  link references those 13; why Apple's link kept them was not looked
+  into.
 - **Code size.** `OTHRWORK` was 36,520 bytes, 3,761 over what a segment
   holds; it is 27,966 with the peephole pass and conditions compiled as
   branches (docs/TOOLCHAIN.md). Our Pascal in these segments is 1.2 to
   1.7 times Apple's, whose compiler keeps locals and pointers in
   registers.
-- **`UT`, `OPENSEG1`: UUNIVTEXT is not compiled.** LIBUT/UUNIVTEXT (unit
-  UUNIVERS, the last Pascal file of Apple's link, with LIBUT/UTEXTASM) is
-  Clascal with subclasses, DEFAULT methods and creation blocks, which the
-  compiler does not have. Nothing on the boot path loads `UT`.
 - **Sources.** No source of Sys1Lib is missing from Apple's release
   (the link map's `libin/intrlibp` is LIBIN/INTRLIB). The sources are
-  3.1, the disk is 3.0; the entry points and unit data sizes of all 33
+  3.1, the disk is 3.0; the entry points and unit data sizes of all 34
   units agree with the 3.0 file. Apple's build renames QuickDraw's `MQVE`
   to `MOVE` in the object file (libqd/fixmove); the target does the same.
+  UUniversalText USES UClascal, whose code is in `iospaslib.obj`: it is
+  compiled here for its interface only.
 - **A `Text` variable** is taken to be 602 bytes: that makes PRSTDINFO's
   data the $5D0 bytes of Apple's file. Nothing else in the release shows it.
 
@@ -257,8 +292,7 @@ tool, needs capstone).
 | File | Bytes | What it is | Source | What it needs |
 |---|---|---|---|---|
 | `Intrinsic.Lib` | 5,120 | Directory of the intrinsic libraries, and the intrinsic-call trap handler | generated by IUManager; no source for the handler found | Rows are rewritten per substituted library. Writing it from nothing needs the handler's source. |
-| `Sys1Lib.Obj`: `OPENSEG1`, `UT` | 15,448 of code | The two segments that are not ours yet | LIBS (LIBWM and others; LIBUT) | The rest of Clascal (subclasses, OVERRIDE and DEFAULT methods, creation blocks, fields of SELF), to compile UUNIVTEXT. Then the file can be written whole by the toolchain instead of merged. |
-| `Sys2Lib.Obj` | 134,656 | More system units | LIBS (LIBPM, LIBTE, LIBFE, ...) | As above. |
+| `Sys2Lib.Obj` | 134,656 | More system units | LIBS (LIBPM, LIBTE, LIBFE, ...) | Compile and link it like Sys1Lib (segment by segment inside Apple's file first: `apple_segments`); code size is the likely obstacle. |
 | `PRLib.Obj`, `System.Print` | 52,224 | Printing | LIBS/LIBPR | As above. |
 | `shell.Office System` | 120,832 | Desktop Manager | APPS/APDM | Links against the libraries. |
 | `SYSTEM.UNPACK` | 1,024 | Word table for packed code | generated by the packing tool | Not needed by our files (stored unpacked); needed while any packed Apple file remains. |
@@ -300,7 +334,7 @@ the mount table hold the boot loader (ours on the built disk).
 | 22 | `ObjIOLib.Obj` | 59392 | library / intrinsic library | no | not determined | Apple's |
 | 23 | `PRLib.Obj` | 43520 | library / intrinsic library | 48/85 pages | yes (LISA_OS/LIBS/LIBPR) | Apple's |
 | 24 | `StartUpdate.TEXT` | 3072 | text | no | no (Workshop support file) | Apple's |
-| 25 | `Sys1Lib.Obj` | 275968 | library / intrinsic library | 288/539 pages | yes (LIBS: LIBSM, LIBQD, LIBFM, LIBWM, LIBAM, LIBSB, LIBUT, ...) | **partly ours** (21 of 23 segments) |
+| 25 | `Sys1Lib.Obj` | 275968 | library / intrinsic library | 288/539 pages | yes (LIBS: LIBSM, LIBQD, LIBFM, LIBWM, LIBAM, LIBSB, LIBUT, ...) | **ours** |
 | 26 | `System.PR_Daisy Wheel Printer` | 15872 | executable, packed code, intrinsic references | no | yes (LISA_OS/LIBS/LIBPR) | Apple's |
 | 27 | `tmp/ContinueOrAbort.text` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
 | 28 | `tmp/DoUpdate.text` | 5120 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |

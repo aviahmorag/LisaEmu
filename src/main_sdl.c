@@ -36,6 +36,9 @@ static int32_t kt_last_sym = -1;
  * so the error report that follows does not push the cause out of the ring. */
 static int kt_budget = -1;
 static bool kt_keep_all;
+/* LISA_KTRACE_ROUTINES=1: routine entries only, in user mode only, no exceptions
+ * (to follow one library segment through a whole boot; see docs/TOOLCHAIN.md). */
+static bool kt_routines_only;
 
 static int kt_nearest(uint32_t addr) {
     int best = -1;
@@ -103,6 +106,7 @@ static void kt_insn(m68k_t *cpu) {
     if (pc < KT_FIRST_SEG_ADDR || pc >= KT_FIRST_SEG_ADDR + KT_MAX_SEGS * 0x20000u) return;
     int32_t sym = kt_sym_at[(pc - KT_FIRST_SEG_ADDR) >> 1];
     if (sym == 0 || sym == kt_last_sym || kt_budget == 0) return;
+    if (kt_routines_only && (cpu->sr & 0x2000)) return;
     if (kt_budget > 0) kt_budget--;
     else if (!kt_keep_all && strcmp(kt_syms[sym - 1].name, "SYSTEM_ERROR") == 0) kt_budget = 400;
     kt_last_sym = sym;
@@ -137,7 +141,7 @@ static void kt_insn(m68k_t *cpu) {
 static void kt_exception(m68k_t *cpu, int vector) {
     /* ENTER_LOADER raises TRAP #7 just before it calls through $204. */
     if (kt_loader_trace && vector == 39) kt_loader_entry = lisa_mem_read32(&lisa.mem, 0x204) & 0xFFFFFF;
-    if (!kt_sym_at) return;
+    if (!kt_sym_at || kt_routines_only) return;
     /* TRAP instructions (hardware-interface calls, mode switches) would drown the rest. */
     if (kt_budget == 0 || (!kt_keep_all && vector >= 32 && vector <= 47)) return;
     if (kt_budget > 0) kt_budget--;
@@ -363,6 +367,8 @@ int main(int argc, char *argv[]) {
     if (kmap_path) {
         if (!kt_load(kmap_path)) return 1;
         kt_keep_all = getenv("LISA_KTRACE_ALL") != NULL;
+        kt_routines_only = getenv("LISA_KTRACE_ROUTINES") != NULL;
+        if (kt_routines_only) kt_keep_all = true;
         kt_args_list = getenv("LISA_KARGS");
         m68k_trace_insn_hook = kt_insn;
         m68k_trace_exception_hook = kt_exception;

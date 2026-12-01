@@ -1022,32 +1022,81 @@ static bool lib_add_entry(linker_t *lk, int *capacity, int seg, uint32_t target,
     return true;
 }
 
+/* The name Apple's linkmap has for our symbol: its first 8 characters in
+ * upper case, without what follows a dot (a nested procedure or a method
+ * carries its owner after one). */
+static void lib_map_name(const char *symbol, char name[9]) {
+    size_t n = 0;
+    for (; symbol[n] && symbol[n] != '.' && n < 8; n++) name[n] = (char)toupper((unsigned char)symbol[n]);
+    name[n] = '\0';
+}
+
 /* The address in Apple's file of the routine at `target` of external
  * segment t->seg_idx: its slot if it is an entry there, else the routine
- * itself, which must be the start of a routine Apple's linkmap names once. */
+ * itself, which must be the start of a routine Apple's linkmap names.
+ * When the linkmap has several routines of the name in the segment
+ * (methods: UT has three FREEs), ours and Apple's are paired in address
+ * order, and there must be as many of one as of the other. */
 static bool lib_external_address(linker_t *lk, const link_piece_t *t, uint32_t target, const char *symbol,
                                  const link_module_t *from, uint32_t off, uint32_t *address) {
     const char *seg = lk->out_segs[t->seg_idx].name;
     link_lib_entry_t *e = lib_find_entry(lk, t->seg_idx, target);
     char name[9];
-    if (e) {
-        memcpy(name, e->user_name, 9);
-    } else {
-        size_t n = 0;
-        for (; symbol[n] && n < 8; n++) name[n] = (char)toupper((unsigned char)symbol[n]);
-        name[n] = '\0';
+    if (e) memcpy(name, e->user_name, 9);
+    else lib_map_name(symbol, name);
+    /* Where ours stands among our routines of that name in the segment. */
+    int ours = 0, before = 0;
+    for (int i = 0; !e && i < lk->num_symbols; i++) {
+        link_symbol_t *sym = &lk->symbols[i];
+        if (sym->type != LSYM_ENTRY || sym->is_const || sym->module_idx < 0 || sym->module_idx >= lk->num_modules)
+            continue;
+        char other[9];
+        lib_map_name(sym->name, other);
+        if (strcmp(other, name) != 0) continue;
+        link_piece_t *sp = piece_at(lk->modules[sym->module_idx], (uint32_t)sym->value);
+        if (!sp || sp->seg_idx != t->seg_idx || lib_find_entry(lk, sp->seg_idx, sp->addr + ((uint32_t)sym->value - sp->start)))
+            continue;
+        uint32_t at = sp->addr + ((uint32_t)sym->value - sp->start);
+        ours++;
+        if (at < target) before++;
     }
     const link_extern_t *found = NULL;
     int matches = 0;
     for (int i = 0; i < lk->num_externals; i++) {
         const link_extern_t *x = &lk->externals[i];
         if (x->entry != (e != NULL) || strcmp(x->seg, seg) != 0 || strcmp(x->name, name) != 0) continue;
-        if (found && found->address != x->address) matches++;
-        if (!found) { found = x; matches = 1; }
+        bool seen = false;
+        for (int k = 0; k < i; k++) {
+            const link_extern_t *y = &lk->externals[k];
+            if (y->entry == x->entry && strcmp(y->seg, seg) == 0 && strcmp(y->name, name) == 0 && y->address == x->address)
+                seen = true;
+        }
+        if (!seen) matches++;
     }
-    if (matches != 1) {
+    if (matches == 1 || (!e && matches > 1 && matches == ours)) {
+        /* The one whose address has `before` others of the name below it. */
+        for (int i = 0; i < lk->num_externals && !found; i++) {
+            const link_extern_t *x = &lk->externals[i];
+            if (x->entry != (e != NULL) || strcmp(x->seg, seg) != 0 || strcmp(x->name, name) != 0) continue;
+            int below = 0;
+            for (int k = 0; k < lk->num_externals; k++) {
+                const link_extern_t *y = &lk->externals[k];
+                if (y->entry == x->entry && strcmp(y->seg, seg) == 0 && strcmp(y->name, name) == 0 &&
+                    y->address < x->address) {
+                    bool dup = false;
+                    for (int j = 0; j < k; j++)
+                        if (lk->externals[j].entry == y->entry && strcmp(lk->externals[j].seg, seg) == 0 &&
+                            strcmp(lk->externals[j].name, name) == 0 && lk->externals[j].address == y->address)
+                            dup = true;
+                    if (!dup) below++;
+                }
+            }
+            if (matches == 1 || below == before) found = x;
+        }
+    }
+    if (!found) {
         link_error(lk, "%s+$%X: '%s' is in segment '%s', which is still Apple's, and Apple's link map has %d "
-                   "routines of that name there", from->name, off, symbol, seg, matches);
+                   "routines named %s there (we have %d)", from->name, off, symbol, seg, matches, name, ours);
         return false;
     }
     *address = found->address;

@@ -4,7 +4,8 @@
 Usage:
   build_disk.py libraries <reference-image> <out-dir>
       Extract Apple's libraries that our programs are still linked against, and their
-      entry tables, into <out-dir> (the toolchain reads them from there).
+      entry tables, into <out-dir> (the toolchain reads them from there). Today there
+      are none, and the folder is left empty.
   build_disk.py image <reference-image> <system-dir> <out-image>
       Write <out-image>: the reference disk with our files in place of Apple's and
       without LisaBug (no source was released for it; the system runs without it).
@@ -46,13 +47,15 @@ BOOT_TARGET = ("system.bt_Profile", "SYSTEM.BT_PROFILE")
 # (file on the disk, build target, the library's name in the Intrinsic.Lib directory, mode).
 # After a library is replaced, its segment locations and sizes and its units' data sizes
 # in Intrinsic.Lib are rewritten from the new file (what IUManager's install does).
-# WHOLE: the file we built replaces Apple's. SEGMENTS: the file we built holds only the
-# segments that are ours so far; their code replaces Apple's inside Apple's file
-# (lisaobj.merge_library checks that the two are interchangeable).
+# WHOLE: the file we built replaces Apple's; it must have every entry point of Apple's file
+# at the same address and every unit's data the same size. SEGMENTS: the file we built
+# holds only the segments that are ours so far; their code replaces Apple's inside Apple's
+# file (lisaobj.merge_library checks that the two are interchangeable). No library is in
+# that state today.
 WHOLE, SEGMENTS = "whole", "segments"
 LIBRARIES = [
     ("iospaslib.obj", "IOSPASLIB", "IOSPASLIB.OBJ", WHOLE),
-    ("Sys1Lib.Obj", "SYS1LIB", "SYS1LIB.OBJ", SEGMENTS),
+    ("Sys1Lib.Obj", "SYS1LIB", "SYS1LIB.OBJ", WHOLE),
 ]
 DIRECTORY = "Intrinsic.Lib"
 
@@ -60,10 +63,9 @@ DIRECTORY = "Intrinsic.Lib"
 LEFT_OUT = ["system.debug", "system.debug2"]
 
 # (file on the disk, library name): Apple's libraries our programs are linked against
-# until we build them ourselves. The toolchain needs each one's entry table.
-APPLE_LIBRARIES = [
-    ("Sys1Lib.Obj", "SYS1LIB"),
-]
+# until we build them ourselves; the toolchain needs each one's entry table. None today:
+# the two libraries our programs use are ours.
+APPLE_LIBRARIES = []
 
 
 def built_path(build_dir: str, name: str, target: str) -> str:
@@ -85,6 +87,24 @@ def check_entries_kept(name: str, old: bytes, new: bytes) -> None:
     if moved:
         raise lisafs.LisaFSError(f"{name}: {len(moved)} entry points of the file on the disk are missing "
                                  f"or at another address in the new one: {' '.join(moved[:8])}")
+
+
+def check_unit_data_kept(name: str, old: bytes, new: bytes) -> None:
+    """Every unit of the library being replaced must keep the size of its data.
+
+    Code linked against the old file reaches a unit's variables by their offset from the
+    top of that unit's data; a unit whose data has another size has them somewhere else.
+    """
+    try:
+        was = {u.unit_name: u.global_size for u in lisaobj.parse(old).of_type(lisaobj.UnitBlock)}
+        now = {u.unit_name: u.global_size for u in lisaobj.parse(new).of_type(lisaobj.UnitBlock)}
+    except lisaobj.LisaObjError as err:
+        raise lisafs.LisaFSError(f"{name}: {err}") from err
+    differ = sorted(f"{lisaobj.name_text(n).rstrip()} ({'missing' if n not in now else now[n]}, was {size})"
+                    for n, size in was.items() if now.get(n) != size)
+    if differ:
+        raise lisafs.LisaFSError(f"{name}: {len(differ)} units of the file on the disk are missing or have "
+                                 f"data of another size in the new one: {' '.join(differ[:8])}")
 
 
 def extract_libraries(image: bytes, out_dir: str, libraries=None) -> list:
@@ -152,6 +172,7 @@ def substitute(image: bytes, build_dir: str, substitutions=None, boot_target=BOO
             raise lisafs.LisaFSError(f"cannot install {name} in {directory}: {err}") from err
         old = volume.find(name)
         check_entries_kept(name, volume.read_file(old), contents)
+        check_unit_data_kept(name, volume.read_file(old), contents)
         new = volume.replace_file(old, contents)
         if segments is None:
             ours[old.fileid] = (old.size, new.size)

@@ -247,7 +247,7 @@ uint8_t *pascal_interface_text(const char *source, uint32_t *out_len) {
 
     /* Lines after the UNIT header, through IMPLEMENTATION. */
     const char *p = clean;
-    bool in_text = false, done = false;
+    bool in_header = false, in_text = false, done = false;
     uint32_t n = 0;
     while (*p && !done) {
         const char *eol = strchr(p, '\n');
@@ -255,7 +255,11 @@ uint8_t *pascal_interface_text(const char *source, uint32_t *out_len) {
         const char *q = p;
         while (q < p + len && (*q == ' ' || *q == '\t')) q++;
         if (!in_text) {
-            if ((size_t)(p + len - q) >= 4 && strncasecmp(q, "UNIT", 4) == 0 && !isalnum((unsigned char)q[4])) {
+            /* The header may run over several lines (UUniversalText's name
+             * is chosen by {$IFC}): the text starts after its semicolon. */
+            if (in_header || ((size_t)(p + len - q) >= 4 && strncasecmp(q, "UNIT", 4) == 0 &&
+                              !isalnum((unsigned char)q[4]))) {
+                in_header = true;
                 const char *semi = memchr(q, ';', (size_t)(p + len - q));
                 if (semi) {
                     in_text = true;

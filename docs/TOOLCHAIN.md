@@ -136,7 +136,12 @@ code generator emits:
   documented in `source-osintpaslib.text`).
 - **Compile-time symbols.** A unit sees the `$SETC` symbols of the units it
   USES (DRIVERDEFS sets `DEBUG` and `OS15` for the whole kernel). Reading an
-  undefined symbol in `$IFC` is an error.
+  undefined symbol in `$IFC` is an error. A symbol is a number (TRUE is 1):
+  `$SETC` and `$IFC` take integers, `= <> < <= > >=`, NOT, AND, OR and
+  parentheses (UUniversalText: `{$SETC LibraryVersion := 30}`, `{$IFC
+  LibraryVersion <= 20}`). A comparison binds tighter than AND and OR,
+  which is what `{$IFC LibraryVersion <= 20 AND FALSE}` in the sources
+  means; Pascal's own precedence would read it otherwise.
 - **Assembler.** A source operand that names a label of the same module is
   encoded `d16(PC)`, as Apple's assembler does.
 - **Identifier lists.** The names of one declaration are placed last name
@@ -331,17 +336,91 @@ trip every object file on the disk byte for byte.
 - **Unit entry.** A unit that implements a class, or USES one that has an
   entry, gets a routine named after the unit: `LINK A6,#0; JSR %_UNIT; JSR`
   the used units' entries, then its class-init routines; `UNLK; RTS`
-  (`blkiointr`, `blockio`; UClascal and pasheap have none).
-- **Clascal subset** (what BLKIOINTR's TTerminal needs; the rest is a
-  compile error). A method call pushes the arguments, then SELF, then
-  `JSR (A5)` followed by the word `slice<<8 | method`. Methods without an
-  attribute number the class's even slice, ABSTRACT ones the odd slice,
-  CREATE takes no slot. The class's slice table is 12 bytes of unit data
-  after the interface variables. A class-init routine is `PEA name; PEA
-  super; PEA table; MOVE.W #even/#odd/#size; JSR %_CLASS; JSR` each method
-  `; JSR %_CLASS; UNLK; RTS` and the two `STRING[8]` names (UCLASCAL's
-  %_PGM2 walks this code, so the bytes are ABI). In a method SELF is at
-  8(A6) and counts in the callee's pop.
+  (`blkiointr`, `blockio`, `uunivers`; UClascal and pasheap have none). The
+  class-init routines are called a class first, then its subclasses, the
+  one declared last first: UUniversalText's entry calls `%_CR1000`, `5000`,
+  `7000`, `6000`, `2000`, `4000`, `3000` (TUTObject, TUnivText,
+  TWriteUnivText, TReadUnivText, TUTCollection, TUTString, TUTArray).
+- **Clascal.** Read out of Apple's `Sys1Lib.Obj` (UUniversalText: segments
+  `UT` and `OPENSEG1`), `iospaslib.obj` (blkiointr's TTerminal) and
+  UCLASCAL/CLASLIB, which interpret what the compiler writes. Classes are
+  known inside the unit that declares them; using one from another unit
+  is a compile error.
+  - *Objects.* An object is a handle. Its data starts with the 4-byte
+    class pointer (the address of the class's slice table), then the
+    fields of its ancestors, eldest first, then its own, laid out like a
+    record; the size is rounded up to even. `obj.field` is
+    `handle^^.field` (Apple's AddrMember: `MOVEA.L 8(A6),A4; MOVEA.L
+    (A4),A0; MOVE.W $A(A0),D0` for `SELF.holeStart`). TUTCollection's five
+    fields are at 4 to $E, TUTArray's `recordBytes` at $10, TUnivText's
+    `itsOurTString` at $22; `%_CLASS` is told 4, $10, $12, $10, $24, $2C
+    and $24 bytes for the seven classes. `WITH obj DO` opens the fields.
+    The code generator rewrites `obj.field` into the cast and the two
+    dereferences before it generates a statement, so everything after
+    sees pointers and records.
+  - *Slices.* A class at depth d (0 for SUBCLASS OF NIL) owns slice 2d
+    and slice 2d+1. Methods without attribute number the even slice from
+    1 in declaration order, ABSTRACT and DEFAULT ones the odd slice;
+    OVERRIDE takes the slot of the ancestor's method; CREATE takes none.
+    TUTObject: Heap and Class are 0/1 and 0/2, the DEFAULT FreeObject and
+    Free 1/1 and 1/2 (`%_CLASS` gets 2 and 2); TUTCollection: seven plain
+    methods in slice 2, the ABSTRACT MemberBytes 3/1; TUTArray: three in
+    slice 4, four DEFAULT in slice 5. Whether ABSTRACT and DEFAULT
+    methods of one class interleave in declaration order is our reading:
+    no class of Apple's has both.
+  - *Method call.* The arguments (a function's result slot first), then
+    the object, then `JSR (A5)` followed by the word `slice<<8 | method`
+    (`SELF.MemberBytes`: `CLR.W -(SP); MOVE.L A4,-(SP); JSR (A5); DC.W
+    $0301`). 0(A5) holds `JMP %_MethodCall`. In a method SELF is at 8(A6)
+    and counts in the callee's pop.
+  - *CREATE.* An ordinary function named after its class (entries
+    `TUTARRAY`, `TUTCOLLE`, ... of Apple's library; none for TUTObject,
+    whose CREATE is ABSTRACT), with no SELF argument. `TFoo.CREATE(...)`
+    is a plain call (`JSR TUTCOLLE(PC)` in TUTArray.CREATE). Inside it
+    SELF is the function result (`SELF := TUTArray(TUTCollection.CREATE(
+    ...))` is `MOVE.L (SP)+,$14(A6)`).
+  - *THISCLASS* is the address of the slice table of the class being
+    implemented (`MOVEA.L $27C(A5),A0; LEA -$A0(A0),A0`).
+  - *SUPERSELF.Method(args)*: the arguments, SELF, then `PEA` this
+    class's slice table, `MOVE.W #1,-(SP)` (one class up), `MOVE.W
+    #slice<<8|method,-(SP)`, `JSR %_SUPER` (TUnivText.Free: `MOVE.L
+    8(A6),-(SP); MOVEA.L $27C(A5),A0; PEA -$1C(A0); MOVE.W #1,-(SP);
+    MOVE.W #$0102,-(SP)`). The distance is 1 in both places Apple's code
+    has it; we always write 1.
+  - *Slice tables.* Unit data after the interface variables: per class
+    a long (where `%_CLASS` keeps the two method counts, later the
+    superclass link) and one long per slice, the classes in the order of
+    the class-init calls. UUniversalText's seven are at -8, -$1C, -$38,
+    -$54, -$68, -$84, -$A0 of its $222 bytes; blkiointr's at -$D4.
+  - *Class-init routine* (`%_CR1000`, `%_CR2000`, ... in Apple's link
+    map, by declaration order): `LINK A6,#0; PEA name; PEA super; PEA
+    table; MOVE.W #even; MOVE.W #odd; MOVE.W #size; JSR %_CLASS;` one
+    `JSR` per method body; `JSR %_CLASS;` the statements of the creation
+    block; `UNLK; RTS`; the two `STRING[8]` names, the superclass's
+    first. `%_CLASS` reads the JSRs after its call instead of running
+    them (UCLASCAL's FillArraysFrom, CLASLIB's `%_NextMethod`): each is
+    the next method of the class's even slice unless a `MOVE.W
+    #slice<<8|method,-(SP)` precedes it. Apple lists the overrides, then
+    the even slice, then the odd one, each in declaration order (TUTArray:
+    `#$301` MemberBytes; `#$401` InsLast, DelAll, PutAt; `#$501` At,
+    InsAt, DelAt, DelManyAt). Each JSR is a relocation: a method has a
+    linker name private to its unit (`Name.Class.0.unit`), is placed by
+    its own `{$S}`, and the linker turns the JSR into an intrinsic call
+    when the method is in another segment (Apple's `%_CR` routines in
+    OPENSEG1 have `IUJSR` to the methods in UT; `%_NextMethod` reads
+    both forms). The routine is not run through the peephole pass.
+  - *Not done.* A class cast is the value unchanged (Apple's code calls
+    `%_CkObCP` under `{$R+}`, in two of UUniversalText's CREATEs);
+    `InClass` does not compile. Inside a method a field or method of SELF
+    must be written `SELF.name` or stand inside `WITH SELF`, as Apple's
+    sources do; a bare name is not looked up in SELF.
+- **A function result seen as a record.** `TTabDescriptor(tabTable.At(i))
+  .tabType` takes the last byte of the 4-byte result (Apple: `MOVE.L
+  (SP)+,D0; MOVE.B D0,(A0)`); we store the result in a temporary and read
+  the field there.
+- **SIZEOF** takes a type, a variable, or any field, element or
+  dereference (`sizeOf(myMenus^[x].enableFlags)` is 4: Apple's initMP
+  passes `MOVEQ #4`). Anything else is a compile error.
 - **Records** (from Apple's InitIOFile and the 578-byte FIB): variant arms
   start right after the tag with no word alignment; nested CASEs nest and
   their tag is a field; PACKED bit fields fill 16-bit words from the high
@@ -383,24 +462,32 @@ trip every object file on the disk byte for byte.
   and `{$I-}` change nothing (Apple's code shows no check either way). A
   `Text` variable is 602 bytes (PRSTDINFO's data size in Apple's file).
 - **A library that is ours segment by segment** (`apple_segments`,
-  `apple_linkmap`: SYS1LIB). Every source is compiled and linked, so the
-  layout of our segments is final, but the segments named as Apple's are
-  not written and have no size limit. A reference from our code into one
-  of them takes the address the routine has in Apple's file: its
-  jump-table slot if it is an entry (`<LIB>.entries`), else the routine
-  itself, located through Apple's link map of the library. The map is
-  checked against the file (every jump-table address) and, because it is
-  not exactly the disk's build, a routine that is not an entry is used
-  only when the entry routines before and after it are displaced by the
-  same amount in the file. The linker also writes `<file>.relink`: for
+  `apple_linkmap`; how `Sys1Lib.Obj` was taken over, used by no target
+  today). Every source is compiled and linked, so the layout of our
+  segments is final, but the segments named as Apple's are not written
+  and have no size limit. A reference from our code into one of them
+  takes the address the routine has in Apple's file: its jump-table slot
+  if it is an entry (`<LIB>.entries`), else the routine itself, located
+  through Apple's link map of the library. The map is checked against the
+  file (every jump-table address) and, because it is not exactly the
+  disk's build, a routine that is not an entry is used only when the
+  entry routines before and after it are displaced by the same amount in
+  the file. Where the map has several routines of one name in a segment
+  (methods: `UT` has three FREEs), ours and Apple's are paired in address
+  order and must be as many. The linker also writes `<file>.relink`: for
   each routine of our segments that is not an entry, where Apple's file
   has it and where ours does. `scripts/build_disk.py` joins the two files
-  (`lisaobj.merge_library`): our segments' code replaces Apple's, and
-  calls from Apple's remaining segments into ours that bypass the jump
-  table are redirected with that table. Programs link against Apple's
-  entry table until the library is whole. `asm_renames` renames assembly
-  symbols before linking (QuickDraw's `MQVE` is `MOVE`: Apple's build
-  patched the object file with libqd/fixmove).
+  (`lisaobj.merge_library`, mode SEGMENTS): our segments' code replaces
+  Apple's, and calls from Apple's remaining segments into ours that
+  bypass the jump table are redirected with that table. Programs link
+  against Apple's entry table until the library is whole. `asm_renames`
+  renames assembly symbols before linking (QuickDraw's `MQVE` is `MOVE`:
+  Apple's build patched the object file with libqd/fixmove).
+- **A library that is wholly ours** (`iospaslib.obj`, `Sys1Lib.Obj`) is
+  written by the toolchain alone and built before the programs that use
+  it. `scripts/build_disk.py` refuses it unless every entry point of
+  Apple's file is in it at the same address and every unit of Apple's
+  file has data of the same size in it.
 - **Nested procedures and their segment.** A nested procedure is in the
   segment of the `{$S}` in force at its own body, like any routine
   (FontMgr's SpokeName is in another segment than FMSwapNIn, which
@@ -412,15 +499,16 @@ trip every object file on the disk byte for byte.
   `%L<label>.Proc...`, `%exit.Proc...`: a dotted name is only ever matched
   exactly). With this every routine Apple's link map of Sys1Lib names is
   in the segment Apple has it in (930 of 930 that both have).
-- **Not like Apple's.** Clascal beyond the subset above is a compile error
-  (UUNIVTEXT). Code size: see "Code size" below. Apple's compiler keeps
+- **Not like Apple's.** Code size: see "Code size" below. Apple's compiler keeps
   locals, WITH and VAR pointers and the unit's data pointer in registers;
   ours does not. The right operand of a boolean AND/OR in a condition is
   skipped when the left one decides (see below); Apple always evaluates
   both.
 - **Not reproduced.** No `{$R+}` range checks (Apple's CHK instructions).
   The UnitBlock's interface text (what the Workshop
-  compiler reads when a program USES the unit) has our comment stripping
+  compiler reads when a program USES the unit: the source from the
+  semicolon that ends the UNIT header, which may be lines down, through
+  IMPLEMENTATION) has our comment stripping
   but not the source-page padding of Apple's files, and the `{$D+}` routine
   names after each routine are not emitted. Neither is read by the OS.
 
@@ -481,6 +569,21 @@ Debugging aids (developer-only, observers; `src/main_sdl.c`):
   `segments.map` for disassembly (also for a library, and for one whose
   link failed on size: the map and the dumps say what fills the segment);
   `LISAEMU_DUMP_MODULES=<dir>` writes each compiled module's code.
+- `LISA_KTRACE_ROUTINES=1` (with `LISA_KMAP` and `LISA_KTRACE`) records
+  routine entries only, in user mode only, with no exceptions, so the ring
+  holds a whole boot. It follows one library segment: the tracer takes map
+  segment n to be MMU segment 16+n, so the lines of a library's
+  `segments.map` for shared segment s go in as segment s-16 (OPENSEG1,
+  shared segment 21: `grep '^5 ' build/system/SYS1LIB/segments.map`, which
+  happens to number it 5 already; Apple's link map gives the same for
+  Apple's file). Entries of other code mapped at the same addresses show
+  up too. This found the SIZEOF miscompile below: with our OPENSEG1 the
+  trace stopped inside initMP where Apple's went on to InitAlerts.
+- `scripts/compare/callseq.py` pairs the routines of one library segment
+  of ours with Apple's and compares what each calls, in order (method
+  dispatches with slice and method number, calls by name), and how many
+  bytes of arguments it pops: structure, not arithmetic. `UT`: 56 of 58
+  the same; `OPENSEG1`: 31 of 34.
 - `LISA_DISKTRACE=<file>` lists the ProFile blocks the guest read;
   `python3 scripts/lisafs.py usage <image> <file>` says which files those
   were. This is how "the boot uses this file" is established.
@@ -497,6 +600,11 @@ Debugging aids (developer-only, observers; `src/main_sdl.c`):
 
 Miscompiles found by booting (each has a test in `test_toolchain.c`):
 
+- `SIZEOF` of a field or an element (`sizeOf(myMenus^[x].enableFlags)`,
+  `sizeof(SetParms.newPassword)`) was 2 whatever its type: AlertMgr's
+  initMP read half of each menu's enable flags and the Desktop Manager
+  came up with an empty menu bar. Four places in what we build had it
+  (initMP, two in UnitCS's InitCs, the kernel's trans_psw).
 - A one-character literal is a CHAR (`c <> '-'` compared string addresses;
   Gobble never saw a delimiter: SYSTEM ERROR 10100). It is a string only
   where a string is wanted (string assignment, comparison with a string,
@@ -607,12 +715,13 @@ Sizes in bytes of code, before (commit 0711ff7) and after:
 | Boot loader (`system.bt_Profile`; limit 14,848) | 14,584 | 12,772 | 11,512 |
 | Kernel `system.os`, all 24 segments | 297,386 | 240,314 | 181 K |
 | Kernel's largest segment (`ni_scAve`) | | 20,818 | |
-| `iospaslib.obj` PASIOLIB | 31,120 | 25,376 | |
+| `iospaslib.obj` PASIOLIB | 31,120 | 25,584 | |
 | `iospaslib.obj` PASLIB1 / SgPASini | 5,890 / 7,226 | 5,696 / 6,070 | |
-| `iospaslib.obj`, all | 44,236 | 37,142 | 30,488 |
+| `iospaslib.obj`, all | 44,236 | 37,350 | 30,488 |
 | `system.shell` | 11,106 | 9,674 | 7,338 |
 | `system.cd_Profile` / `_Console` / `_Sony` | 6,606 / 5,866 / 4,784 | 6,106 / 5,284 / 4,134 | 5,422 / 4,646 / 3,314 |
-| `Sys1Lib.Obj`, the 22 segments compiled | 241,970 | 200,578 | 156,010 |
+| `Sys1Lib.Obj`, the 22 segments compiled then | 241,970 | 200,578 | 156,010 |
+| `Sys1Lib.Obj`, all 23 segments (with UUniversalText: `UT` 12,102, `OPENSEG1` 9,006) | | 213,600 | 164,826 |
 | Sys1Lib `OTHRWORK` (limit 32,759) | 36,520 | 27,966 | 20,610 |
 | Sys1Lib `WORKSET` | 31,126 | 24,252 | 18,674 |
 

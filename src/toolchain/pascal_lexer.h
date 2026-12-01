@@ -86,7 +86,7 @@ typedef struct {
 
 typedef struct {
     char name[64];
-    bool value;
+    int value;              /* TRUE is 1; a number is itself */
 } lex_symbol_t;
 
 /* Include stack for {$I filename} */
@@ -137,7 +137,7 @@ typedef struct {
 /* Public API */
 void lexer_init(lexer_t *lex, const char *source, const char *filename);
 /* Predefine a compile-time symbol, as a USEd unit's $SETC does. */
-void lexer_define_symbol(lexer_t *lex, const char *name, bool value);
+void lexer_define_symbol(lexer_t *lex, const char *name, int value);
 token_t lexer_next(lexer_t *lex);
 token_t lexer_peek(lexer_t *lex);
 bool lexer_match(lexer_t *lex, token_type_t type);

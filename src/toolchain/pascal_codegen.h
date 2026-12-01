@@ -35,7 +35,7 @@
 #define CODEGEN_MAX_PROC_LABELS 32
 #define CODEGEN_MAX_LOCAL_FIXUPS 512
 #define CODEGEN_MAX_VARIANT_DEPTH 4
-#define CODEGEN_MAX_CLASSES 8
+#define CODEGEN_MAX_CLASSES 32
 #define CODEGEN_MAX_METHODS 64
 #define CODEGEN_MAX_DATA_MARKS 1024
 #define CODEGEN_MAX_BODY_SYMS 64
@@ -76,43 +76,22 @@ typedef struct type_desc {
     /* For records */
     struct {
         char name[64];
-        char type_name[12];  /* Original type name for re-resolution (8-char significant) */
         int offset;          /* byte offset of the containing byte */
         struct type_desc *type;
-        /* P82: variant record tracking.
-         * variant_arm = 0 for fixed fields, 1..N for fields in variant arm N.
-         * Pre-pass Phase-2 layout uses this to reset offset when crossing arm
-         * boundaries so variant arms overlap (Pascal CASE-in-record semantics).
-         * Without this, recomputed layouts lay arms out sequentially and
-         * downstream field offsets in e.g. codesdb.freechain get wrong. */
-        signed char variant_arm;
-        /* P87d: bit-packed field tracking (only meaningful in packed records).
-         * bit_width == 0 means "whole-byte field" — read/write the byte at
-         * `offset` normally. bit_width > 0 means a bit-packed field at
-         * bits [bit_offset .. bit_offset + bit_width - 1] of the byte at
-         * `offset`. Used for Lisa Pascal's Tnibble (0..15, 4 bits) and
-         * booleans in packed records — e.g. pmem's BootVol/NormCont share
-         * byte 4 (bits 7-4 and 3-0 respectively). */
-        unsigned char bit_offset;   /* LSB position within the byte, 0..7 */
-        unsigned char bit_width;    /* 0 = whole-byte; 1..15 = bit-packed */
-        /* Apple ABI: the variant arms enclosing the field, outermost first
-         * (ids unique within the record, 0-terminated; all 0 = fixed part).
+        /* A field of a PACKED record that shares its byte or word:
+         * bit_width > 0 bits starting at bit_offset (LSB position) of the
+         * byte at `offset`, or of the word there when it crosses a byte
+         * boundary. bit_width == 0: a whole-byte field. */
+        unsigned char bit_offset;
+        unsigned char bit_width;
+        /* The variant arms enclosing the field, outermost first (ids
+         * unique within the record, 0-terminated; all 0 = fixed part).
          * Arms of one CASE overlap; a nested CASE starts where the fields
          * of its enclosing arm end. */
         unsigned char vpath[CODEGEN_MAX_VARIANT_DEPTH];
     } fields[CODEGEN_MAX_FIELDS];
     int num_fields;
-    /* P82: variant layout bookkeeping. variant_start is the offset at which
-     * the variant region begins (i.e. first variant arm's first field offset).
-     * Used during Phase-2 fixup to correctly overlap arms. 0 when no variants. */
-    int variant_start;
-    /* P87c: record was declared `packed`. Both the initial resolver and the
-     * Phase-2 fixup in toolchain_bridge use this to skip word-alignment and
-     * to pack booleans at 1 byte. Without it, pmem's DevConfig lands at
-     * offset 22 (booleans word-sized, fields word-aligned) instead of 18,
-     * and the DEFAULTPM init loop overruns the 64-byte param_mem backing
-     * store, corrupting b_syslocal_ptr. */
-    bool is_packed;
+    bool is_packed;         /* declared PACKED: sub-byte fields share bytes */
 
     /* For pointers */
     struct type_desc *base_type;
@@ -231,11 +210,14 @@ typedef struct {
     /* Apple ABI, Clascal: a method of class `method_class`. Never found as
      * a plain procedure; called through the method table as slice
      * `method_level`, entry `method_number` (1-based). SELF is one more
-     * 4-byte argument, pushed last. */
+     * 4-byte argument, pushed last. A class's CREATE is `method_create`:
+     * an ordinary function with the class's name as its linker name, no
+     * slot and no SELF argument. */
     char method_class[32];
     int method_level;
     int method_number;
     bool method_abstract;
+    bool method_create;
     /* Apple ABI: the initialization entry of a unit (named after it). A
      * unit that USES such a unit gets one too and calls it. */
     bool is_unit_body;
@@ -367,7 +349,7 @@ typedef struct {
      * point. `lea_patch` is the displacement field of an `LEA d(SP),SP`
      * that drops the FOR/CASE temporaries a local GOTO leaves behind. */
     struct {
-        enum { CG_FIX_CALL, CG_FIX_LABEL, CG_FIX_EXIT } kind;
+        enum { CG_FIX_LABEL } kind;
         int target;             /* sig index (CALL) or scope id (LABEL, EXIT) */
         int label;
         uint32_t patch;         /* offset of the 16-bit displacement */
@@ -434,23 +416,31 @@ typedef struct {
     struct {
         char name[32];
         char super[32];
+        int super_ci;               /* its superclass in this table, -1 for SUBCLASS OF NIL */
         int level;                  /* slice number of its own even slice: 0 for SUBCLASS OF NIL */
         int even_methods, odd_methods;
         int object_size;            /* bytes of an object's data, the class pointer included */
         int stp_offset;             /* slice table's offset from the unit's data pointer */
         int stp_iu;                 /* intrinsic unit number that offset is relative to (0 = A5) */
+        struct type_desc *object;   /* the object's data as a record: inherited fields, then its own */
+        char handle_type[24];       /* hidden type name: pointer to pointer to `object` */
         struct {
             char name[64];
             int level, number;      /* slice and 1-based entry */
-            bool abstract;
-            int32_t entry;          /* code offset of the body, -1 = none in this unit */
+            bool abstract;          /* no body may be given in this class */
+            bool override;          /* takes the slot of an inherited method */
+            bool defined;           /* its body was compiled */
         } methods[CODEGEN_MAX_METHODS];
         int num_methods;
+        bool has_create;            /* declares a CREATE that is not ABSTRACT */
+        bool create_defined;
         bool implemented;           /* a METHODS OF block was compiled */
-        int32_t init_entry;         /* code offset of the class-init routine, -1 = none */
+        char init_name[64];         /* linker name of the class-init routine, "" = none */
     } classes[CODEGEN_MAX_CLASSES];
     int num_classes;
     char apple_method_class[32];    /* class whose METHODS block is being compiled, or "" */
+    int apple_class_init;           /* 1 + index of the class whose class-init routine is being compiled, or 0 */
+    uint32_t apple_class_name_patch[2];  /* PEA displacement fields of that routine's two names */
 
     /* Peephole pass over each finished procedure body (peep68k). */
     struct { uint32_t start, end; } data_marks[CODEGEN_MAX_DATA_MARKS];  /* bytes in the open body that are not instructions */

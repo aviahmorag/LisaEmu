@@ -12,7 +12,7 @@ import lisafs  # noqa: E402
 import lisaobj  # noqa: E402
 import build_disk as msi  # noqa: E402
 from test_lisafs import BOOT_CODE, DATA_B, SCRATCH, add_boot_block, build_image, make_object  # noqa: E402
-from test_lisaobj import LIB_FILE, make_directory, make_library  # noqa: E402
+from test_lisaobj import LIB_FILE, LIB_UNITS, make_directory, make_library  # noqa: E402
 
 NEW_ALPHA = b"ours" * 200
 
@@ -144,6 +144,29 @@ class SubstituteTests(unittest.TestCase):
         with self.assertRaisesRegex(lisafs.LisaFSError, "1 entry points"):
             msi.check_entries_kept("x", library(0x220008), lisaobj.ObjFile([]).emit())
 
+    def test_library_must_keep_the_unit_data_sizes(self):
+        def library(size, name="UNITA"):
+            return lisaobj.ObjFile([lisaobj.UnitBlock(name, 0, 0, 0, size, 0, b"interface\r")]).emit()
+        msi.check_unit_data_kept("x", library(0x222), library(0x222))
+        with self.assertRaisesRegex(lisafs.LisaFSError, r"1 units .* UNITA \(546, was 544\)"):
+            msi.check_unit_data_kept("x", library(0x220), library(0x222))
+        with self.assertRaisesRegex(lisafs.LisaFSError, r"UNITA \(missing, was 544\)"):
+            msi.check_unit_data_kept("x", library(0x220), library(0x220, "UNITB"))
+        with self.assertRaisesRegex(lisafs.LisaFSError, "x: "):
+            msi.check_unit_data_kept("x", library(0x220), b"\x7f not an object file")
+
+    def test_whole_library_with_other_unit_data_is_refused(self):
+        self.with_directory()
+        volume = lisafs.Volume(self.image)
+        volume.replace_file(volume.find("alpha.bin"), make_library().emit())
+        self.image = bytes(volume.image)
+        units = [(name, number, kind, size + 2) for name, number, kind, size in LIB_UNITS]
+        self.put("LIB", "alpha.bin", make_library(units=units).emit())
+        with self.assertRaisesRegex(lisafs.LisaFSError, "alpha.bin: 2 units of the file on the disk"):
+            msi.substitute(self.image, self.build, [], ("system.bt_Test", "BOOT"),
+                           libraries=[("alpha.bin", "LIB", "TESTLIB.OBJ", msi.WHOLE)],
+                           directory="Beta.Text", left_out=[])
+
     def test_library_the_directory_does_not_list_is_an_error(self):
         self.with_directory()
         self.put("LIB", "alpha.bin", make_library().emit())
@@ -171,6 +194,14 @@ class SubstituteTests(unittest.TestCase):
 
     def test_report_omits_left_out_when_nothing_was(self):
         self.assertNotIn("left out", msi.format_report(self.substitute()[1]))
+
+    def test_no_apple_library_is_needed_today(self):
+        """Our programs link against libraries we build: nothing is extracted from the disk."""
+        out = os.path.join(self.tmp.name, "none")
+        self.assertEqual(msi.APPLE_LIBRARIES, [])
+        self.assertEqual(msi.extract_libraries(self.image, out), [])
+        self.assertEqual(os.listdir(out), [])
+        self.assertEqual([mode for _file, _target, _name, mode in msi.LIBRARIES], [msi.WHOLE, msi.WHOLE])
 
     def test_libraries_are_extracted_with_their_entry_tables(self):
         volume = lisafs.Volume(self.image)

@@ -523,6 +523,17 @@ static void export_interface_routines(linker_t *lk, const ast_node_t *unit) {
         if (!sec || sec->type != AST_INTERFACE) continue;
         for (int k = 0; k < sec->num_children; k++) {
             const ast_node_t *d = sec->children[k];
+            if (d && d->type == AST_TYPE_DECL && d->num_children > 0 && d->children[0]->type == AST_TYPE_CLASS) {
+                /* A class's CREATE is a function named after the class
+                 * (Apple's Sys1Lib has TUTARRAY, TUTCOLLE, ... as entries,
+                 * and none for TUTObject, whose CREATE is ABSTRACT). */
+                const ast_node_t *cls = d->children[0];
+                for (int m = 0; m < cls->num_children; m++)
+                    if (cls->children[m]->type == AST_FUNC_DECL && strcasecmp(cls->children[m]->name, "CREATE") == 0 &&
+                        strcmp(cls->children[m]->str_val, "ABSTRACT") != 0)
+                        (void)linker_export_symbol(lk, d->name, false);
+                continue;
+            }
             if (!d || (d->type != AST_PROC_DECL && d->type != AST_FUNC_DECL)) continue;
             /* A declaration with no body in this library is an interface to something else. */
             (void)linker_export_symbol(lk, d->name, false);

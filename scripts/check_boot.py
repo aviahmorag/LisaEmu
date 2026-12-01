@@ -11,7 +11,7 @@ Usage:
            Apple's (our kernel's code is not there);
         2. the built disk boots to the same desktop with no debugger stops, and the code
            of every file of ours that the boot loads is in memory, as is each segment of
-           ours in a library that is only partly ours.
+           our Sys1Lib.Obj that the boot loads.
       Prints one line per check; exits 1 if any fails.
 
 "In memory" is measured by sampling: 32-byte windows of a file, taken every 96 bytes,
@@ -53,13 +53,13 @@ LOADED_FILES = [
     ("IOSPASLIB", "iospaslib.obj", 0.50),
 ]
 # (target, file, segments a boot to the desktop loads, least share of each one's windows).
-# The file the toolchain writes holds only the segments of the library that are ours; each
-# is sampled on its own, since a segment is loaded only when something calls into it. A
-# listed segment that is missing from our file fails; one of ours that is not listed is
-# reported without a verdict (the boot does not need it).
+# Each segment of the library file is sampled on its own, since a segment is loaded only
+# when something calls into it. A listed segment that is missing from our file fails; one
+# that is not listed is reported without a verdict (the boot does not need it).
 LOADED_LIBRARY_SEGMENTS = [
-    ("SYS1LIB", "Sys1Lib.Obj", ["SYSINIT", "WORKSET", "GRAFSEG", "OPENSEG2", "LWWORK", "ACTIVATE", "ALRTDIAL",
-                                "SUcold", "WMcold", "SCROLL", "OPEN1LW", "PMMSeg", "alert", "SMcold", "INcold", "OTHRWORK"], 0.90),
+    ("SYS1LIB", "Sys1Lib.Obj", ["SYSINIT", "WORKSET", "GRAFSEG", "OPENSEG1", "OPENSEG2", "LWWORK", "ACTIVATE",
+                                "ALRTDIAL", "SUcold", "WMcold", "SCROLL", "OPEN1LW", "PMMSeg", "alert", "SMcold",
+                                "INcold", "OTHRWORK"], 0.90),
 ]
 # With Apple's kernel running, at most this share of ours may be found (the assembly
 # routines that assemble to the same bytes).

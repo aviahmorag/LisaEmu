@@ -381,11 +381,10 @@ static const compile_target_t TARGET_IOSPASLIB = {
  * APIN/APIN-LINK-SYSLIB's, completed from the same linkmap; the
  * assembly segments are BUILD-MAKE-ASYS1LIB's CHANGESEG arguments.
  *
- * The library is ours segment by segment: the file built here holds the
- * segments not listed in SYS1LIB_APPLE_SEGMENTS, and scripts/build_disk.py
- * puts their code into Apple's file. It is built after the programs that
- * use it, which link against Apple's entry table: the merged file has
- * every entry at Apple's address. */
+ * The whole file is ours: 34 units, 23 segments. Every Apple-built file
+ * on the disk calls it by the absolute address of a jump-table slot and
+ * reaches its units' data by offset, so scripts/build_disk.py refuses a
+ * file whose entries or unit data sizes differ from Apple's. */
 #define HW "LISA_OS/LIBHW/"
 static const char *const SYS1LIB_SOURCES[] = {
     LIBS "LIBOS/libos-syscall.text.unix.txt",
@@ -458,16 +457,16 @@ static const char *const SYS1LIB_SOURCES[] = {
     LIBS "LIBFC/libfc-FILERCOMM.TEXT.unix.txt",
     LIBS "LIBIN/libin-INTRLIB.TEXT.unix.txt",
     LIBS "LIBIN/libin-INTRASM.TEXT.unix.txt",
-    /* Not compiled yet: LIBUT/UUNIVTEXT (unit UUNIVERS) and LIBUT/UTEXTASM,
-     * the last two files of Apple's link. UUNIVTEXT is Clascal beyond what
-     * the compiler has (subclasses, DEFAULT methods, creation blocks); its
-     * code is segment UT and part of OPENSEG1, which stay Apple's. */
+    LIBS "LIBPL/libpl-UCLASCAL.TEXT.unix.txt",
+    LIBS "LIBUT/LIBUT-UUNIVTEXT.TEXT.unix.txt",
+    LIBS "LIBUT/LIBUT-UTEXTASM.TEXT.unix.txt",
     NULL
 };
 
 static const char *const SYS1LIB_INTERFACE_ONLY[] = {
     LIBS "LIBOS/libos-syscall.text.unix.txt",
     LIBS "LIBOS/libos-psyscall.text.unix.txt",
+    LIBS "LIBPL/libpl-UCLASCAL.TEXT.unix.txt",
     NULL
 };
 
@@ -511,7 +510,7 @@ static const char *const SYS1LIB_SEGMENT_MAP[] = {
     "WMwarm", "WMcold",
     "SMlwop1", "OPEN1LW", "SUlwop1", "OPEN1LW",
     /* Not in the 3.1 script; from where the 3.0 linkmap has the routines. */
-    "INTRCold", "INcold",
+    "INTRCold", "INcold", "UTMain", "UT", "UTWrite", "UT", "UTInit", "OPENSEG1",
     NULL
 };
 
@@ -526,7 +525,7 @@ static const target_seg_t SYS1LIB_SEGMENTS[] = {
 };
 
 static const target_unit_t SYS1LIB_UNITS[] = {
-    {"INTERNAT", 19, 1}, {"FILERCOM", 75, 2},
+    {"UUNIVERS", 32, 1}, {"INTERNAT", 19, 1}, {"FILERCOM", 75, 2},
     {"FIELDEDI", 71, 1}, {"FLDUT", 14, 1}, {"FEDEC", 8, 1},
     {"DBENV", 63, 1}, {"SCRAP", 73, 2}, {"UNITFILE", 25, 2},
     {"UNITFIGA", 45, 2}, {"UNITFF", 23, 2}, {"UNITCS", 24, 2},
@@ -547,10 +546,6 @@ static const char *const SYS1LIB_ASM_RENAMES[] = { "MQVE", "MOVE", NULL };
 
 static const char *const SYS1LIB_LIBRARIES[] = { "IOSPASLIB", NULL };
 
-/* Segments that are still Apple's (docs/SUBSTITUTION.md): UT and part of
- * OPENSEG1 are UUNIVTEXT's code, which is not compiled yet. */
-static const char *const SYS1LIB_APPLE_SEGMENTS[] = { "OPENSEG1", "UT", NULL };
-
 static const compile_target_t TARGET_SYS1LIB = {
     .name = "SYS1LIB",
     .out_path = "Sys1Lib.Obj",
@@ -565,8 +560,6 @@ static const compile_target_t TARGET_SYS1LIB = {
     .segment_map = SYS1LIB_SEGMENT_MAP,
     .link_libraries = SYS1LIB_LIBRARIES,
     .asm_renames = SYS1LIB_ASM_RENAMES,
-    .apple_segments = SYS1LIB_APPLE_SEGMENTS,
-    .apple_linkmap = "LISA_OS/Linkmaps and Misc. 3.0/linkmap-sys1lib.TEXT.unix.txt",
 };
 
 /* ---- system.shell: the Environments window (APPS/APEW) ----
@@ -610,7 +603,6 @@ static const char *const SHELL_SOURCES[] = {
 
 static const char *const SHELL_SEGMENTS[] = { "", "graf", NULL };
 
-/* SYS1LIB through Apple's entry table: ours is built later and keeps every address. */
 static const char *const SHELL_LIBRARIES[] = { "SYS1LIB", "IOSPASLIB", NULL };
 
 static const compile_target_t TARGET_SHELL = {
@@ -624,10 +616,8 @@ static const compile_target_t TARGET_SHELL = {
     .link_libraries = SHELL_LIBRARIES,
 };
 
-/* Registry, in build order: a library that is wholly ours comes before
- * the programs linked against it; SYS1LIB, partly ours, comes last (its
- * users link against Apple's entry table). docs/SUBSTITUTION.md lists
- * what is still to come. */
+/* Registry, in build order: a library comes before the programs linked
+ * against it. docs/SUBSTITUTION.md lists what is still to come. */
 static const compile_target_t *const ALL_TARGETS[] = {
     &TARGET_CD_PROFILE,
     &TARGET_CD_CONSOLE,
@@ -645,8 +635,8 @@ static const compile_target_t *const ALL_TARGETS[] = {
     &TARGET_SYSTEM_OS,
     &TARGET_IOSPASLIB,
     &TARGET_LLD,
-    &TARGET_SHELL,
     &TARGET_SYS1LIB,
+    &TARGET_SHELL,
     NULL
 };
 

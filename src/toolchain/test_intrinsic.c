@@ -291,6 +291,14 @@ static void test_source_text_helpers(void) {
     free(cut);
     CHECK(tc_excerpt_text(text, "; File: TWO", "; File: NONE", NULL, NULL, NULL) == NULL, "a missing end marker fails");
     CHECK(tc_excerpt_text(text, "; File: NONE", "; File: TWO", NULL, NULL, NULL) == NULL, "a missing start marker fails");
+
+    /* A UNIT header that runs over several lines (UUniversalText's): the text starts after its semicolon. */
+    uint32_t len = 0;
+    uint8_t *itext = pascal_interface_text("UNIT {$IFC x}\n     one\n     {$ELSEC}\n     two\n     {$ENDC};\n"
+                                           "{$SETC y := TRUE}\nINTERFACE\nconst k = 1;\nIMPLEMENTATION\nend.\n", &len);
+    CHECK(itext && strcmp((const char *)itext, "{$SETC y := TRUE}\rINTERFACE\rconst k = 1;\rIMPLEMENTATION\r") == 0,
+          "interface text after a header of several lines: %s", itext ? (const char *)itext : "(null)");
+    free(itext);
 }
 
 /* A library with a segment that is still Apple's: ONE is ours, TWO is not.
@@ -364,6 +372,59 @@ static void test_library_with_apple_segments(void) {
             }
         } else {
             CHECK(!linked, "a call to a routine Apple's link map does not name must fail the link");
+        }
+        linker_free(lk);
+    }
+    free(lk);
+}
+
+/* Methods: Apple's link map has several routines of one name in a segment
+ * (UT's three FREEs). Ours, named Name.Class.0.unit, and Apple's are
+ * paired in address order; a different number of them is an error. */
+static void test_apple_segment_same_named_routines(void) {
+    static const uint8_t one[] = {
+        0x4E, 0xBA, 0, 0,       /* 0: FIRST: JSR Free.TB.0.1 */
+        0x4E, 0xBA, 0, 0,       /* 4: JSR Free.TA.0.1 */
+        0x4E, 0xBA, 0, 0,       /* 8: JSR Other.TA.0.1 */
+        0x4E, 0x75,
+    };
+    static const uint8_t two[] = { 0x4E, 0x75, 0x4E, 0x75, 0x4E, 0x75, 0x4E, 0x75 };
+    static const link_lib_seg_t segs[] = { {"ONE", 20}, {"TWO", 21}, {NULL, 0} };
+    static const char *const apple[] = { "TWO", NULL };
+    static const link_extern_t located[] = {
+        {"TWO", "FREE", 0x2A0300, false},       /* the map's order is not the address order */
+        {"TWO", "FREE", 0x2A0100, false},
+        {"TWO", "OTHER", 0x2A0200, false},
+        {"TWO", "ENTRY2", 0x2A0010, true},
+        {"ONE", "FIRST", 0x280008, true},
+        {"TWO", "FREE", 0x2A0500, false},       /* a third FREE: only in the second pass */
+    };
+    const char *d1[] = {"FIRST"}, *d2[] = {"ENTRY2", "Free.TA.0.1", "Other.TA.0.1", "Free.TB.0.1"};
+    const char *r1[] = {"Free.TB.0.1", "Free.TA.0.1", "Other.TA.0.1"};
+    const uint32_t at0[] = {0}, at1[] = {2, 6, 10}, at2[] = {0, 2, 4, 6};
+    linker_t *lk = calloc(1, sizeof(linker_t));
+    for (int pass = 0; pass < 2; pass++) {
+        linker_init(lk);
+        lk->intrinsic_lib = true;
+        lk->lib_segments = segs;
+        lk->external_segments = apple;
+        lk->externals = located;
+        lk->num_externals = pass == 0 ? 5 : 6;
+        add_module(lk, "m1", one, sizeof(one), "ONE", d1, at0, 1, r1, at1, 3);
+        add_module(lk, "m2", two, sizeof(two), "TWO", d2, at2, 4, NULL, NULL, 0);
+        linker_export_symbol(lk, "FIRST", false);
+        linker_export_symbol(lk, "ENTRY2", false);
+        bool linked = linker_link(lk);
+        if (pass == 0) {
+            CHECK(linked, "two routines of one name in Apple's segment link (%d errors)", lk->num_errors);
+            if (linked) {
+                const uint8_t *code = lk->out_segs[0].code;
+                CHECK(be32(code + 4) == 0xA02A0300, "our second Free: %08X, want Apple's second, IUJSR $2A0300", be32(code + 4));
+                CHECK(be32(code + 8) == 0xA02A0100, "our first Free: %08X, want Apple's first, IUJSR $2A0100", be32(code + 8));
+                CHECK(be32(code + 12) == 0xA02A0200, "Other, named once: %08X, want IUJSR $2A0200", be32(code + 12));
+            }
+        } else {
+            CHECK(!linked, "three FREEs in Apple's map against two of ours must fail the link");
         }
         linker_free(lk);
     }
@@ -484,6 +545,7 @@ int main(void) {
     test_library_link();
     test_library_link_errors();
     test_library_with_apple_segments();
+    test_apple_segment_same_named_routines();
     if (failures) { printf("test_intrinsic: %d FAILED\n", failures); return 1; }
     printf("test_intrinsic: all passed\n");
     return 0;

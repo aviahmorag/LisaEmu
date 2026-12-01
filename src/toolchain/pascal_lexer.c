@@ -294,7 +294,7 @@ static bool lexer_is_active(lexer_t *lex) {
     return true;
 }
 
-static bool lexer_lookup_symbol(lexer_t *lex, const char *name) {
+static int lexer_lookup_symbol(lexer_t *lex, const char *name) {
     for (int i = 0; i < lex->num_symbols; i++) {
         if (str_eq_upper(lex->symbols[i].name, name))
             return lex->symbols[i].value;
@@ -302,10 +302,10 @@ static bool lexer_lookup_symbol(lexer_t *lex, const char *name) {
     if (lex->strict_symbols && !lex->undefined_symbol[0] &&
         !str_eq_upper(name, "TRUE") && !str_eq_upper(name, "FALSE"))
         snprintf(lex->undefined_symbol, sizeof(lex->undefined_symbol), "%s", name);
-    return false; /* Unknown symbols default to FALSE (release build) */
+    return 0; /* Unknown symbols default to FALSE (release build) */
 }
 
-static void lexer_set_symbol(lexer_t *lex, const char *name, bool value) {
+static void lexer_set_symbol(lexer_t *lex, const char *name, int value) {
     for (int i = 0; i < lex->num_symbols; i++) {
         if (str_eq_upper(lex->symbols[i].name, name)) {
             lex->symbols[i].value = value;
@@ -319,13 +319,94 @@ static void lexer_set_symbol(lexer_t *lex, const char *name, bool value) {
     }
 }
 
-void lexer_define_symbol(lexer_t *lex, const char *name, bool value) {
+void lexer_define_symbol(lexer_t *lex, const char *name, int value) {
     lexer_set_symbol(lex, name, value);
+}
+
+/* Compile-time expressions ($SETC, $IFC): TRUE, FALSE, integers, symbols,
+ * NOT, comparisons, AND, OR, parentheses. TRUE is 1. A comparison binds
+ * tighter than AND/OR: the sources write `LibraryVersion <= 20 AND FALSE`
+ * and mean the comparison first. */
+static void ct_skip(const char **p) {
+    while (**p == ' ' || **p == '\t') (*p)++;
+}
+
+static bool ct_word(const char **p, const char *word) {
+    ct_skip(p);
+    size_t n = strlen(word);
+    for (size_t i = 0; i < n; i++)
+        if (toupper((unsigned char)(*p)[i]) != word[i]) return false;
+    if (isalnum((unsigned char)(*p)[n]) || (*p)[n] == '_') return false;
+    *p += n;
+    return true;
+}
+
+static int ct_or(lexer_t *lex, const char **p);
+
+static int ct_primary(lexer_t *lex, const char **p) {
+    ct_skip(p);
+    if (**p == '(') {
+        (*p)++;
+        int v = ct_or(lex, p);
+        ct_skip(p);
+        if (**p == ')') (*p)++;
+        return v;
+    }
+    if (ct_word(p, "NOT")) return !ct_primary(lex, p);
+    if (isdigit((unsigned char)**p)) {
+        int v = 0;
+        while (isdigit((unsigned char)**p)) v = v * 10 + (*(*p)++ - '0');
+        return v;
+    }
+    char name[64];
+    int n = 0;
+    while ((isalnum((unsigned char)**p) || **p == '_' || **p == '%') && n < 63) name[n++] = *(*p)++;
+    name[n] = '\0';
+    if (n == 0) {
+        /* Nothing an operand can start with: report it like an undefined symbol. */
+        if (lex->strict_symbols && !lex->undefined_symbol[0])
+            snprintf(lex->undefined_symbol, sizeof(lex->undefined_symbol), "(malformed expression)");
+        if (**p && **p != '}' && **p != '*') (*p)++;
+        return 0;
+    }
+    if (str_eq_upper(name, "TRUE")) return 1;
+    if (str_eq_upper(name, "FALSE")) return 0;
+    return lexer_lookup_symbol(lex, name);
+}
+
+static int ct_relation(lexer_t *lex, const char **p) {
+    int v = ct_primary(lex, p);
+    ct_skip(p);
+    const char *q = *p;
+    if (q[0] == '<' && q[1] == '=') { *p += 2; return v <= ct_primary(lex, p); }
+    if (q[0] == '>' && q[1] == '=') { *p += 2; return v >= ct_primary(lex, p); }
+    if (q[0] == '<' && q[1] == '>') { *p += 2; return v != ct_primary(lex, p); }
+    if (q[0] == '<') { *p += 1; return v < ct_primary(lex, p); }
+    if (q[0] == '>') { *p += 1; return v > ct_primary(lex, p); }
+    if (q[0] == '=') { *p += 1; return v == ct_primary(lex, p); }
+    return v;
+}
+
+static int ct_and(lexer_t *lex, const char **p) {
+    int v = ct_relation(lex, p);
+    while (ct_word(p, "AND")) {
+        int r = ct_relation(lex, p);
+        v = v && r;
+    }
+    return v;
+}
+
+static int ct_or(lexer_t *lex, const char **p) {
+    int v = ct_and(lex, p);
+    while (ct_word(p, "OR")) {
+        int r = ct_and(lex, p);
+        v = v || r;
+    }
+    return v;
 }
 
 /* Parse a $SETC directive: $SETC name := value */
 static void lexer_handle_setc(lexer_t *lex, const char *directive) {
-    /* directive looks like: "$SETC name := value" or "$SETC name:=value" */
     const char *p = directive + 5; /* skip "$SETC" */
     while (*p == ' ') p++;
 
@@ -339,114 +420,13 @@ static void lexer_handle_setc(lexer_t *lex, const char *directive) {
     /* Skip := */
     while (*p == ' ' || *p == ':' || *p == '=') p++;
 
-    /* Parse value expression: TRUE, FALSE, symbol, or boolean expression
-     * Supports: value AND value, value OR value, NOT value */
-    bool value = false;
-    bool first = true;
-    int pending_op = 0; /* 0=none, 1=AND, 2=OR */
-
-    while (*p && *p != '}' && *p != '*') {
-        while (*p == ' ') p++;
-        if (!*p || *p == '}' || *p == '*') break;
-
-        /* Check for NOT */
-        bool negate = false;
-        if ((p[0] == 'N' || p[0] == 'n') &&
-            (p[1] == 'O' || p[1] == 'o') &&
-            (p[2] == 'T' || p[2] == 't') &&
-            (p[3] == ' ' || p[3] == '\t')) {
-            negate = true;
-            p += 3;
-            while (*p == ' ') p++;
-        }
-
-        /* Parse operand */
-        char val_str[64];
-        int vi = 0;
-        while (*p && *p != ' ' && *p != '}' && *p != '*' && vi < 63) {
-            val_str[vi++] = *p++;
-        }
-        val_str[vi] = '\0';
-        if (vi == 0) break;
-
-        /* Check for AND/OR operators (they're operands, not values) */
-        if (str_eq_upper(val_str, "AND")) { pending_op = 1; continue; }
-        if (str_eq_upper(val_str, "OR"))  { pending_op = 2; continue; }
-
-        bool operand;
-        if (str_eq_upper(val_str, "TRUE")) operand = true;
-        else if (str_eq_upper(val_str, "FALSE")) operand = false;
-        else operand = lexer_lookup_symbol(lex, val_str);
-
-        if (negate) operand = !operand;
-
-        if (first) {
-            value = operand;
-            first = false;
-        } else {
-            if (pending_op == 1) value = value && operand;
-            else if (pending_op == 2) value = value || operand;
-            else value = operand;
-        }
-        pending_op = 0;
-    }
-
-    lexer_set_symbol(lex, name, value);
+    lexer_set_symbol(lex, name, ct_or(lex, &p));
 }
 
-/* Parse a $IFC directive: $IFC name [or name] [and name] */
+/* Parse a $IFC directive: $IFC expression */
 static bool lexer_eval_ifc(lexer_t *lex, const char *directive) {
     const char *p = directive + 4; /* skip "$IFC" */
-    while (*p == ' ') p++;
-
-    /* Parse first operand */
-    char name[64];
-    int ni = 0;
-    while (*p && *p != ' ' && *p != '}' && *p != '*' && ni < 63) {
-        name[ni++] = *p++;
-    }
-    name[ni] = '\0';
-
-    bool result;
-    if (str_eq_upper(name, "TRUE")) result = true;
-    else if (str_eq_upper(name, "FALSE")) result = false;
-    else if (str_eq_upper(name, "NOT")) {
-        /* $IFC NOT name */
-        while (*p == ' ') p++;
-        ni = 0;
-        while (*p && *p != ' ' && *p != '}' && *p != '*' && ni < 63) {
-            name[ni++] = *p++;
-        }
-        name[ni] = '\0';
-        result = !lexer_lookup_symbol(lex, name);
-    } else {
-        result = lexer_lookup_symbol(lex, name);
-    }
-
-    /* Check for AND/OR operators */
-    while (*p == ' ') p++;
-    while (*p) {
-        char op[8];
-        ni = 0;
-        while (*p && *p != ' ' && ni < 7) { op[ni++] = *p++; }
-        op[ni] = '\0';
-        while (*p == ' ') p++;
-
-        char operand[64];
-        ni = 0;
-        while (*p && *p != ' ' && *p != '}' && *p != '*' && ni < 63) {
-            operand[ni++] = *p++;
-        }
-        operand[ni] = '\0';
-        if (!operand[0]) break;
-
-        bool val = lexer_lookup_symbol(lex, operand);
-        if (str_eq_upper(op, "OR")) result = result || val;
-        else if (str_eq_upper(op, "AND")) result = result && val;
-        while (*p == ' ') p++;
-    }
-
-    return result;
+    return ct_or(lex, &p) != 0;
 }
 
 /* Process a directive — returns true if the directive was handled (conditional compilation) */

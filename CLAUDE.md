@@ -115,16 +115,18 @@ was verified).
 `make disk` does three things:
 
 1. `scripts/build_disk.py libraries`: extracts Apple's libraries our
-   programs are still linked against (today `Sys1Lib.Obj`, which is ours
-   only in part) and their entry tables into `build/apple_libraries/`.
+   programs are still linked against and their entry tables into
+   `build/apple_libraries/` (none today: both libraries our programs use
+   are ours; the step stays for the libraries to come).
 2. `lisaemu --build`: builds every target in
    `src/toolchain/compile_targets.c` into `build/system/<TARGET>/<file>`.
 3. `scripts/build_disk.py image`: writes `build/LisaOS.image`, a copy of
    the reference image (`prebuilt/los_compilation_base.image`, never
-   modified) with our files in place of Apple's, our segments of
-   `Sys1Lib.Obj` put into Apple's file (`lisaobj.merge_library`), our
-   loader in the boot blocks, `Intrinsic.Lib` updated for our libraries,
-   and LisaBug (`system.debug`, `system.debug2`: no source) left out.
+   modified) with our files in place of Apple's, our loader in the boot
+   blocks, `Intrinsic.Lib` updated for our libraries, and LisaBug
+   (`system.debug`, `system.debug2`: no source) left out. A library of
+   ours is refused unless it has every entry point of Apple's at the same
+   address and every unit's data the same size.
 
 The macOS app's Developer > Build from Source runs the same steps.
 
@@ -165,16 +167,20 @@ The macOS app's Developer > Build from Source runs the same steps.
   convention read out of Apple's binaries: `docs/TOOLCHAIN.md`.
 - A target (`compile_target_t`) lists its sources and how it links: single
   segment (drivers, loaders), segmented (`system.os`, `system.shell`), or
-  intrinsic library (`iospaslib.obj`; `Sys1Lib.Obj` segment by segment:
-  `apple_segments` names the ones still Apple's).
+  intrinsic library (`iospaslib.obj`, `Sys1Lib.Obj`; a library can be
+  taken over segment by segment: `apple_segments` names the ones still
+  Apple's, and `build_disk.py` merges ours into Apple's file).
+- Clascal (Apple's object-oriented Pascal: UUniversalText in Sys1Lib,
+  TTerminal in IOSPASLIB) is compiled for classes used inside the unit
+  that declares them; conventions in `docs/TOOLCHAIN.md`.
 - Every Apple-built file calls a library by the absolute address of a
   jump-table slot, so a library of ours must keep each entry's address
   (`build_disk.py` checks it).
 - Limits: a code segment is at most 32,759 bytes (the largest are
   GRAFSEG at 28,280, which is assembly, and Sys1Lib's OTHRWORK at 27,966;
-  IOSPASLIB's PASIOLIB is at 25,376); the boot loader must fit 29 boot
+  IOSPASLIB's PASIOLIB is at 25,584); the boot loader must fit 29 boot
   blocks (14,848 bytes) and is at 12,772. Our Pascal code is 1.2 to 1.7
-  times Apple's size (the kernel 1.33, Sys1Lib 1.22 overall).
+  times Apple's size (the kernel 1.33, Sys1Lib 1.30 overall).
 - Every procedure body goes through a peephole pass (`peep68k.c`: short
   branches, operands straight from memory, dead loads) and IF/WHILE/REPEAT
   conditions are compiled as branches. Nested procedures are placed by
@@ -195,31 +201,29 @@ The macOS app's Developer > Build from Source runs the same steps.
 - **Ours and running:** the boot loader in the boot blocks, `system.os`,
   `system.lld`, the drivers the boot loads (`system.cd_Profile`,
   `_Console`, `_Sony`), the Pascal runtime library `iospaslib.obj`,
-  `system.shell` (the Environments window), and 16 segments of
-  `Sys1Lib.Obj` (QuickDraw, storage, fonts, windows, alerts, scroll bars,
-  the field editor's working set).
-  `build/LisaOS.image` boots to the same desktop as Apple's disk, with our
-  code in memory.
+  `system.shell` (the Environments window), and `Sys1Lib.Obj` (QuickDraw,
+  storage, fonts, windows, alerts, scroll bars, the field editor), which
+  the toolchain writes whole: 17 of its 23 segments are loaded by the
+  boot. `build/LisaOS.image` boots to the same desktop as Apple's disk,
+  with our code in memory.
 - **Ours, never run:** the other seven `system.cd_*` drivers,
-  `system.bt_Sony`, `system.bt_Priam Disk`, IOSPASLIB's third segment, and
-  5 segments of `Sys1Lib.Obj` the boot does not load (`NEVER`, `MOVERS`,
-  `FEcold`, `FEcutCop`, `SBcold`).
-- **Still Apple's:** 2 segments of `Sys1Lib.Obj` (`UT`, `OPENSEG1`:
-  UUNIVTEXT's Clascal is not compiled) and 368 files, among them
-  `Sys2Lib.Obj`, the print system, the Desktop Manager, applications,
-  fonts.
+  `system.bt_Sony`, `system.bt_Priam Disk`, IOSPASLIB's third segment
+  (UCLASCAL's class initialization), 6 segments of `Sys1Lib.Obj` the boot
+  does not load (`UT`, `NEVER`, `MOVERS`, `FEcold`, `FEcutCop`, `SBcold`)
+  and UUniversalText's class initialization in `OPENSEG1`. No Clascal
+  code of ours has run in the emulated system; it runs in `make test`.
+- **Still Apple's:** 368 files, among them `Sys2Lib.Obj`, the print
+  system, the Desktop Manager, applications, fonts.
 - The legacy from-source boot (HLE layer, legacy compiler ABI, generated
   disk image) was retired on 2026-12-01; git history has it.
 
-**Next (toolchain):** finish `Sys1Lib.Obj`: the rest of Clascal
-(subclasses, OVERRIDE and DEFAULT methods, creation blocks, fields of
-SELF) so UUNIVTEXT compiles (`UT`, `OPENSEG1`), then let the toolchain
-write the file whole. Code size, if a later library needs it: WITH and
-VAR pointers and the unit data pointer in address registers, as Apple's
-compiler keeps them. Then
-`Sys2Lib.Obj`, `PRLib.Obj`, `System.Print`, `shell.Office System`
-(APPS/APDM), fonts and data files, and building the disk from scratch
-instead of from a copy. No source exists for LisaBug or for the trap
+**Next (toolchain):** `Sys2Lib.Obj`, `PRLib.Obj`, `System.Print`,
+`shell.Office System` (APPS/APDM), fonts and data files, and building the
+disk from scratch instead of from a copy. Run Clascal for real: something
+that initializes UClascal and calls UUniversalText (the Toolkit libraries,
+or a test program on the disk). Code size, if a later library needs it:
+WITH and VAR pointers and the unit data pointer in address registers, as
+Apple's compiler keeps them. No source exists for LisaBug or for the trap
 handler inside `Intrinsic.Lib`.
 
 **Next (emulator and app):** exercise the desktop (dismiss the alert,
