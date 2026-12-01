@@ -265,6 +265,245 @@ static void test_legacy_cpu_has_no_group0(void) {
     CHECK(cpu.pc == CODE + 6 && !(cpu.sr & SR_SUPERVISOR), "legacy mode must not raise bus errors");
 }
 
+/* ---- Instruction semantics: one regression per bug the single-step suite
+ * (make test-m68k-suite) found. These run in both CPU modes. ---- */
+
+#define FLAGS (SR_EXTEND | SR_NEGATIVE | SR_ZERO | SR_OVERFLOW | SR_CARRY)
+
+static const char *mode_name;
+
+/* Supervisor at CODE with SR=$2700 plus the given condition codes. */
+static void begin(bool faithful, uint16_t ccr, const uint16_t *code, int words) {
+    start(false, code, words);
+    g_faithful_hw = faithful;
+    mode_name = faithful ? "faithful" : "legacy";
+    cpu.sr = (uint16_t)(0x2700 | ccr);
+}
+
+#define RUN1(ccr, ...) do { \
+    static const uint16_t code_[] = { __VA_ARGS__ }; \
+    begin(faithful, (ccr), code_, (int)(sizeof(code_) / sizeof(code_[0]))); \
+} while (0)
+
+#define EXPECT(cond, what) CHECK(cond, "%s (%s; SR=$%04X D0=$%08X)", what, mode_name, cpu.sr, cpu.d[0])
+
+static void test_byte_logic_to_memory(bool faithful) {
+    RUN1(FLAGS, 0xC910);  /* AND.B D4,(A0): shares its opmode with ABCD */
+    cpu.a[0] = 0x3000; cpu.d[4] = 0x1234560F; ram[0x3000] = 0xF3;
+    step();
+    EXPECT(ram[0x3000] == 0x03 && cpu.a[0] == 0x3000 && cpu.d[4] == 0x1234560F, "AND.B Dn,(An) must AND into memory");
+    EXPECT((cpu.sr & FLAGS) == SR_EXTEND, "AND.B Dn,(An) flags");
+
+    RUN1(0, 0x8D2C, 0x0010);  /* OR.B D6,$10(A4): shares its opmode with SBCD */
+    cpu.a[4] = 0x3000; cpu.d[6] = 0x81; ram[0x3010] = 0x02;
+    step();
+    EXPECT(ram[0x3010] == 0x83 && cpu.pc == CODE + 4, "OR.B Dn,d16(An) must OR into memory");
+    EXPECT((cpu.sr & FLAGS) == SR_NEGATIVE, "OR.B Dn,d16(An) flags");
+}
+
+static void test_tas(bool faithful) {
+    RUN1(FLAGS, 0x4AD0);  /* TAS (A0) */
+    cpu.a[0] = 0x3000; ram[0x3000] = 0x35;
+    step();
+    EXPECT(ram[0x3000] == 0xB5, "TAS must set bit 7 of the operand");
+    EXPECT((cpu.sr & FLAGS) == SR_EXTEND, "TAS flags come from the old value");
+
+    RUN1(0, 0x4AC0);  /* TAS D0 */
+    step();
+    EXPECT(cpu.d[0] == 0x80 && (cpu.sr & FLAGS) == SR_ZERO, "TAS D0 of zero");
+
+    RUN1(0, 0x4AFC);  /* ILLEGAL */
+    poke32(VEC_ILLEGAL_INST * 4, 0x600);
+    step();
+    EXPECT(cpu.pc == 0x600 && peek32(SUPER_SP - 4) == CODE, "$4AFC must take the illegal-instruction vector");
+}
+
+static void test_addx_subx_negx(bool faithful) {
+    RUN1(SR_ZERO, 0xD101);  /* ADDX.B D1,D0 */
+    cpu.d[0] = 0x0000FF10; cpu.d[1] = 0x0000FF20;
+    step();
+    EXPECT(cpu.d[0] == 0x0000FF30, "ADDX.B result");
+    EXPECT((cpu.sr & FLAGS) == 0, "ADDX.B must ignore the registers' upper bytes and clear Z on a nonzero result");
+
+    RUN1(0, 0xD181);  /* ADDX.L D1,D0 */
+    step();
+    EXPECT(cpu.d[0] == 0 && (cpu.sr & FLAGS) == 0, "ADDX must leave Z clear on a zero result");
+
+    RUN1(SR_ZERO | SR_EXTEND, 0xD141);  /* ADDX.W D1,D0 */
+    cpu.d[0] = 0xFFFF; cpu.d[1] = 0;
+    step();
+    EXPECT((cpu.d[0] & 0xFFFF) == 0 && (cpu.sr & FLAGS) == (SR_ZERO | SR_EXTEND | SR_CARRY), "ADDX.W carry out with Z kept");
+
+    RUN1(0, 0xD30F);  /* ADDX.B -(A7),-(A1) */
+    cpu.a[1] = 0x3001; ram[0x3000] = 0x01; ram[SUPER_SP - 2] = 0x02;
+    step();
+    EXPECT(cpu.a[1] == 0x3000 && cpu.a[7] == SUPER_SP - 2 && ram[0x3000] == 0x03,
+           "ADDX.B -(A7),-(A1): only A7 steps by 2");
+
+    RUN1(0, 0x9B85);  /* SUBX.L D5,D5 */
+    cpu.d[5] = 0x12345678;
+    step();
+    EXPECT(cpu.d[5] == 0 && (cpu.sr & FLAGS) == 0, "SUBX must leave Z clear on a zero result");
+
+    RUN1(SR_EXTEND | SR_ZERO, 0x9B85);
+    cpu.d[5] = 0x12345678;
+    step();
+    EXPECT(cpu.d[5] == 0xFFFFFFFF && (cpu.sr & FLAGS) == (SR_EXTEND | SR_NEGATIVE | SR_CARRY), "SUBX.L borrow");
+
+    RUN1(SR_EXTEND | SR_ZERO, 0x9101);  /* SUBX.B D1,D0 */
+    cpu.d[0] = 0x00; cpu.d[1] = 0xFF;
+    step();
+    EXPECT((cpu.d[0] & 0xFF) == 0 && (cpu.sr & FLAGS) == (SR_EXTEND | SR_ZERO | SR_CARRY), "SUBX.B of $FF plus X borrows");
+
+    RUN1(SR_EXTEND | SR_ZERO, 0x4000);  /* NEGX.B D0 */
+    cpu.d[0] = 0xFF;
+    step();
+    EXPECT((cpu.d[0] & 0xFF) == 0 && (cpu.sr & FLAGS) == (SR_EXTEND | SR_ZERO | SR_CARRY), "NEGX.B of $FF plus X borrows");
+
+    RUN1(0, 0x4000);
+    step();
+    EXPECT(cpu.d[0] == 0 && (cpu.sr & FLAGS) == 0, "NEGX must leave Z clear on a zero result");
+}
+
+static void test_cmpm_a7(bool faithful) {
+    RUN1(0, 0xB30F);  /* CMPM.B (A7)+,(A1)+ */
+    cpu.a[1] = 0x3000;
+    step();
+    EXPECT(cpu.a[1] == 0x3001 && cpu.a[7] == SUPER_SP + 2, "CMPM.B (A7)+,(A1)+: only A7 steps by 2");
+}
+
+static void test_sr_unimplemented_bits(bool faithful) {
+    RUN1(0, 0x44FC, 0xFFFF);  /* MOVE #$FFFF,CCR */
+    step();
+    EXPECT(cpu.sr == 0x271F, "MOVE to CCR must not set unimplemented bits");
+
+    RUN1(0, 0x007C, 0x58E0);  /* ORI #$58E0,SR */
+    step();
+    EXPECT(cpu.sr == 0x2700, "ORI to SR must not set unimplemented bits");
+
+    RUN1(0, 0x0A7C, 0x58E0);  /* EORI #$58E0,SR */
+    step();
+    EXPECT(cpu.sr == 0x2700, "EORI to SR must not set unimplemented bits");
+
+    RUN1(0, 0x46FC, 0x7FFF);  /* MOVE #$7FFF,SR */
+    step();
+    EXPECT(cpu.sr == 0x271F, "MOVE to SR must not set unimplemented bits");
+
+    RUN1(0, 0x4E73);  /* RTE */
+    cpu.a[7] = SUPER_SP - 6;
+    poke16(SUPER_SP - 6, 0x7FFF);
+    poke32(SUPER_SP - 4, 0x3000);
+    step();
+    EXPECT(cpu.sr == 0x271F && cpu.pc == 0x3000, "RTE must not restore unimplemented SR bits");
+
+    RUN1(0, 0x4E77);  /* RTR */
+    cpu.a[7] = SUPER_SP - 6;
+    poke16(SUPER_SP - 6, 0xFFFF);
+    poke32(SUPER_SP - 4, 0x3000);
+    step();
+    EXPECT(cpu.sr == 0x271F && cpu.pc == 0x3000, "RTR restores only the five condition codes");
+}
+
+static void test_link_a7(bool faithful) {
+    RUN1(0, 0x4E57, 0xFFF8);  /* LINK A7,#-8 */
+    step();
+    EXPECT(peek32(SUPER_SP - 4) == SUPER_SP - 4 && cpu.a[7] == SUPER_SP - 12, "LINK A7 stacks the decremented A7");
+}
+
+static void test_movem_predec_base_in_list(bool faithful) {
+    RUN1(0, 0x48E0, 0x0080);  /* MOVEM.L A0,-(A0) */
+    cpu.a[0] = 0x3008;
+    step();
+    EXPECT(peek32(0x3004) == 0x3008 && cpu.a[0] == 0x3004, "MOVEM.L A0,-(A0) stores the initial A0");
+}
+
+static void test_roxl_zero_count(bool faithful) {
+    RUN1(SR_EXTEND, 0xE370);  /* ROXL.W D1,D0 with D1=0 */
+    cpu.d[0] = 0x1234;
+    step();
+    EXPECT(cpu.d[0] == 0x1234 && (cpu.sr & FLAGS) == (SR_EXTEND | SR_CARRY), "ROXL by zero copies X into C");
+
+    RUN1(SR_CARRY, 0xE360);  /* ASL.W D1,D0 with D1=0 */
+    cpu.d[0] = 0x1234;
+    step();
+    EXPECT((cpu.sr & FLAGS) == 0, "ASL by zero clears C");
+}
+
+static void test_chk_flags(bool faithful) {
+    RUN1(FLAGS, 0x4181);  /* CHK D1,D0 */
+    cpu.d[0] = 5; cpu.d[1] = 10;
+    step();
+    EXPECT(cpu.pc == CODE + 2 && (cpu.sr & FLAGS) == (SR_EXTEND | SR_NEGATIVE), "CHK in bounds clears Z, V and C");
+
+    RUN1(SR_ZERO | SR_OVERFLOW | SR_CARRY, 0x4181);
+    cpu.d[0] = 0xFFFF; cpu.d[1] = 10;
+    poke32(VEC_CHK * 4, 0x680);
+    step();
+    EXPECT(cpu.pc == 0x680 && peek16(SUPER_SP - 6) == (0x2700 | SR_NEGATIVE) && peek32(SUPER_SP - 4) == CODE + 2,
+           "CHK below zero traps with only N set");
+
+    RUN1(FLAGS, 0x4181);
+    cpu.d[0] = 11; cpu.d[1] = 10;
+    poke32(VEC_CHK * 4, 0x680);
+    step();
+    EXPECT(cpu.pc == 0x680 && peek16(SUPER_SP - 6) == (0x2700 | SR_EXTEND), "CHK above the bound traps with N clear");
+}
+
+static void test_bcd(bool faithful) {
+    RUN1(SR_ZERO, 0xC101);  /* ABCD D1,D0 */
+    cpu.d[0] = 0x19; cpu.d[1] = 0x28;
+    step();
+    EXPECT(cpu.d[0] == 0x47 && (cpu.sr & FLAGS) == 0, "ABCD 19+28");
+
+    RUN1(SR_ZERO, 0xC101);
+    cpu.d[0] = 0x99; cpu.d[1] = 0x01;
+    step();
+    EXPECT(cpu.d[0] == 0x00 && (cpu.sr & FLAGS) == (SR_ZERO | SR_EXTEND | SR_CARRY), "ABCD 99+01 carries, Z kept");
+
+    RUN1(0, 0xC101);
+    cpu.d[0] = 0x49; cpu.d[1] = 0x50;
+    step();
+    EXPECT(cpu.d[0] == 0x99 && (cpu.sr & FLAGS) == SR_NEGATIVE, "ABCD sets N from the result");
+
+    RUN1(SR_EXTEND, 0x8101);  /* SBCD D1,D0 */
+    cpu.d[0] = 0x10; cpu.d[1] = 0x01;
+    step();
+    EXPECT(cpu.d[0] == 0x08 && (cpu.sr & FLAGS) == 0, "SBCD 10-01-X");
+
+    RUN1(0, 0x8101);
+    cpu.d[0] = 0x00; cpu.d[1] = 0x01;
+    step();
+    EXPECT(cpu.d[0] == 0x99 && (cpu.sr & FLAGS) == (SR_EXTEND | SR_NEGATIVE | SR_CARRY), "SBCD 00-01 borrows");
+
+    RUN1(0, 0x4800);  /* NBCD D0 */
+    cpu.d[0] = 0x01;
+    step();
+    EXPECT(cpu.d[0] == 0x99 && (cpu.sr & FLAGS) == (SR_EXTEND | SR_NEGATIVE | SR_CARRY), "NBCD 01");
+}
+
+static void test_divide_by_zero_flags(bool faithful) {
+    RUN1(FLAGS, 0x80C1);  /* DIVU D1,D0 */
+    cpu.d[0] = 100;
+    poke32(VEC_ZERO_DIVIDE * 4, 0x6C0);
+    step();
+    EXPECT(cpu.pc == 0x6C0 && peek32(SUPER_SP - 4) == CODE + 2, "DIVU by zero traps past the instruction");
+    EXPECT(peek16(SUPER_SP - 6) == (0x2700 | SR_EXTEND), "divide by zero clears N, Z, V and C");
+}
+
+static void test_instruction_semantics(bool faithful) {
+    test_byte_logic_to_memory(faithful);
+    test_tas(faithful);
+    test_addx_subx_negx(faithful);
+    test_cmpm_a7(faithful);
+    test_sr_unimplemented_bits(faithful);
+    test_link_a7(faithful);
+    test_movem_predec_base_in_list(faithful);
+    test_roxl_zero_count(faithful);
+    test_chk_flags(faithful);
+    test_bcd(faithful);
+    test_divide_by_zero_flags(faithful);
+}
+
 int main(void) {
     /* m68k.c traces every exception on both streams; keep test output readable. */
     out = fdopen(dup(STDOUT_FILENO), "w");
@@ -283,10 +522,12 @@ int main(void) {
     test_address_error();
     test_double_fault_halts();
     test_legacy_cpu_has_no_group0();
+    test_instruction_semantics(true);
+    test_instruction_semantics(false);
     if (failures) {
         fprintf(out, "%d FAILED\n", failures);
         return 1;
     }
-    fprintf(out, "CPU fault tests passed\n");
+    fprintf(out, "CPU fault and instruction tests passed\n");
     return 0;
 }

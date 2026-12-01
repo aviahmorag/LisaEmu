@@ -20,6 +20,10 @@ bool g_faithful_hw = false;
 /* Where m68k_execute resumes after a bus cycle aborts the instruction. */
 static jmp_buf g_fault_jmp;
 
+/* The SR bits a 68000 implements; the others always read as zero. */
+#define SR_IMPLEMENTED 0xA71F
+#define CCR_IMPLEMENTED 0x001F
+
 static void raise_group0(m68k_t *cpu, int vector, uint32_t addr, bool write) {
     if (!g_faithful_hw || !cpu->fault_armed) return;
     if (cpu->fault_stacking) {
@@ -884,46 +888,44 @@ static void op_add(m68k_t *cpu) {
         /* ADDX */
         uint32_t src, dst;
         int x = get_flag(cpu, SR_EXTEND) ? 1 : 0;
+        int bits = 8 << size;
+        uint32_t mask = (uint32_t)((1ull << bits) - 1);
+        uint32_t msb = 1u << (bits - 1);
         if (ea_mode == 0) {
             /* Data register */
-            src = cpu->d[ea_reg];
-            dst = cpu->d[reg];
+            src = cpu->d[ea_reg] & mask;
+            dst = cpu->d[reg] & mask;
         } else {
             /* Memory: -(Ay), -(Ax) */
             int inc = (size == SIZE_BYTE) ? 1 : (size == SIZE_WORD) ? 2 : 4;
-            if (size == SIZE_BYTE && ea_reg == 7) inc = 2;
-            if (size == SIZE_BYTE && reg == 7) inc = 2;
-            cpu->a[ea_reg] -= inc;
+            cpu->a[ea_reg] -= (size == SIZE_BYTE && ea_reg == 7) ? 2 : inc;
             src = (size == SIZE_BYTE) ? cpu_read8(cpu, cpu->a[ea_reg]) :
                   (size == SIZE_WORD) ? cpu_read16(cpu, cpu->a[ea_reg]) :
                   cpu_read32(cpu, cpu->a[ea_reg]);
-            cpu->a[reg] -= inc;
+            cpu->a[reg] -= (size == SIZE_BYTE && reg == 7) ? 2 : inc;
             dst = (size == SIZE_BYTE) ? cpu_read8(cpu, cpu->a[reg]) :
                   (size == SIZE_WORD) ? cpu_read16(cpu, cpu->a[reg]) :
                   cpu_read32(cpu, cpu->a[reg]);
         }
 
         uint64_t result = (uint64_t)dst + (uint64_t)src + x;
-        uint32_t r;
+        uint32_t r = (uint32_t)result & mask;
+        bool carry = ((result >> bits) & 1) != 0;
+        set_flag(cpu, SR_NEGATIVE, (r & msb) != 0);
+        if (r != 0) set_flag(cpu, SR_ZERO, false);  /* Z is sticky across multi-precision chains */
+        set_flag(cpu, SR_OVERFLOW, ((src ^ r) & (dst ^ r) & msb) != 0);
+        set_flag(cpu, SR_CARRY, carry);
+        set_flag(cpu, SR_EXTEND, carry);
         switch (size) {
             case SIZE_BYTE:
-                r = result & 0xFF;
-                set_add_flags_8(cpu, src, dst, (uint16_t)result);
-                if (r != 0) set_flag(cpu, SR_ZERO, false);
                 if (ea_mode == 0) cpu->d[reg] = (cpu->d[reg] & 0xFFFFFF00) | r;
                 else cpu_write8(cpu, cpu->a[reg], r);
                 break;
             case SIZE_WORD:
-                r = result & 0xFFFF;
-                set_add_flags_16(cpu, src, dst, (uint32_t)result);
-                if (r != 0) set_flag(cpu, SR_ZERO, false);
                 if (ea_mode == 0) cpu->d[reg] = (cpu->d[reg] & 0xFFFF0000) | r;
                 else cpu_write16(cpu, cpu->a[reg], r);
                 break;
             case SIZE_LONG:
-                r = (uint32_t)result;
-                set_add_flags_32(cpu, src, dst, result);
-                if (r != 0) set_flag(cpu, SR_ZERO, false);
                 if (ea_mode == 0) cpu->d[reg] = r;
                 else cpu_write32(cpu, cpu->a[reg], r);
                 break;
@@ -1006,44 +1008,42 @@ static void op_sub(m68k_t *cpu) {
     if (dir && (ea_mode == 0 || ea_mode == 1)) {
         uint32_t src, dst;
         int x = get_flag(cpu, SR_EXTEND) ? 1 : 0;
+        int bits = 8 << size;
+        uint32_t mask = (uint32_t)((1ull << bits) - 1);
+        uint32_t msb = 1u << (bits - 1);
         if (ea_mode == 0) {
-            src = cpu->d[ea_reg];
-            dst = cpu->d[reg];
+            src = cpu->d[ea_reg] & mask;
+            dst = cpu->d[reg] & mask;
         } else {
             int inc = (size == SIZE_BYTE) ? 1 : (size == SIZE_WORD) ? 2 : 4;
-            if (size == SIZE_BYTE && ea_reg == 7) inc = 2;
-            if (size == SIZE_BYTE && reg == 7) inc = 2;
-            cpu->a[ea_reg] -= inc;
+            cpu->a[ea_reg] -= (size == SIZE_BYTE && ea_reg == 7) ? 2 : inc;
             src = (size == SIZE_BYTE) ? cpu_read8(cpu, cpu->a[ea_reg]) :
                   (size == SIZE_WORD) ? cpu_read16(cpu, cpu->a[ea_reg]) :
                   cpu_read32(cpu, cpu->a[ea_reg]);
-            cpu->a[reg] -= inc;
+            cpu->a[reg] -= (size == SIZE_BYTE && reg == 7) ? 2 : inc;
             dst = (size == SIZE_BYTE) ? cpu_read8(cpu, cpu->a[reg]) :
                   (size == SIZE_WORD) ? cpu_read16(cpu, cpu->a[reg]) :
                   cpu_read32(cpu, cpu->a[reg]);
         }
 
         uint64_t result = (uint64_t)dst - (uint64_t)src - x;
-        uint32_t r;
+        uint32_t r = (uint32_t)result & mask;
+        bool borrow = ((result >> bits) & 1) != 0;
+        set_flag(cpu, SR_NEGATIVE, (r & msb) != 0);
+        if (r != 0) set_flag(cpu, SR_ZERO, false);  /* Z is sticky across multi-precision chains */
+        set_flag(cpu, SR_OVERFLOW, ((src ^ dst) & (r ^ dst) & msb) != 0);
+        set_flag(cpu, SR_CARRY, borrow);
+        set_flag(cpu, SR_EXTEND, borrow);
         switch (size) {
             case SIZE_BYTE:
-                r = result & 0xFF;
-                set_sub_flags_8(cpu, src + x, dst, (uint16_t)(dst - src - x));
-                if (r != 0) set_flag(cpu, SR_ZERO, false);
                 if (ea_mode == 0) cpu->d[reg] = (cpu->d[reg] & 0xFFFFFF00) | r;
                 else cpu_write8(cpu, cpu->a[reg], r);
                 break;
             case SIZE_WORD:
-                r = result & 0xFFFF;
-                set_sub_flags_16(cpu, src + x, dst, (uint32_t)(dst - src - x));
-                if (r != 0) set_flag(cpu, SR_ZERO, false);
                 if (ea_mode == 0) cpu->d[reg] = (cpu->d[reg] & 0xFFFF0000) | r;
                 else cpu_write16(cpu, cpu->a[reg], r);
                 break;
             case SIZE_LONG:
-                r = (uint32_t)result;
-                set_sub_flags_32(cpu, src + x, dst, result);
-                if (r != 0) set_flag(cpu, SR_ZERO, false);
                 if (ea_mode == 0) cpu->d[reg] = r;
                 else cpu_write32(cpu, cpu->a[reg], r);
                 break;
@@ -1133,18 +1133,16 @@ static void op_cmp(m68k_t *cpu) {
     if ((op & 0x0138) == 0x0108) {
         uint32_t src, dst;
         int inc = (size == SIZE_BYTE) ? 1 : (size == SIZE_WORD) ? 2 : 4;
-        if (size == SIZE_BYTE && ea_reg == 7) inc = 2;
-        if (size == SIZE_BYTE && reg == 7) inc = 2;
 
         src = (size == SIZE_BYTE) ? cpu_read8(cpu, cpu->a[ea_reg]) :
               (size == SIZE_WORD) ? cpu_read16(cpu, cpu->a[ea_reg]) :
               cpu_read32(cpu, cpu->a[ea_reg]);
-        cpu->a[ea_reg] += inc;
+        cpu->a[ea_reg] += (size == SIZE_BYTE && ea_reg == 7) ? 2 : inc;
 
         dst = (size == SIZE_BYTE) ? cpu_read8(cpu, cpu->a[reg]) :
               (size == SIZE_WORD) ? cpu_read16(cpu, cpu->a[reg]) :
               cpu_read32(cpu, cpu->a[reg]);
-        cpu->a[reg] += inc;
+        cpu->a[reg] += (size == SIZE_BYTE && reg == 7) ? 2 : inc;
 
         switch (size) {
             case SIZE_BYTE: set_cmp_flags_8(cpu, src, dst); break;
@@ -1405,7 +1403,7 @@ static void op_andi(m68k_t *cpu) {
     /* ANDI to CCR */
     if (op == 0x023C) {
         uint16_t imm = fetch16(cpu);
-        cpu->sr = (cpu->sr & 0xFF00) | ((cpu->sr & 0xFF) & (imm & 0xFF));
+        cpu->sr = (cpu->sr & 0xFF00) | ((cpu->sr & 0xFF) & (imm & CCR_IMPLEMENTED));
         cpu->cycles += 20;
         return;
     }
@@ -1462,7 +1460,7 @@ static void op_ori(m68k_t *cpu) {
     if (op == 0x007C) {
         if (!is_supervisor(cpu)) { privilege_violation(cpu); return; }
         uint16_t imm = fetch16(cpu);
-        uint16_t new_sr = cpu->sr | imm;
+        uint16_t new_sr = (cpu->sr | imm) & SR_IMPLEMENTED;
         if (!(cpu->sr & SR_SUPERVISOR) && (new_sr & SR_SUPERVISOR)) {
             cpu->usp = cpu->a[7];
             cpu->a[7] = cpu->ssp;
@@ -1512,7 +1510,7 @@ static void op_eori(m68k_t *cpu) {
         if (!is_supervisor(cpu)) { privilege_violation(cpu); return; }
         uint16_t imm = fetch16(cpu);
         uint16_t old_sr = cpu->sr;
-        cpu->sr ^= imm;
+        cpu->sr ^= imm & SR_IMPLEMENTED;
         if ((old_sr & SR_SUPERVISOR) && !(cpu->sr & SR_SUPERVISOR)) {
             cpu->ssp = cpu->a[7];
             cpu->a[7] = cpu->usp;
@@ -1698,33 +1696,19 @@ static void op_negx(m68k_t *cpu) {
     ea_result_t ea = calc_ea(cpu, ea_mode, ea_reg, size);
     uint32_t val = read_ea(cpu, &ea, size);
     int x = get_flag(cpu, SR_EXTEND) ? 1 : 0;
+    int bits = 8 << size;
+    uint32_t mask = (uint32_t)((1ull << bits) - 1);
+    uint32_t msb = 1u << (bits - 1);
 
-    switch (size) {
-        case SIZE_BYTE: {
-            uint16_t result = (uint16_t)(0 - (val & 0xFF) - x);
-            uint8_t r = result & 0xFF;
-            set_sub_flags_8(cpu, val + x, 0, result);
-            if (r != 0) set_flag(cpu, SR_ZERO, false);
-            write_ea(cpu, &ea, size, r);
-            break;
-        }
-        case SIZE_WORD: {
-            uint32_t result = (uint32_t)(0 - (val & 0xFFFF) - x);
-            uint16_t r = result & 0xFFFF;
-            set_sub_flags_16(cpu, val + x, 0, result);
-            if (r != 0) set_flag(cpu, SR_ZERO, false);
-            write_ea(cpu, &ea, size, r);
-            break;
-        }
-        case SIZE_LONG: {
-            uint64_t result = (uint64_t)(0 - (uint64_t)val - x);
-            uint32_t r = (uint32_t)result;
-            set_sub_flags_32(cpu, val + x, 0, result);
-            if (r != 0) set_flag(cpu, SR_ZERO, false);
-            write_ea(cpu, &ea, size, r);
-            break;
-        }
-    }
+    uint64_t result = 0 - (uint64_t)val - x;
+    uint32_t r = (uint32_t)result & mask;
+    bool borrow = ((result >> bits) & 1) != 0;
+    set_flag(cpu, SR_NEGATIVE, (r & msb) != 0);
+    if (r != 0) set_flag(cpu, SR_ZERO, false);  /* Z is sticky across multi-precision chains */
+    set_flag(cpu, SR_OVERFLOW, (val & r & msb) != 0);
+    set_flag(cpu, SR_CARRY, borrow);
+    set_flag(cpu, SR_EXTEND, borrow);
+    write_ea(cpu, &ea, size, r);
     cpu->cycles += (size == SIZE_LONG) ? 6 : 4;
 }
 
@@ -1914,6 +1898,7 @@ static void op_rte(m68k_t *cpu) {
     }
     cpu->pc = new_pc;
     bool was_super = is_supervisor(cpu);
+    new_sr &= SR_IMPLEMENTED;
     cpu->sr = new_sr;
     if (was_super && !(new_sr & SR_SUPERVISOR)) {
         cpu->ssp = cpu->a[7];
@@ -1926,7 +1911,7 @@ static void op_rte(m68k_t *cpu) {
 /* --- RTR --- */
 static void op_rtr(m68k_t *cpu) {
     uint16_t ccr = pop16(cpu);
-    cpu->sr = (cpu->sr & 0xFF00) | (ccr & 0xFF);
+    cpu->sr = (cpu->sr & 0xFF00) | (ccr & CCR_IMPLEMENTED);
     uint32_t target = pop32(cpu);
     prefetch_target(cpu, target, cpu->inst_pc + 2);
     cpu->pc = target;
@@ -1937,7 +1922,7 @@ static void op_rtr(m68k_t *cpu) {
 static void op_link(m68k_t *cpu) {
     int reg = cpu->ir & 7;
     int16_t disp = (int16_t)fetch16(cpu);
-    push32(cpu, cpu->a[reg]);
+    push32(cpu, (reg == 7) ? cpu->a[7] - 4 : cpu->a[reg]);
     cpu->a[reg] = cpu->a[7];
     cpu->a[7] += disp;
     cpu->cycles += 16;
@@ -1986,10 +1971,11 @@ static void op_movem(m68k_t *cpu) {
         /* Register to memory */
         if (ea_mode == AM_PRE_DEC) {
             /* Pre-decrement: registers stored in reverse order A7..A0, D7..D0 */
+            uint32_t initial_an = cpu->a[ea_reg];
             for (int i = 15; i >= 0; i--) {
                 if (mask & (1 << (15 - i))) {
                     cpu->a[ea_reg] -= inc;
-                    uint32_t val = (i < 8) ? cpu->d[i] : cpu->a[i - 8];
+                    uint32_t val = (i < 8) ? cpu->d[i] : (i - 8 == ea_reg) ? initial_an : cpu->a[i - 8];
                     if (size == SIZE_LONG)
                         cpu_write32(cpu, cpu->a[ea_reg], val);
                     else
@@ -2071,6 +2057,7 @@ static void op_divu(m68k_t *cpu) {
     uint16_t src = read_ea_mode(cpu, ea_mode, ea_reg, SIZE_WORD);
 
     if (src == 0) {
+        cpu->sr &= ~(SR_NEGATIVE | SR_ZERO | SR_OVERFLOW | SR_CARRY);
         take_exception(cpu, VEC_ZERO_DIVIDE);
         return;
     }
@@ -2213,12 +2200,12 @@ static void op_shift(m68k_t *cpu) {
     type = (op >> 3) & 3;
 
     if (count == 0) {
-        set_flag(cpu, SR_CARRY, false);
         switch (size) {
             case SIZE_BYTE: set_logic_flags_8(cpu, result); break;
             case SIZE_WORD: set_logic_flags_16(cpu, result); break;
             case SIZE_LONG: set_logic_flags_32(cpu, result); break;
         }
+        if (type == 2) set_flag(cpu, SR_CARRY, get_flag(cpu, SR_EXTEND));
         cpu->cycles += (size == SIZE_LONG) ? 8 : 6;
         return;
     }
@@ -2522,7 +2509,7 @@ static void op_nop(m68k_t *cpu) {
 /* --- STOP --- */
 static void op_stop(m68k_t *cpu) {
     if (!is_supervisor(cpu)) { privilege_violation(cpu); return; }
-    uint16_t new_sr = fetch16(cpu);
+    uint16_t new_sr = fetch16(cpu) & SR_IMPLEMENTED;
     cpu->sr = new_sr;
     cpu->stopped = true;
     cpu->cycles += 4;
@@ -2553,6 +2540,7 @@ static void op_chk(m68k_t *cpu) {
     int16_t src = (int16_t)read_ea_mode(cpu, ea_mode, ea_reg, SIZE_WORD);
     int16_t dn = (int16_t)(cpu->d[reg] & 0xFFFF);
 
+    cpu->sr &= ~(SR_ZERO | SR_OVERFLOW | SR_CARRY);
     if (dn < 0 || dn > src) {
         set_flag(cpu, SR_NEGATIVE, dn < 0);
         take_exception(cpu, VEC_CHK);
@@ -2566,7 +2554,7 @@ static void op_move_to_sr(m68k_t *cpu) {
     uint16_t op = cpu->ir;
     int ea_mode = (op >> 3) & 7;
     int ea_reg = op & 7;
-    uint16_t val = read_ea_mode(cpu, ea_mode, ea_reg, SIZE_WORD);
+    uint16_t val = read_ea_mode(cpu, ea_mode, ea_reg, SIZE_WORD) & SR_IMPLEMENTED;
     bool was_super = is_supervisor(cpu);
     cpu->sr = val;
     if (was_super && !(val & SR_SUPERVISOR)) {
@@ -2593,7 +2581,7 @@ static void op_move_to_ccr(m68k_t *cpu) {
     int ea_mode = (op >> 3) & 7;
     int ea_reg = op & 7;
     uint16_t val = read_ea_mode(cpu, ea_mode, ea_reg, SIZE_WORD);
-    cpu->sr = (cpu->sr & 0xFF00) | (val & 0xFF);
+    cpu->sr = (cpu->sr & 0xFF00) | (val & CCR_IMPLEMENTED);
     cpu->cycles += 12;
 }
 
@@ -2654,6 +2642,38 @@ static void op_movep(m68k_t *cpu) {
     cpu->cycles += 16;
 }
 
+/* --- BCD arithmetic: the ALU adds/subtracts in binary, then applies a
+ * decimal correction. Doing it the same way gives the 68000's results for
+ * invalid BCD digits and its "undefined" N and V. --- */
+static uint8_t bcd_add(m68k_t *cpu, uint8_t dst, uint8_t src, int x) {
+    uint16_t ss = (uint16_t)(dst + src + x);
+    uint16_t bc = ((dst & src) | (~ss & dst) | (~ss & src)) & 0x88;
+    uint16_t dc = (((ss + 0x66) ^ ss) & 0x110) >> 1;
+    uint16_t corf = (uint16_t)((bc | dc) - ((bc | dc) >> 2));
+    uint16_t rr = (uint16_t)(ss + corf);
+    bool carry = ((bc | (ss & ~rr)) & 0x80) != 0;
+    set_flag(cpu, SR_CARRY, carry);
+    set_flag(cpu, SR_EXTEND, carry);
+    set_flag(cpu, SR_OVERFLOW, (~ss & rr & 0x80) != 0);
+    set_flag(cpu, SR_NEGATIVE, (rr & 0x80) != 0);
+    if (rr & 0xFF) set_flag(cpu, SR_ZERO, false);
+    return (uint8_t)rr;
+}
+
+static uint8_t bcd_sub(m68k_t *cpu, uint8_t dst, uint8_t src, int x) {
+    uint16_t dd = (uint16_t)(dst - src - x);
+    uint16_t bc = ((~dst & src) | (dd & ~dst) | (dd & src)) & 0x88;
+    uint16_t corf = (uint16_t)(bc - (bc >> 2));
+    uint16_t rr = (uint16_t)(dd - corf);
+    bool borrow = ((bc | (~dd & rr)) & 0x80) != 0;
+    set_flag(cpu, SR_CARRY, borrow);
+    set_flag(cpu, SR_EXTEND, borrow);
+    set_flag(cpu, SR_OVERFLOW, (dd & ~rr & 0x80) != 0);
+    set_flag(cpu, SR_NEGATIVE, (rr & 0x80) != 0);
+    if (rr & 0xFF) set_flag(cpu, SR_ZERO, false);
+    return (uint8_t)rr;
+}
+
 /* --- NBCD --- */
 static void op_nbcd(m68k_t *cpu) {
     uint16_t op = cpu->ir;
@@ -2664,22 +2684,7 @@ static void op_nbcd(m68k_t *cpu) {
     uint8_t val = read_ea(cpu, &ea, SIZE_BYTE);
     int x = get_flag(cpu, SR_EXTEND) ? 1 : 0;
 
-    uint16_t result = (uint16_t)(0 - val - x);
-
-    /* BCD correction */
-    uint8_t lo = (0 - (val & 0x0F) - x) & 0x1F;
-    if (lo > 9) lo -= 6;
-    uint8_t hi_src = (val >> 4) & 0x0F;
-    int borrow = (lo & 0x10) ? 1 : 0;
-    uint8_t hi = (0 - hi_src - borrow) & 0x1F;
-    if (hi > 9) hi -= 6;
-
-    uint8_t bcd_result = ((hi & 0x0F) << 4) | (lo & 0x0F);
-    bool carry = (result > 0xFF) || (hi > 9);
-
-    if (bcd_result != 0) set_flag(cpu, SR_ZERO, false);
-    set_flag(cpu, SR_CARRY, carry);
-    set_flag(cpu, SR_EXTEND, carry);
+    uint8_t bcd_result = bcd_sub(cpu, 0, val, x);
 
     write_ea(cpu, &ea, SIZE_BYTE, bcd_result);
     cpu->cycles += 6;
@@ -2704,17 +2709,7 @@ static void op_abcd(m68k_t *cpu) {
         dst = cpu->d[rx] & 0xFF;
     }
 
-    uint16_t lo = (dst & 0x0F) + (src & 0x0F) + x;
-    if (lo > 9) lo += 6;
-    uint16_t hi = ((dst >> 4) & 0x0F) + ((src >> 4) & 0x0F) + (lo > 0x1F ? 1 : (lo > 9 ? 1 : 0));
-    if (hi > 9) hi += 6;
-
-    uint8_t result = ((hi & 0x0F) << 4) | (lo & 0x0F);
-    bool carry = hi > 0x0F;
-
-    if (result != 0) set_flag(cpu, SR_ZERO, false);
-    set_flag(cpu, SR_CARRY, carry);
-    set_flag(cpu, SR_EXTEND, carry);
+    uint8_t result = bcd_add(cpu, dst, src, x);
 
     if (op & 8) {
         cpu_write8(cpu, cpu->a[rx], result);
@@ -2742,18 +2737,7 @@ static void op_sbcd(m68k_t *cpu) {
         dst = cpu->d[rx] & 0xFF;
     }
 
-    int lo = (dst & 0x0F) - (src & 0x0F) - x;
-    int borrow_lo = 0;
-    if (lo < 0) { lo += 10; borrow_lo = 1; }
-    int hi = ((dst >> 4) & 0x0F) - ((src >> 4) & 0x0F) - borrow_lo;
-    bool carry = false;
-    if (hi < 0) { hi += 10; carry = true; }
-
-    uint8_t result = ((hi & 0x0F) << 4) | (lo & 0x0F);
-
-    if (result != 0) set_flag(cpu, SR_ZERO, false);
-    set_flag(cpu, SR_CARRY, carry);
-    set_flag(cpu, SR_EXTEND, carry);
+    uint8_t result = bcd_sub(cpu, dst, src, x);
 
     if (op & 8) {
         cpu_write8(cpu, cpu->a[rx], result);
@@ -2832,9 +2816,9 @@ static void execute_one(m68k_t *cpu) {
             if ((op & 0xFF00) == 0x4200) { op_clr(cpu); break; }
             if ((op & 0xFF00) == 0x4400) { op_neg(cpu); break; }
             if ((op & 0xFF00) == 0x4600) { op_not(cpu); break; }
-            if ((op & 0xFF00) == 0x4A00) { op_tst(cpu); break; }
-
+            if (op == 0x4AFC) { illegal_instruction(cpu); break; }
             if ((op & 0xFFC0) == 0x4AC0) { op_tas(cpu); break; }
+            if ((op & 0xFF00) == 0x4A00) { op_tst(cpu); break; }
 
             if ((op & 0xFFF8) == 0x4840) { op_swap(cpu); break; }
             if ((op & 0xFFC0) == 0x4840) { op_pea(cpu); break; }
@@ -2899,7 +2883,7 @@ static void execute_one(m68k_t *cpu) {
             break;
 
         case 0x8:
-            if ((op & 0x01C0) == 0x0100) {
+            if ((op & 0x01F0) == 0x0100) {
                 op_sbcd(cpu);
             } else if ((op & 0x00C0) == 0x00C0) {
                 op_divu(cpu);
@@ -2927,7 +2911,7 @@ static void execute_one(m68k_t *cpu) {
             break;
 
         case 0xC:
-            if ((op & 0x01C0) == 0x0100) {
+            if ((op & 0x01F0) == 0x0100) {
                 op_abcd(cpu);
             } else if ((op & 0x00C0) == 0x00C0) {
                 op_mulu(cpu);
