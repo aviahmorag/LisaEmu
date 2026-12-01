@@ -84,6 +84,8 @@ make                    # Build standalone emulator (SDL2)
 make audit              # Toolchain audit, all 4 stages (primary diagnostic)
 make audit-parser | audit-codegen | audit-asm | audit-linker
 make test               # Toolchain unit tests (test_nested_recover)
+python3 -m unittest discover -s scripts/tests   # Disk-image tool tests
+python3 scripts/lisafs.py ls <image>            # List/extract files from a ProFile image
 ./build/lisaemu --headless Lisa_Source 1000   # Headless boot test (frames)
 cd lisaOS && xcodebuild -scheme lisaOS -destination 'generic/platform=macOS' build 2>&1 | grep -E "(error:|BUILD)"
 ```
@@ -134,6 +136,26 @@ HLE removals happen **only** in the same commit as the real replacement.
 
 ## Current Status (2026-12-01, P117)
 
+**Strategy (agreed 2026-12-01):** (1) prove the emulator by booting a
+known-good Apple-built image to the desktop; (2) test the compiler
+against Apple's binaries (extracted with `scripts/lisafs.py`) and
+linkmaps; (3) only then resume the compile-from-source climb.
+
+**Track 1 — real image** (`--image`, sets `faithful_hw`: accurate
+hardware, no symbol map, no HLEs/probes):
+- `prebuilt/los_compilation_base.image` boots Apple's loader → kernel →
+  LisaBug (deliberate dev-disk stop; type `g` Return) → startup loads
+  Apple's SYSTEM.CD_PROFILE → **SYSTEM ERROR 10740** (driver init fails
+  against our ProFile emulation). Next: make `src/profile.c` faithful.
+- Fixed so far: retrace interrupt latch, video page latch, parameter
+  memory names Apple's ProFile driver ID (35).
+- Headless workflow:
+  `LISA_KEYS="300:6A,320:48" LISA_DUMP_RAM=.claude-tmp/ram.bin ./build/lisaemu --headless --image prebuilt/los_compilation_base.image 1500`
+  then `python3 -I scripts/render_screen.py .claude-tmp/ram.bin 1F0000 out.png`
+  (alt/LisaBug screen; `1F8000` = main). `LISA_DUMP_SEG=<path>` dumps
+  the 128 KB segment at PC.
+
+**Track 3 — from source:**
 - **27/27** kernel milestones reached natively.
 - P117 fixed two compiler bugs that left 16 nested `Recover` procs linked
   to the $3F0 stub: (1) codegen's 8-char name matching let the parent's
@@ -144,6 +166,7 @@ HLE removals happen **only** in the same commit as the real replacement.
   Make_Process(SYSTEM.SHELL) returns a real error (Get_Resources →
   Make_SysDataseg for syslocal fails, `e_makesysloc`=4) that the stubbed
   Recover used to mask.
+- Known size risk: our SYSTEM.OS is ~494 KB vs Apple's 185 KB.
 - Full per-session history: `.claude-handoffs/`.
 
 **Remaining layout work:**
