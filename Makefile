@@ -36,7 +36,7 @@ TOOL_OBJECTS = $(patsubst $(TOOLDIR)/%.c,$(BUILDDIR)/%.o,$(TOOL_SOURCES))
 
 TARGET = $(BUILDDIR)/lisaemu
 
-.PHONY: all clean test
+.PHONY: all clean test test-m68k-suite
 
 all: $(TARGET)
 
@@ -139,3 +139,15 @@ test: $(TEST_NESTED_RECOVER) $(TEST_PROFILE) $(TEST_MMU) $(TEST_M68K)
 	@./$(TEST_PROFILE)
 	@./$(TEST_MMU)
 	@./$(TEST_M68K)
+
+# 68000 single-step suite; needs data from scripts/fetch_m68k_tests.sh.
+M68K_SUITE_DIR ?= .claude-tmp/m68k-tests
+TEST_M68K_SUITE = $(BUILDDIR)/test_m68k_suite
+
+$(TEST_M68K_SUITE): $(SRCDIR)/test_m68k_suite.c $(SRCDIR)/m68k.c $(SRCDIR)/boot_progress.c $(SRCDIR)/m68k.h | $(BUILDDIR)
+	$(CC) $(CFLAGS) -Wno-unused-but-set-variable -o $@ $(filter %.c,$^)
+
+test-m68k-suite: $(TEST_M68K_SUITE)
+	@ls $(M68K_SUITE_DIR)/*.json.gz >/dev/null 2>&1 || { \
+		echo "test-m68k-suite: no test data in $(M68K_SUITE_DIR); run scripts/fetch_m68k_tests.sh" >&2; exit 1; }
+	@./$(TEST_M68K_SUITE) $(M68K_SUITE_DIR) $(M68K_SUITE_ARGS)
