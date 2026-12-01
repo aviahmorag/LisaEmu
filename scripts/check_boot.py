@@ -59,7 +59,7 @@ LOADED_FILES = [
 # reported without a verdict (the boot does not need it).
 LOADED_LIBRARY_SEGMENTS = [
     ("SYS1LIB", "Sys1Lib.Obj", ["SYSINIT", "WORKSET", "GRAFSEG", "OPENSEG2", "LWWORK", "ACTIVATE", "ALRTDIAL",
-                                "SUcold", "WMcold", "SCROLL", "OPEN1LW", "PMMSeg", "alert", "SMcold", "INcold"], 0.90),
+                                "SUcold", "WMcold", "SCROLL", "OPEN1LW", "PMMSeg", "alert", "SMcold", "INcold", "OTHRWORK"], 0.90),
 ]
 # With Apple's kernel running, at most this share of ours may be found (the assembly
 # routines that assemble to the same bytes).

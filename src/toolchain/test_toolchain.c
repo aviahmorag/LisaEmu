@@ -6,6 +6,7 @@
  * driver exposed: LABEL(Dn) table lookups and out-of-range `.S` branches. */
 #include "pascal_parser.h"
 #include "pascal_codegen.h"
+#include "peep68k.h"
 #include "asm68k.h"
 #include "linker.h"
 #include "../m68k.h"
@@ -95,6 +96,8 @@ static bool load_asm(linker_t *lk, const char *name, const char *src) {
 /* Intrinsic-library settings for the next compile (NULL / false = plain). */
 static int (*test_iu_number_of)(const char *name) = NULL;
 static bool test_stack_probe = false;
+/* Peephole rules the next compile leaves out (P68_RULE_ALL = no pass). */
+static uint32_t test_peephole_disable = 0;
 
 static int test_iu_table(const char *name) {
     static const struct { const char *name; int number; } units[] = {
@@ -123,6 +126,7 @@ static bool load_pascal(linker_t *lk, const char *name, const char *src) {
     cg->apple_unit_id = 1;
     cg->apple_iu_number_of = test_iu_number_of;
     cg->apple_stack_probe = test_stack_probe;
+    cg->peephole_disable = test_peephole_disable;
     strncpy(cg->current_file, name, sizeof(cg->current_file) - 1);
     codegen_generate(cg, ast);
     bool ok = cg->num_errors == 0;
@@ -924,11 +928,16 @@ static void test_nested_encodings(void) {
     CHECK(code_has(cg, link_only_ret, sizeof(link_only_ret)), "no UNLK ; MOVE.L (SP)+,(SP) ; RTS epilogue");
     CHECK(code_has(cg, param_call, sizeof(param_call)), "no call through a procedural parameter");
     CHECK(code_has(cg, lstsg_a, sizeof(lstsg_a)), "no %%_LSTSG prologue");
-    /* Nested procedures are private: only the six interface routines and the
-     * two top-level helpers are linker symbols. */
-    int entries = 0;
-    for (int i = 0; i < cg->num_globals; i++)
-        if (!cg->globals[i].is_const && !cg->globals[i].is_external) entries++;
+    /* Nested procedures are private: the six interface routines and the
+     * two top-level helpers have plain names; a nested procedure, and a
+     * place one jumps to, has a dotted name no other module can match. */
+    int entries = 0, private_names = 0;
+    for (int i = 0; i < cg->num_globals; i++) {
+        if (cg->globals[i].is_const || cg->globals[i].is_external) continue;
+        if (strchr(cg->globals[i].name, '.')) private_names++;
+        else entries++;
+    }
+    CHECK(private_names > 0, "nested procedures have no linker names of their own");
     CHECK(entries == 8, "%d linker entry symbols, want 8 (nested procedures must stay private)", entries);
     codegen_free(cg);
     free(cg);
@@ -1098,7 +1107,7 @@ static void test_write_encoding(void) {
         "begin writeln('abc', n) end;\n"
         "end.\n", &p);
     CHECK(cg->num_errors == 0, "%d codegen errors", cg->num_errors);
-    static const uint8_t str_tail[] = { 0x2F, 0x00, 0x42, 0x67, 0x4E, 0xBA };              /* push addr ; CLR.W -(SP) ; JSR */
+    static const uint8_t str_tail[] = { 0x2F, 0x08, 0x42, 0x67, 0x4E, 0xBA };              /* push addr ; CLR.W -(SP) ; JSR */
     static const uint8_t int_seq[] = { 0x48, 0xC0, 0x2F, 0x00, 0x3F, 0x3C, 0x00, 0x08, 0x4E, 0xBA };
     static const uint8_t ln_seq[] = { 0x2F, 0x2D, 0x00, 0x0C, 0x4E, 0xBA };
     CHECK(code_has(cg, str_tail, sizeof(str_tail)), "no %%W_STR call with width 0");
@@ -1864,10 +1873,10 @@ static void test_size_peepholes(void) {
     static const uint8_t pea_var[] = { 0x48, 0x6E, 0xFF, 0xF8 };         /* PEA -8(A6): `w, i` puts w lower */
     static const uint8_t push_byte[] = { 0x1F, 0x2E, 0xFF, 0xF7 };       /* MOVE.B -9(A6),-(SP) */
     static const uint8_t clr_w[] = { 0x42, 0x6E, 0xFF, 0xF8 };           /* CLR.W -8(A6) */
-    static const uint8_t long_const[] = { 0x20, 0x3C, 0x00, 0x00, 0x01, 0x2C, 0x2D, 0x40 };  /* MOVE.L #300,D0; MOVE.L D0,d(A6) */
+    static const uint8_t long_const[] = { 0x2D, 0x7C, 0x00, 0x00, 0x01, 0x2C, 0xFF, 0xFC };  /* MOVE.L #300,-4(A6) */
     static const uint8_t save_a0[] = { 0x2F, 0x08 };                     /* MOVE.L A0,-(SP) */
     static const uint8_t save_w[] = { 0x3F, 0x00 };                      /* MOVE.W D0,-(SP) */
-    static const uint8_t pop_test[] = { 0x10, 0x1F, 0x67 };              /* MOVE.B (SP)+,D0; BEQ */
+    static const uint8_t pop_test[] = { 0x4A, 0x1F, 0x67 };              /* TST.B (SP)+; BEQ */
     static const uint8_t mul_args[] = { 0x2F, 0x02, 0x2F, 0x00, 0x4E, 0xBA };  /* MOVE.L D2,-(SP); MOVE.L D0,-(SP); JSR */
     CHECK(code_has(cg, push_long, sizeof(push_long)), "a long local argument is not pushed straight from the frame");
     CHECK(code_has(cg, push_zero, sizeof(push_zero)), "a zero word argument is not CLR.W -(SP)");
@@ -2951,8 +2960,8 @@ static void test_file_io_encoding(void) {
     static const uint8_t read_int[] = { 0x20, 0x1F, 0x30, 0x80 };
     /* MOVE.W #20,-(SP) ; JSR %R_STR */
     static const uint8_t read_str[] = { 0x3F, 0x3C, 0x00, 0x14, 0x4E, 0xBA };
-    /* MOVE.B D0,-(SP) ; MOVE.W #5,-(SP) ; JSR %W_B */
-    static const uint8_t write_bool[] = { 0x1F, 0x00, 0x3F, 0x3C, 0x00, 0x05, 0x4E, 0xBA };
+    /* MOVE.B b,-(SP) ; MOVE.W #5,-(SP) ; JSR %W_B */
+    static const uint8_t write_bool[] = { 0x1F, 0x2E, 0x00, 0x08, 0x3F, 0x3C, 0x00, 0x05, 0x4E, 0xBA };
     /* MOVE.W #-1,-(SP) ; JSR: an untyped file, and a sequential BLOCKWRITE */
     static const uint8_t kind_file[] = { 0x3F, 0x3C, 0xFF, 0xFF, 0x4E, 0xBA };
     /* MOVE.W #1,-(SP) ; JSR %_CLOSE */
@@ -3005,8 +3014,13 @@ static void test_constant_conditions_and_local_types(void) {
     CHECK(cg->num_errors == 0, "%d codegen errors", cg->num_errors);
     CHECK(!has_reloc_to(cg, "%W_STR") && !has_reloc_to(cg, "%W_LN"), "code was generated for `if false then writeln`");
     int branches = 0;
-    for (uint32_t i = 0; i + 2 <= cg->code_size; i += 2)
-        if (cg->code[i] == 0x67 && cg->code[i + 1] == 0x00) branches++;
+    for (uint32_t i = 0; i + 2 <= cg->code_size; ) {
+        int n = p68_insn_length(cg->code + i, cg->code_size - i);
+        CHECK(n > 0, "undecodable instruction at %u", i);
+        if (n <= 0) break;
+        if ((cg->code[i] & 0xF0) == 0x60 && cg->code[i] > 0x61) branches++;
+        i += (uint32_t)n;
+    }
     CHECK(branches == 1, "%d conditional branches, want 1 (only the WITH field `dbg` is tested at run time)", branches);
     codegen_free(cg);
     free(cg);
@@ -3087,7 +3101,522 @@ static void test_asm_sys1lib_fixes(void) {
     free(as);
 }
 
+/* ---- peephole pass ------------------------------------------------------ */
+
+/* Harness words in front of a body under test: A6 = $7800, D0-D2/A0/A1
+ * from the seed, JSR body, park. */
+#define PEEP_PREFIX 20
+static uint32_t peep_image(uint8_t *img, const uint16_t *body, int nwords, uint32_t seed) {
+    const uint16_t pre[PEEP_PREFIX] = {
+        0x4DF9, 0x0000, 0x7800,                                         /* LEA $7800,A6 */
+        0x203C, (uint16_t)(seed >> 16), (uint16_t)seed,                 /* MOVE.L #seed,D0 */
+        0x223C, (uint16_t)~(seed >> 16), (uint16_t)(seed * 7),          /* MOVE.L #..,D1 */
+        0x243C, (uint16_t)(seed >> 3), (uint16_t)(seed * 13),           /* MOVE.L #..,D2 */
+        0x207C, 0x0000, 0x7900,                                         /* MOVEA.L #$7900,A0 */
+        0x227C, 0x0000, 0x7A00,                                         /* MOVEA.L #$7A00,A1 */
+        0x4EBA, 0x0004,                                                 /* JSR body */
+    };
+    uint32_t n = 0;
+    for (int i = 0; i < PEEP_PREFIX; i++) { img[n++] = (uint8_t)(pre[i] >> 8); img[n++] = (uint8_t)pre[i]; }
+    img[n++] = 0x60; img[n++] = 0xFE;                                   /* BRA.S self */
+    for (int i = 0; i < nwords; i++) { img[n++] = (uint8_t)(body[i] >> 8); img[n++] = (uint8_t)body[i]; }
+    return n;
+}
+
+/* Run an image whose frame area ($7800-$7BFF) holds bytes made from the
+ * seed, with a pointer to $7900 at 12(A6); leave RAM for the caller. */
+static bool peep_run(const uint8_t *img, uint32_t size, uint32_t seed) {
+    memset(ram, 0, sizeof(ram));
+    memcpy(ram + 0x2000, img, size);
+    uint32_t x = seed * 2654435761u + 12345;
+    for (uint32_t a = 0x7800; a < 0x7C00; a++) { x = x * 1103515245u + 12345; ram[a] = (uint8_t)(x >> 16); }
+    w32(0x780C, 0x7900);
+    w16(0x780A, (seed & 1) ? 0 : 0x1234);       /* 10(A6): zero for odd seeds */
+    w32(0, STACK);
+    w32(4, 0x2000);
+    m68k_init(&cpu);
+    cpu.read8 = r8; cpu.read16 = r16; cpu.read32 = r32;
+    cpu.write8 = w8; cpu.write16 = w16; cpu.write32 = w32;
+    m68k_reset(&cpu);
+    for (int i = 0; i < 20000; i++) {
+        uint32_t pc = cpu.pc;
+        m68k_execute(&cpu, 1);
+        if (cpu.pc == pc) return r16(pc) == 0x60FE && cpu.a[7] == STACK;
+    }
+    return false;
+}
+
+/* Optimize `body`; the result must be `want` (NULL: only its length,
+ * `want_words`), and must leave memory exactly as the original does. */
+static void peep_case(const char *what, const uint16_t *body, int nwords, const uint16_t *want, int want_words,
+                      const uint32_t *entries, int num_entries, uint32_t disable) {
+    static uint8_t before[4096], after[4096];
+    static uint8_t mem_before[0x1000];
+    uint32_t map[2048];
+    uint32_t size = peep_image(before, body, nwords, 0);
+    uint32_t start = size - (uint32_t)nwords * 2;
+    memcpy(after, before, size);
+    uint32_t abs_entries[8];
+    for (int i = 0; i < num_entries && i < 8; i++) abs_entries[i] = start + entries[i];
+    p68_job_t job;
+    memset(&job, 0, sizeof(job));
+    job.code = after;
+    job.start = start;
+    job.end = size;
+    job.entries = abs_entries;
+    job.num_entries = num_entries;
+    job.disable = disable;
+    job.map = map;
+    uint32_t new_end = 0;
+    bool ok = p68_optimize(&job, &new_end);
+    CHECK(ok, "%s: %s", what, job.error);
+    if (!ok) return;
+    int got_words = (int)(new_end - start) / 2;
+    CHECK(got_words == want_words, "%s: %d words, want %d", what, got_words, want_words);
+    for (int i = 0; want && i < want_words && i < got_words; i++) {
+        uint16_t w = (uint16_t)(after[start + 2 * (uint32_t)i] << 8 | after[start + 2 * (uint32_t)i + 1]);
+        if (w != want[i]) { CHECK(false, "%s: word %d is %04X, want %04X", what, i, w, want[i]); break; }
+    }
+    CHECK(map[0] == start && map[size - start] == new_end, "%s: the map does not cover the body", what);
+    for (uint32_t seed = 1; seed <= 6; seed++) {
+        uint32_t n1 = peep_image(before, body, nwords, seed * 0x01234567u);
+        bool ran = peep_run(before, n1, seed);
+        memcpy(mem_before, ram + 0x7000, sizeof(mem_before));
+        memcpy(after, before, start);           /* same registers, the optimized body */
+        bool ran2 = peep_run(after, new_end, seed);
+        CHECK(ran && ran2, "%s: seed %u did not run to completion (%d, %d)", what, seed, ran, ran2);
+        CHECK(memcmp(mem_before, ram + 0x7000, sizeof(mem_before)) == 0,
+              "%s: seed %u leaves memory different from the original code", what, seed);
+    }
+}
+
+#define WORDS(a) (a), (int)(sizeof(a) / sizeof((a)[0]))
+
+static void test_peephole_rules(void) {
+    printf("test_peephole_rules\n");
+    {   /* Bcc.W over a short distance becomes Bcc.S. */
+        static const uint16_t in[] = { 0x4A6E, 0x000A, 0x6700, 0x0006, 0x526E, 0x0010, 0x4E75 };
+        static const uint16_t out[] = { 0x4A6E, 0x000A, 0x6704, 0x526E, 0x0010, 0x4E75 };
+        peep_case("short branch", WORDS(in), WORDS(out), NULL, 0, 0);
+        peep_case("short branch, rule off", WORDS(in), WORDS(in), NULL, 0, P68_RULE_RELAX);
+    }
+    {   /* A branch to the next instruction goes away. */
+        static const uint16_t in[] = { 0x4A6E, 0x000A, 0x6700, 0x0002, 0x526E, 0x0010, 0x4E75 };
+        static const uint16_t out[] = { 0x4A6E, 0x000A, 0x526E, 0x0010, 0x4E75 };
+        peep_case("branch to the next instruction", WORDS(in), WORDS(out), NULL, 0, 0);
+    }
+    {   /* a > p^.f with the left operand parked in D2: CMP straight from memory. */
+        static const uint16_t in[] = {
+            0x302E, 0x0008,     /* MOVE.W 8(A6),D0 */
+            0x3400,             /* MOVE.W D0,D2 */
+            0x206E, 0x000C,     /* MOVEA.L 12(A6),A0 */
+            0x3028, 0x0004,     /* MOVE.W 4(A0),D0 */
+            0x3200,             /* MOVE.W D0,D1 */
+            0x3002,             /* MOVE.W D2,D0 */
+            0xB041,             /* CMP.W D1,D0 */
+            0x5EC0, 0x4400,     /* SGT D0; NEG.B D0 */
+            0x1D40, 0x0010,     /* MOVE.B D0,16(A6) */
+            0x4E75 };
+        static const uint16_t out[] = {
+            0x302E, 0x0008, 0x206E, 0x000C, 0xB068, 0x0004, 0x5EC0, 0x4400, 0x1D40, 0x0010, 0x4E75 };
+        peep_case("operand from memory", WORDS(in), WORDS(out), NULL, 0, 0);
+        /* With D2 read afterwards the left operand must stay in D2. */
+        static const uint16_t live[] = {
+            0x302E, 0x0008, 0x3400, 0x206E, 0x000C, 0x3028, 0x0004, 0x3200, 0x3002, 0xB041,
+            0x5EC0, 0x4400, 0x1D40, 0x0010,
+            0x3D42, 0x0012,     /* MOVE.W D2,18(A6) */
+            0x4E75 };
+        static const uint16_t live_out[] = {     /* only the two loads go straight to their registers */
+            0x342E, 0x0008, 0x206E, 0x000C, 0x3228, 0x0004, 0x3002, 0xB041,
+            0x5EC0, 0x4400, 0x1D40, 0x0010, 0x3D42, 0x0012, 0x4E75 };
+        peep_case("operand from memory, D2 still read", WORDS(live), WORDS(live_out), NULL, 0, 0);
+        /* A jump into the middle of the sequence forbids it too. */
+        static const uint32_t entry[] = { 14 };  /* at MOVE.W D0,D1 */
+        static const uint16_t entered[] = {      /* the right operand still goes through D0 */
+            0x342E, 0x0008, 0x206E, 0x000C, 0x3028, 0x0004, 0x3200, 0x3002, 0xB041,
+            0x5EC0, 0x4400, 0x1D40, 0x0010, 0x4E75 };
+        peep_case("operand from memory, entered in the middle", WORDS(in), WORDS(entered), entry, 1, 0);
+    }
+    {   /* Left operand saved on the stack, right one computed without it. */
+        static const uint16_t in[] = {
+            0x202E, 0x0014,     /* MOVE.L 20(A6),D0 */
+            0x2F00,             /* MOVE.L D0,-(SP) */
+            0x202E, 0x0018,     /* MOVE.L 24(A6),D0 */
+            0x2200,             /* MOVE.L D0,D1 */
+            0x201F,             /* MOVE.L (SP)+,D0 */
+            0xD081,             /* ADD.L D1,D0 */
+            0x2D40, 0x001C,     /* MOVE.L D0,28(A6) */
+            0x4E75 };
+        static const uint16_t out[] = { 0x202E, 0x0014, 0xD0AE, 0x0018, 0x2D40, 0x001C, 0x4E75 };
+        peep_case("operand saved on the stack", WORDS(in), WORDS(out), NULL, 0, 0);
+    }
+    {   /* i := i + 1 */
+        static const uint16_t in[] = { 0x302E, 0x0008, 0x5240, 0x3D40, 0x0008, 0x4E75 };
+        static const uint16_t out[] = { 0x526E, 0x0008, 0x4E75 };
+        peep_case("add to memory", WORDS(in), WORDS(out), NULL, 0, 0);
+        /* x := x - y */
+        static const uint16_t in2[] = { 0x302E, 0x0008, 0x906E, 0x0014, 0x3D40, 0x0008, 0x4E75 };
+        static const uint16_t out2[] = { 0x302E, 0x0014, 0x916E, 0x0008, 0x4E75 };
+        peep_case("subtract a variable in memory", WORDS(in2), WORDS(out2), NULL, 0, 0);
+        /* A byte counter: zero-extended load, word add, byte store. */
+        static const uint16_t in3[] = { 0x7000, 0x102E, 0x0009, 0x5240, 0x1D40, 0x0009, 0x4E75 };
+        static const uint16_t out3[] = { 0x522E, 0x0009, 0x4E75 };
+        peep_case("add to a byte in memory", WORDS(in3), WORDS(out3), NULL, 0, 0);
+        /* The sum is used again: nothing may change but nothing must break. */
+        static const uint16_t in4[] = { 0x302E, 0x0008, 0x5240, 0x3D40, 0x0008, 0x3D40, 0x0016, 0x4E75 };
+        peep_case("add to memory, sum reused", WORDS(in4), WORDS(in4), NULL, 0, 0);
+    }
+    {   /* A word copied through D0 with a pointless EXT.L. */
+        static const uint16_t in[] = { 0x302E, 0x0008, 0x48C0, 0x3D40, 0x0010, 0x4E75 };
+        static const uint16_t out[] = { 0x3D6E, 0x0008, 0x0010, 0x4E75 };
+        peep_case("word copy", WORDS(in), WORDS(out), NULL, 0, 0);
+        /* Stored as a long, the EXT.L is needed. */
+        static const uint16_t in2[] = { 0x302E, 0x0008, 0x48C0, 0x2D40, 0x0010, 0x4E75 };
+        peep_case("word widened to a long", WORDS(in2), WORDS(in2), NULL, 0, 0);
+    }
+    {   /* TST after the MOVE that set the same flags; then the load itself
+         * is only a test. */
+        static const uint16_t in[] = { 0x302E, 0x000A, 0x4A40, 0x6700, 0x0006, 0x526E, 0x0010, 0x4E75 };
+        static const uint16_t out[] = { 0x4A6E, 0x000A, 0x6704, 0x526E, 0x0010, 0x4E75 };
+        peep_case("test in memory", WORDS(in), WORDS(out), NULL, 0, 0);
+        /* A boolean byte: MOVEQ #0; MOVE.B; TST.W; BEQ. */
+        static const uint16_t in2[] = { 0x7000, 0x102E, 0x000A, 0x4A40, 0x6700, 0x0006, 0x526E, 0x0010, 0x4E75 };
+        static const uint16_t out2[] = { 0x4A2E, 0x000A, 0x6704, 0x526E, 0x0010, 0x4E75 };
+        peep_case("test of a byte in memory", WORDS(in2), WORDS(out2), NULL, 0, 0);
+    }
+    {   /* p <> nil */
+        static const uint16_t in[] = { 0x202E, 0x000C, 0x2400, 0x7000, 0x2200, 0x2002, 0xB081,
+                                       0x6700, 0x0006, 0x526E, 0x0010, 0x4E75 };
+        static const uint16_t out[] = { 0x4AAE, 0x000C, 0x6704, 0x526E, 0x0010, 0x4E75 };
+        peep_case("compare with nil", WORDS(in), WORDS(out), NULL, 0, 0);
+    }
+    {   /* Address arithmetic folded into the operand; A0 pushed and popped
+         * around code that keeps it. */
+        static const uint16_t in[] = {
+            0x206E, 0x000C,     /* MOVEA.L 12(A6),A0 */
+            0xD0FC, 0x0006,     /* ADDA.W #6,A0 */
+            0x3D50, 0x0010,     /* MOVE.W (A0),16(A6) */
+            0x41EE, 0x0020,     /* LEA 32(A6),A0 */
+            0x2F08,             /* MOVE.L A0,-(SP) */
+            0x302E, 0x0008,     /* MOVE.W 8(A6),D0 */
+            0x205F,             /* MOVEA.L (SP)+,A0 */
+            0x3080,             /* MOVE.W D0,(A0) */
+            0x4E75 };
+        static const uint16_t out[] = {
+            0x206E, 0x000C, 0x3D68, 0x0006, 0x0010,
+            0x3D6E, 0x0008, 0x0020, 0x4E75 };
+        peep_case("addresses folded", WORDS(in), WORDS(out), NULL, 0, 0);
+    }
+    {   /* A value live on one path only: nothing here may be removed. */
+        static const uint16_t in[] = {
+            0x302E, 0x0008,     /* MOVE.W 8(A6),D0 */
+            0x4A6E, 0x000A,     /* TST.W 10(A6) */
+            0x6702,             /* BEQ.S over */
+            0x7005,             /* MOVEQ #5,D0 */
+            0x3D40, 0x0010,     /* MOVE.W D0,16(A6) */
+            0x4E75 };
+        peep_case("value live across a branch", WORDS(in), WORDS(in), NULL, 0, 0);
+    }
+    {   /* Backward loop with a short branch already in place: displacements follow. */
+        static const uint16_t in[] = {
+            0x7003,             /* MOVEQ #3,D0 */
+            0x3D40, 0x0010,     /* MOVE.W D0,16(A6) */
+            0x302E, 0x0008,     /* loop: MOVE.W 8(A6),D0 */
+            0x5240,             /* ADDQ.W #1,D0 */
+            0x3D40, 0x0008,     /* MOVE.W D0,8(A6) */
+            0x536E, 0x0010,     /* SUBQ.W #1,16(A6) */
+            0x6E00, 0xFFF0,     /* BGT.W loop */
+            0x4E75 };
+        static const uint16_t out[] = { 0x7003, 0x3D40, 0x0010, 0x526E, 0x0008, 0x536E, 0x0010, 0x6EF6, 0x4E75 };
+        peep_case("loop", WORDS(in), WORDS(out), NULL, 0, 0);
+    }
+
+    /* Data inside the body is stepped over, and a field somebody else
+     * fills in later keeps its place in the map. */
+    {
+        uint8_t code[] = {
+            0x4A, 0x6E, 0x00, 0x0A,     /* 0: TST.W 10(A6) */
+            0x67, 0x00, 0x00, 0x12,     /* 4: BEQ.W 24 */
+            0x41, 0xFA, 0x00, 0x06,     /* 8: LEA 16(PC),A0 */
+            0x60, 0x00, 0x00, 0x06,     /* 12: BRA.W 20 */
+            0x03, 'a', 'b', 'c',        /* 16: a string */
+            0x4E, 0xBA, 0x00, 0x00,     /* 20: JSR somewhere (relocation) */
+            0x4E, 0x75 };               /* 24 */
+        static const uint8_t want[] = {
+            0x4A, 0x6E, 0x00, 0x0A, 0x67, 0x0E, 0x41, 0xFA, 0x00, 0x04, 0x60, 0x04,
+            0x03, 'a', 'b', 'c', 0x4E, 0xBA, 0x00, 0x00, 0x4E, 0x75 };
+        p68_range_t data = { 16, 20 };
+        uint32_t opaque = 22, map[sizeof(code) + 1], new_end = 0;
+        p68_job_t job;
+        memset(&job, 0, sizeof(job));
+        job.code = code;
+        job.end = sizeof(code);
+        job.data = &data;
+        job.num_data = 1;
+        job.opaque = &opaque;
+        job.num_opaque = 1;
+        job.map = map;
+        bool ok = p68_optimize(&job, &new_end);
+        CHECK(ok, "body with data: %s", job.error);
+        CHECK(ok && new_end == sizeof(want) && memcmp(code, want, sizeof(want)) == 0, "body with data is not as expected");
+        CHECK(ok && map[22] == 18 && map[16] == 12 && map[24] == 20, "map: field %u, string %u, RTS %u; want 18, 12, 20",
+              map[22], map[16], map[24]);
+        /* Without the data range the string is not an instruction stream
+         * the pass may trust: here its bytes decode, so the branch into
+         * them is what gives it away. */
+        uint8_t bad[] = { 0x60, 0x02, 0xA0, 0x00, 0x4E, 0x75 };
+        memset(&job, 0, sizeof(job));
+        job.code = bad;
+        job.end = sizeof(bad);
+        job.map = map;
+        CHECK(!p68_optimize(&job, &new_end) && job.error[0], "an undecodable word must fail the pass");
+        CHECK(bad[2] == 0xA0 && bad[0] == 0x60 && bad[1] == 0x02, "a failed pass must leave the code alone");
+    }
+    static const uint8_t lens[][8] = {
+        { 0x4E, 0x75 }, { 0x2D, 0x7C, 0, 0, 1, 0x2C, 0xFF, 0xFC }, { 0x48, 0xE7, 0x01, 0x08 },
+        { 0x0C, 0x6E, 0, 5, 0, 8 }, { 0x41, 0xF0, 0x08, 0x02 }, { 0x51, 0xC8, 0xFF, 0xFC },
+    };
+    static const int want_len[] = { 2, 8, 4, 6, 4, 4 };
+    for (int i = 0; i < 6; i++)
+        CHECK(p68_insn_length(lens[i], 8) == want_len[i], "instruction %d: length %d, want %d", i,
+              p68_insn_length(lens[i], 8), want_len[i]);
+}
+
+/* The same Pascal compiled with and without the peephole pass must
+ * compute the same things; conditions written as branches must follow
+ * Pascal's rules, with every call made. */
+static const char *PEEP_PASCAL =
+    "unit t; interface\n"
+    "type rec = record a, b: integer; c: longint; f: boolean; ch: char; n: -128..127; k: 0..255 end;\n"
+    "     prec = ^rec;\n"
+    "     arr = array[0..7] of integer;\n"
+    "     outs = array[0..47] of integer;\n"
+    "procedure Run(var o: outs; var r: rec; var t: arr);\n"
+    "implementation\n"
+    "function Bump(var cnt: integer; x: integer): boolean;\n"
+    "begin cnt := cnt + 1; Bump := x > 2 end;\n"
+    "function Cond(a, b, c: integer; f: boolean): integer;\n"
+    "var s: integer;\n"
+    "begin\n"
+    "  s := 0;\n"
+    "  if (a > b) and (b > c) then s := s + 1;\n"
+    "  if (a > b) or (b > c) then s := s + 2;\n"
+    "  if not (a > b) then s := s + 4;\n"
+    "  if not ((a > b) and (b > c)) or f then s := s + 8;\n"
+    "  if (a = b) or (b = c) and not f then s := s + 16;\n"
+    "  if f then s := s + 32 else s := s + 256;\n"
+    "  if not f and ((a < 0) or (c < 0)) then s := s + 64;\n"
+    "  while (a < b) and (s < 1000) do begin a := a + 1; s := s + 128 end;\n"
+    "  repeat c := c + 1; s := s + 1024 until (c >= b) or not f or (c > 3);\n"
+    "  Cond := s\n"
+    "end;\n"
+    "function Mix(p: prec; x, y: integer; l: longint): longint;\n"
+    "var i, s: integer;\n"
+    "begin\n"
+    "  s := 0;\n"
+    "  with p^ do begin\n"
+    "    if (x > a) and (y < b) and (c <> l) then s := s + 1;\n"
+    "    if (x > a) or (y = b) then s := s + 2;\n"
+    "    if f and (ch = 'q') or (n < 0) then s := s + 8;\n"
+    "    a := a + x; b := b - 3; c := c + l; n := n + 1; k := k + 200;\n"
+    "    f := (a > b) and not f;\n"
+    "    if p <> nil then ch := 'q'\n"
+    "  end;\n"
+    "  i := 0;\n"
+    "  while i < 5 do begin s := s + i * y; i := i + 1 end;\n"
+    "  repeat i := i - 1; s := s - (p^.a - p^.b) until i <= 0;\n"
+    "  Mix := l * 3 + s - p^.c div 7 + p^.k\n"
+    "end;\n"
+    "procedure Run;\n"
+    "var i, cnt: integer; v: longint;\n"
+    "begin\n"
+    "  r.a := 4; r.b := 9; r.c := 70000; r.f := true; r.ch := 'z'; r.n := -2; r.k := 100;\n"
+    "  for i := 0 to 7 do t[i] := 3 * i - 5;\n"
+    "  cnt := 0; o[0] := 0;\n"
+    "  if Bump(cnt, 1) and Bump(cnt, 5) then o[0] := o[0] + 1;\n"
+    "  if Bump(cnt, 5) or Bump(cnt, 1) then o[0] := o[0] + 2;\n"
+    "  if (t[3] > 100) and Bump(cnt, 9) then o[0] := o[0] + 4;\n"
+    "  if (t[3] < 100) or Bump(cnt, 9) then o[0] := o[0] + 8;\n"
+    "  o[1] := cnt;\n"
+    "  o[2] := Cond(5, 3, 1, false); o[3] := Cond(5, 3, 1, true); o[4] := Cond(1, 3, 5, false);\n"
+    "  o[5] := Cond(1, 3, 5, true); o[6] := Cond(2, 2, -4, false); o[7] := Cond(-3, 2, 2, true);\n"
+    "  o[8] := Cond(0, 0, 0, true); o[9] := Cond(7, -2, 3, false);\n"
+    "  v := Mix(@r, 3, 4, 100000); o[10] := v div 65536; o[11] := v mod 65536;\n"
+    "  v := Mix(@r, -3, 9, -5); o[12] := v div 65536; o[13] := v mod 65536;\n"
+    "  v := Mix(@r, 30, 2, 70000); o[14] := v div 65536; o[15] := v mod 65536;\n"
+    "  o[16] := r.a; o[17] := r.b; o[18] := ord(r.f); o[19] := r.n; o[20] := r.k; o[21] := ord(r.ch);\n"
+    "  o[22] := r.c div 3;\n"
+    "  for i := 0 to 7 do o[24 + i] := t[i] * t[7 - i] + i\n"
+    "end;\n"
+    "end.\n";
+
+static const char *PEEP_HARNESS =
+    "        .PROC   HARNESS\n"
+    "        .REF    RUN\n"
+    "        PEA     $7000\n"
+    "        PEA     $7800\n"
+    "        PEA     $7900\n"
+    "        JSR     RUN\n"
+    "        MOVE.L  SP,$70F0\n"
+    "DONE    BRA.S   DONE\n"
+    "        .END\n";
+
+static int cond_model(int a, int b, int c, bool f) {
+    int s = 0;
+    if (a > b && b > c) s += 1;
+    if (a > b || b > c) s += 2;
+    if (!(a > b)) s += 4;
+    if (!(a > b && b > c) || f) s += 8;
+    if (a == b || (b == c && !f)) s += 16;
+    if (f) s += 32; else s += 256;
+    if (!f && (a < 0 || c < 0)) s += 64;
+    while (a < b && s < 1000) { a++; s += 128; }
+    do { c++; s += 1024; } while (!(c >= b || !f || c > 3));
+    return s;
+}
+
+static void test_peephole_preserves_results(void) {
+    printf("test_peephole_preserves_results\n");
+    static uint8_t plain[0x200];
+    uint32_t sizes[2] = { 0, 0 };
+    for (int pass = 0; pass < 2; pass++) {
+        test_peephole_disable = pass == 0 ? P68_RULE_ALL : 0;
+        linker_t *lk = build(PEEP_HARNESS, PEEP_PASCAL);
+        test_peephole_disable = 0;
+        if (!lk) return;
+        const uint8_t *code = linker_get_output(lk, &sizes[pass]);
+        bool parked = run_at(code, sizes[pass], 0x2000);
+        CHECK(parked, "%s code did not run to completion (PC=$%X)", pass ? "optimized" : "plain", cpu.pc);
+        CHECK(r32(OUT + 0xF0) == STACK, "%s code: stack not balanced", pass ? "optimized" : "plain");
+        if (pass == 0) memcpy(plain, ram + OUT, sizeof(plain));
+        else CHECK(memcmp(plain, ram + OUT, sizeof(plain)) == 0, "the peephole pass changed what the code computes");
+        linker_free(lk);
+        free(lk);
+    }
+    CHECK(sizes[1] * 10 < sizes[0] * 9, "optimized code is %u bytes against %u: less than 10%% smaller", sizes[1], sizes[0]);
+    /* Bump(1) and Bump(5): both called; Bump(5) or Bump(1): both called;
+     * (false) and Bump(9), (true) or Bump(9): called all the same. */
+    CHECK(r16(OUT) == 2 + 8, "conditions with calls gave %d, want 10", r16(OUT));
+    CHECK(r16(OUT + 2) == 6, "%d calls made by four conditions, want 6 (a call is never skipped)", r16(OUT + 2));
+    static const int args[8][4] = { {5, 3, 1, 0}, {5, 3, 1, 1}, {1, 3, 5, 0}, {1, 3, 5, 1},
+                                    {2, 2, -4, 0}, {-3, 2, 2, 1}, {0, 0, 0, 1}, {7, -2, 3, 0} };
+    for (int i = 0; i < 8; i++) {
+        int want = cond_model(args[i][0], args[i][1], args[i][2], args[i][3] != 0);
+        CHECK((int16_t)r16(OUT + 4 + 2 * (uint32_t)i) == want, "Cond(%d,%d,%d,%d) = %d, want %d", args[i][0], args[i][1],
+              args[i][2], args[i][3], (int16_t)r16(OUT + 4 + 2 * (uint32_t)i), want);
+    }
+}
+
+/* A nested procedure goes to the segment of the {$S} in force at its own
+ * body, as Apple's compiler places it; the linker then makes the call to
+ * it, and its jump back into the parent, cross the segments. */
+static void test_nested_procedure_segments(void) {
+    printf("test_nested_procedure_segments\n");
+    parser_t p;
+    codegen_t *cg = compile_only(
+        "unit t; interface\n"
+        "procedure Outer(var r: integer);\n"
+        "implementation\n"
+        "{$S one}\n"
+        "procedure Outer;\n"
+        "label 9;\n"
+        "var k: integer;\n"
+        "  {$S two}\n"
+        "  procedure Inner(x: integer);\n"
+        "  begin k := k + x; if k > 5 then goto 9 end;\n"
+        "  {$S one}\n"
+        "begin\n"
+        "  k := 1; Inner(2); Inner(4); k := 100;\n"
+        "9: r := k\n"
+        "end;\n"
+        "procedure Later; begin end;\n"
+        "end.\n", &p);
+    CHECK(cg->num_errors == 0, "%d codegen errors", cg->num_errors);
+    CHECK(cg->num_seg_extents == 3 && strcmp(cg->seg_extents[0].seg, "two") == 0 &&
+          strcmp(cg->seg_extents[1].seg, "one") == 0 && strcmp(cg->seg_extents[2].seg, "one") == 0,
+          "%d pieces in '%s', '%s', ...; want Inner in 'two', Outer and Later in 'one'", cg->num_seg_extents,
+          cg->seg_extents[0].seg, cg->seg_extents[1].seg);
+    CHECK(cg->num_seg_extents == 3 && cg->seg_extents[0].end == cg->seg_extents[1].start &&
+          cg->seg_extents[1].end == cg->seg_extents[2].start && cg->seg_extents[2].end == cg->code_size,
+          "the pieces do not cover the code one after the other");
+    int inner_refs = 0, label_refs = 0;
+    for (int i = 0; i < cg->num_relocs; i++) {
+        if (strncasecmp(cg->relocs[i].symbol, "Inner.Outer.", 12) == 0) inner_refs++;
+        if (strncmp(cg->relocs[i].symbol, "%L9.Outer.", 10) == 0) label_refs++;
+    }
+    CHECK(inner_refs == 2 && label_refs == 1, "%d calls of Inner and %d jumps to label 9 left to the linker; want 2 and 1",
+          inner_refs, label_refs);
+
+    static const char *const order[] = { "", "one", "two", NULL };
+    linker_t *lk = calloc(1, sizeof(linker_t));
+    linker_init(lk);
+    lk->segmented = true;
+    lk->segment_order = order;
+    /* JSR Outer; RTS; and stand-ins for the runtime's %_LSTSG and %_GOTO */
+    static const uint8_t main_code[] = { 0x4E, 0xBA, 0, 0, 0x4E, 0x75, 0x4E, 0x75, 0x4E, 0x75 };
+    cg_symbol_t main_syms[2];
+    memset(main_syms, 0, sizeof(main_syms));
+    strcpy(main_syms[0].name, "%_LSTSG"); main_syms[0].offset = 6;
+    strcpy(main_syms[1].name, "%_GOTO"); main_syms[1].offset = 8;
+    cg_reloc_t main_rel;
+    memset(&main_rel, 0, sizeof(main_rel));
+    strcpy(main_rel.symbol, "Outer");
+    main_rel.offset = 2; main_rel.size = 2; main_rel.pc_relative = true;
+    link_piece_t main_piece = { .start = 0, .end = sizeof(main_code) };
+    link_piece_t pieces[3];
+    memset(pieces, 0, sizeof(pieces));
+    for (int i = 0; i < 3 && i < cg->num_seg_extents; i++) {
+        pieces[i].start = cg->seg_extents[i].start;
+        pieces[i].end = cg->seg_extents[i].end;
+        snprintf(pieces[i].seg, sizeof(pieces[i].seg), "%s", cg->seg_extents[i].seg);
+    }
+    bool ok = linker_load_codegen(lk, "main", main_code, sizeof(main_code), main_syms, 2, &main_rel, 1) &&
+              linker_load_codegen(lk, "unit", cg->code, cg->code_size, cg->globals, cg->num_globals,
+                                  cg->relocs, cg->num_relocs) &&
+              linker_set_module_pieces(lk, 0, &main_piece, 1) && linker_set_module_pieces(lk, 1, pieces, 3);
+    if (ok) {
+        lk->modules[0]->is_program = true;
+        lk->modules[0]->program_entry_off = 0;
+        ok = linker_link(lk);
+    }
+    CHECK(ok, "link failed (%d errors)", linker_get_error_count(lk));
+    for (int i = 0; !ok && i < lk->num_errors; i++) printf("    %s\n", lk->errors[i]);
+    if (ok) {
+        CHECK(lk->num_out_segs == 3, "%d segments, want 3", lk->num_out_segs);
+        int far_calls = 0, far_jumps = 0, near_calls = 0;
+        for (uint32_t i = 0; lk->num_out_segs == 3 && i + 2 <= lk->out_segs[1].size; i += 2) {
+            uint16_t w = (uint16_t)(lk->out_segs[1].code[i] << 8 | lk->out_segs[1].code[i + 1]);
+            if (w == 0x4EAD) far_calls++;
+            if (w == 0x4EBA) near_calls++;
+        }
+        for (uint32_t i = 0; lk->num_out_segs == 3 && i + 2 <= lk->out_segs[2].size; i += 2)
+            if ((lk->out_segs[2].code[i] << 8 | lk->out_segs[2].code[i + 1]) == 0x4EED) far_jumps++;
+        /* Two calls of Inner, and %_LSTSG and %_GOTO in the blank segment. */
+        CHECK(far_calls == 4 && near_calls == 0, "segment 'one' has %d JSR d(A5) and %d JSR d(PC); want 4 and 0",
+              far_calls, near_calls);
+        CHECK(far_jumps == 1, "Inner's GOTO 9 is %d JMP d(A5), want 1", far_jumps);
+        CHECK(lk->num_out_segs == 3 && lk->out_segs[2].size == cg->seg_extents[0].end - cg->seg_extents[0].start,
+              "segment 'two' holds %u bytes, want Inner's %u", lk->out_segs[2].size,
+              cg->seg_extents[0].end - cg->seg_extents[0].start);
+    }
+    linker_free(lk);
+    free(lk);
+    codegen_free(cg);
+    free(cg);
+    parser_free(&p);
+
+    expect_compile_error("a nested procedure declared FORWARD and never defined",
+        "unit t; interface implementation\n"
+        "procedure Outer;\n"
+        "  procedure Inner; forward;\n"
+        "begin end;\n"
+        "end.\n");
+}
+
 int main(void) {
+    test_peephole_rules();
+    test_nested_procedure_segments();
+    test_peephole_preserves_results();
     test_stack_sets();
     test_file_io_encoding();
     test_constant_conditions_and_local_types();

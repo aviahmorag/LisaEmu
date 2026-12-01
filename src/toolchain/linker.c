@@ -1329,7 +1329,8 @@ bool linker_write_relink_table(linker_t *lk, const char *filename) {
             if (sym->type != LSYM_ENTRY || !sym->resolved || sym->is_const || sym->segment_idx != seg) continue;
             char name[9];
             size_t n = 0;
-            for (; sym->name[n] && n < 8; n++) name[n] = (char)toupper((unsigned char)sym->name[n]);
+            /* A nested procedure is `Name.Parent...`: Apple's map has its own name. */
+            for (; sym->name[n] && sym->name[n] != '.' && n < 8; n++) name[n] = (char)toupper((unsigned char)sym->name[n]);
             name[n] = '\0';
             if (strcmp(name, x->name) != 0) continue;
             our_count++;

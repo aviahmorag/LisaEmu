@@ -192,8 +192,9 @@ file (extract Apple's with `scripts/lisafs.py`) and LOADER.TEXT
   A5 links + $1E0 of intrinsic pointers): entry k is at
   `$200 + 2 + 12*segments + 2 + 6*k` (A5). Apple's `JSR $7DA(A5)` is entry
   201 of 24 segments. Entry 0 is the main program.
-- **Linking.** Code is placed per top-level routine (`{$S}`), per `.SEG`
-  range, or per assembly file's CHANGESEG name (`asm_segments`). A
+- **Linking.** Code is placed per routine, nested ones included (`{$S}`),
+  per `.SEG` range, or per assembly file's CHANGESEG name
+  (`asm_segments`). A
   reference inside a segment stays `d16(PC)`; one to another segment
   becomes `d16(A5)` through a jump-table entry (only JSR, JMP, LEA and
   PEA may). Unreferenced routines are dropped.
@@ -229,7 +230,7 @@ ALEX-LINK-LIBHW):
   the global size, code size, entry offset and first filesystem block
   patched into the boot block header. Given Apple's `system.bt_Profile` it
   reproduces the reference disk's boot blocks byte for byte. The code must
-  fit 29 blocks (14,848 bytes); ours is 14,584.
+  fit 29 blocks (14,848 bytes); ours is 12,772.
 - **`system.lld`.** LIBHW's DRIVERS plus the dummy program DRVRMAIN. Our
   DRIVERS is byte-identical to the code in Apple's file. DRVRMAIN is
   linked against the intrinsic library IOSPASLIB as Apple's is (its four
@@ -400,11 +401,23 @@ trip every object file on the disk byte for byte.
   entry table until the library is whole. `asm_renames` renames assembly
   symbols before linking (QuickDraw's `MQVE` is `MOVE`: Apple's build
   patched the object file with libqd/fixmove).
-- **Not like Apple's.** A nested procedure stays in its parent's segment;
-  Apple's compiler places it by its own `{$S}`. Clascal beyond the subset
-  above is a compile error (UUNIVTEXT). Code size: in Sys1Lib our Pascal
-  is 1.4 to 1.95 times Apple's, whose compiler keeps locals, pointers and
-  the unit's data pointer in registers and uses short branches.
+- **Nested procedures and their segment.** A nested procedure is in the
+  segment of the `{$S}` in force at its own body, like any routine
+  (FontMgr's SpokeName is in another segment than FMSwapNIn, which
+  declares it). So the linker places it and resolves what reaches it: a
+  call of a nested procedure, a non-local GOTO and an EXIT of an enclosing
+  procedure are relocations, which stay `d16(PC)` inside a segment and
+  cross segments like any other call or jump. Their targets have linker
+  names no other module can match (`Name.Parent.<scope>.<unit>`,
+  `%L<label>.Proc...`, `%exit.Proc...`: a dotted name is only ever matched
+  exactly). With this every routine Apple's link map of Sys1Lib names is
+  in the segment Apple has it in (930 of 930 that both have).
+- **Not like Apple's.** Clascal beyond the subset above is a compile error
+  (UUNIVTEXT). Code size: see "Code size" below. Apple's compiler keeps
+  locals, WITH and VAR pointers and the unit's data pointer in registers;
+  ours does not. The right operand of a boolean AND/OR in a condition is
+  skipped when the left one decides (see below); Apple always evaluates
+  both.
 - **Not reproduced.** No `{$R+}` range checks (Apple's CHK instructions).
   The UnitBlock's interface text (what the Workshop
   compiler reads when a program USES the unit) has our comment stripping
@@ -523,13 +536,94 @@ after the address it is stored to instead of being saved on the stack; no
 push D2 and D0 straight into PASMATH's argument slots; a boolean function
 result is tested by its pop (`MOVE.B (SP)+,D0; BEQ`); a longint index into
 elements whose size is not a power of two multiplies the low word (`MULS`,
-as in Apple's loader). The code generator still keeps every value in D0
-and uses word branches everywhere; it is about 1.5 times Apple's size.
+as in Apple's loader).
 
 The constant rules look at the last instruction emitted. They assume no
 branch lands between a literal load and the instruction that uses it; no
 construct of the code generator does that today, and the boot and the
 execution tests pass with them, but it is an assumption, not a proof.
+
+### Code size: conditions as branches and the peephole pass
+
+The code generator computes every value through D0 with word branches.
+Two things after it bring the size down (2026-12-01); both are on for
+every target, so every file we build changed with them.
+
+**Conditions as branches.** The condition of IF, WHILE and REPEAT is
+compiled as compare-and-branch: NOT swaps the sense, AND and OR become
+branch chains, and no boolean value is built (`gen_cond_jump`). The right
+operand of AND/OR is then not evaluated when the left one decides. That
+is only done when evaluating the right operand can do nothing but read
+memory; if it calls anything that is not a pure built-in, both operands
+are evaluated and combined as before, as Apple's compiler always does.
+Boolean expressions outside conditions (assignments, arguments) are
+unchanged.
+
+**Peephole pass** (`peep68k.c`, run on each procedure body when it is
+complete). It decodes the body, computes which of D0-D2, A0, A1 and the
+flags are read later along every path (liveness over the body's
+branches), and applies rewrites until nothing changes. A rewrite is
+justified by the instructions alone, never by what the code generator
+meant. Its assumptions, which hold for code this compiler writes: a
+called routine takes nothing in D0-D2/A0-A1 or the flags (a call is
+treated as reading and writing none of them), nothing is returned in them
+at RTS or the epilogue's `JMP (A0)`, and control enters a body only at
+its start, at branch targets inside it, and at the places nested
+procedures jump to. Constants inside a body (strings, set constants, the
+word after a method call) are marked by the code generator and stepped
+over; an instruction the decoder does not know stops the compile.
+
+| Rule (`P68_RULE_*`) | What it does | OTHRWORK bytes it is worth |
+|---|---|---|
+| RELAX | `Bcc.W` to `Bcc.S`; a branch to the next instruction goes | 1,112 |
+| TST | `TST Dn` after an instruction that set the same flags; a value loaded only to be tested is tested in memory | 358 |
+| EXT | `EXT` whose result nobody reads | 750 |
+| DEAD | a register load nobody reads | 234 |
+| FORWARD | `MOVE x,Dn; MOVE Dn,y` is `MOVE x,y`; `MOVEQ #0` then a store is `CLR` | 1,388 |
+| RMW | `MOVE x,D0; ADDQ #1,D0; MOVE D0,x` is `ADDQ #1,x` (also SUB, AND, OR, a variable operand) | 258 |
+| CMPMEM | `MOVE x,D0; CMPI #c,D0` is `CMPI #c,x` | 24 |
+| RETARGET | the left operand waits in D2 or on the stack while the right one goes through D0 into D1: the right one is computed straight into D1 | 1,638 |
+| OPMEM | `MOVE x,D1; CMP D1,D0` is `CMP x,D0` (also ADD, SUB, AND, OR, MULS, DIVS); `MOVEQ #0,D1; CMP D1,D0` is `TST D0` | 626 |
+| ADDR | `ADDA.W #n,A0` / `LEA d(A6),A0` / `MOVEA.L An,A0` folded into the one operand that uses A0 | 1,198 |
+| PUSHPOP | a register pushed and popped around code that leaves it alone | 158 |
+
+The last column is how much bigger Sys1Lib's OTHRWORK gets with that one
+rule left out (the rules feed each other, so the numbers do not add up).
+`LISAEMU_PEEPHOLE_OFF=<hex mask>` leaves rules out of a build
+(`FFFFFFFF`: no pass), to find which one a miscompile comes from.
+
+Evidence: `test_peephole_rules` runs each rule's pattern, and patterns a
+rule must refuse (a register still read, a jump into the middle), on the
+68000 core before and after and compares memory;
+`test_peephole_preserves_results` compiles one Pascal unit with and
+without the pass and compares what it computes; every other execution
+test and `make check` run optimized code. Paths the boot and the tests
+never take are covered only by the pass's own reasoning.
+
+Sizes in bytes of code, before (commit 0711ff7) and after:
+
+| | Before | After | Apple's |
+|---|---|---|---|
+| Boot loader (`system.bt_Profile`; limit 14,848) | 14,584 | 12,772 | 11,512 |
+| Kernel `system.os`, all 24 segments | 297,386 | 240,314 | 181 K |
+| Kernel's largest segment (`ni_scAve`) | | 20,818 | |
+| `iospaslib.obj` PASIOLIB | 31,120 | 25,376 | |
+| `iospaslib.obj` PASLIB1 / SgPASini | 5,890 / 7,226 | 5,696 / 6,070 | |
+| `iospaslib.obj`, all | 44,236 | 37,142 | 30,488 |
+| `system.shell` | 11,106 | 9,674 | 7,338 |
+| `system.cd_Profile` / `_Console` / `_Sony` | 6,606 / 5,866 / 4,784 | 6,106 / 5,284 / 4,134 | 5,422 / 4,646 / 3,314 |
+| `Sys1Lib.Obj`, the 22 segments compiled | 241,970 | 200,578 | 156,010 |
+| Sys1Lib `OTHRWORK` (limit 32,759) | 36,520 | 27,966 | 20,610 |
+| Sys1Lib `WORKSET` | 31,126 | 24,252 | 18,674 |
+
+The per-segment sizes of Sys1Lib are in `docs/SUBSTITUTION.md`. The
+kernel's segments after: blank 8,332, init 14,892, initcd 16,884, fs3
+11,380, fs4 13,642, debugRes 2,130, kr_prims 17,418, ProcStar 15,062,
+ProcComm 1,532, kr_spare 1,052, ProcTerm 3,104, fs1 14,388, MeasSeg
+1,968, kr_mmgr 17,630, dsegs 12,402, EventSeg 3,458, excep_nr 1,878,
+timemgr 1,654, krgenio 6,856, fs7 18,442, ni_scAve 20,818, kr_fs 18,838,
+fs2 16,388, fs5 166. With only the conditions change and no peephole
+pass, OTHRWORK is 35,220.
 
 Known defects (not fixed): an absolute reference to a `.DEF`'d
 code label in a destination operand is assembled as a plain absolute

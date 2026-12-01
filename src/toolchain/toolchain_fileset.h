@@ -2,6 +2,7 @@
 #define TOOLCHAIN_FILESET_H
 
 #include <stdbool.h>
+#include "linker.h"
 
 /*
  * Shared file/directory exclusion rules used by every source-enumeration
@@ -34,5 +35,19 @@ void tc_truncate_to_interface(char *source);
  * marker is missing. */
 char *tc_excerpt_text(const char *text, const char *from, const char *to, const char *prelude,
                       const char *const *replace, const char *append);
+
+/* True if the first non-blank lines of `path` look like assembly source
+ * (a comment, a directive, or `NAME .EQU value`). */
+bool tc_file_starts_like_assembly(const char *path);
+
+/* Does the file name of `path` contain `module` as a whole word? This is
+ * how a target's module and segment lists name source files. */
+bool tc_path_names_module(const char *path, const char *module);
+
+/* Addresses in Apple's library file of every routine Apple's link map
+ * names: see the definition. Returns a malloc'd array of *count rows
+ * (the first *entries_out are the entry points), NULL after printing why. */
+link_extern_t *tc_apple_segment_addresses(const char *entries_path, const char *map_path, const char *library,
+                                          int *count, int *entries_out, int *located_out, int *unlocated_out);
 
 #endif

@@ -27,6 +27,7 @@ TOOL_SOURCES = $(TOOLDIR)/asm68k.c \
                $(TOOLDIR)/pascal_lexer.c \
                $(TOOLDIR)/pascal_parser.c \
                $(TOOLDIR)/pascal_codegen.c \
+               $(TOOLDIR)/peep68k.c \
                $(TOOLDIR)/linker.c \
                $(TOOLDIR)/bootrom.c \
                $(TOOLDIR)/toolchain_fileset.c \
@@ -95,6 +96,7 @@ AUDIT_SRC = $(TOOLDIR)/audit_toolchain.c \
             $(TOOLDIR)/pascal_parser.c \
             $(TOOLDIR)/pascal_lexer.c \
             $(TOOLDIR)/pascal_codegen.c \
+            $(TOOLDIR)/peep68k.c \
             $(TOOLDIR)/asm68k.c \
             $(TOOLDIR)/toolchain_fileset.c
 
@@ -142,7 +144,7 @@ $(TEST_M68K): $(SRCDIR)/test_m68k.c $(SRCDIR)/m68k.c $(SRCDIR)/m68k.h | $(BUILDD
 
 TEST_TOOLCHAIN = $(BUILDDIR)/test_toolchain
 
-$(TEST_TOOLCHAIN): $(TOOLDIR)/test_toolchain.c $(TOOLDIR)/pascal_lexer.c $(TOOLDIR)/pascal_parser.c $(TOOLDIR)/pascal_codegen.c $(TOOLDIR)/asm68k.c $(TOOLDIR)/linker.c $(SRCDIR)/m68k.c | $(BUILDDIR)
+$(TEST_TOOLCHAIN): $(TOOLDIR)/test_toolchain.c $(TOOLDIR)/pascal_lexer.c $(TOOLDIR)/pascal_parser.c $(TOOLDIR)/pascal_codegen.c $(TOOLDIR)/peep68k.c $(TOOLDIR)/asm68k.c $(TOOLDIR)/linker.c $(SRCDIR)/m68k.c | $(BUILDDIR)
 	$(CC) $(CFLAGS) -o $@ $^
 
 TEST_INTRINSIC = $(BUILDDIR)/test_intrinsic

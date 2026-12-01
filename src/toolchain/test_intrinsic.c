@@ -370,7 +370,114 @@ static void test_library_with_apple_segments(void) {
     free(lk);
 }
 
+static void write_text(const char *path, const char *text) {
+    FILE *f = fopen(path, "w");
+    CHECK(f != NULL, "cannot write %s", path);
+    if (!f) return;
+    fputs(text, f);
+    fclose(f);
+}
+
+/* Which files are assembly, and which file a module or segment list names. */
+static void test_source_file_recognition(void) {
+    static const struct { const char *text; bool is_asm; const char *what; } files[] = {
+        { "DEBUGF  .EQU    1\n        .PROC   X\n", true, "INTRASM starts with NAME .EQU value" },
+        { "\n\n; a comment\n", true, "a comment line" },
+        { "        .PROC   INIT\n", true, "a directive" },
+        { "        PAGE\n        .INCLUDE x\n", true, "PAGE, then a directive" },
+        { "{ header }\nUNIT Storage;\n", false, "a Pascal unit" },
+        { "PROGRAM Shell;\n", false, "a Pascal program" },
+        { "x := 1;\n", false, "a name followed by something that is no directive" },
+        { "label 1.5\n", false, "a name followed by a number" },
+    };
+    const char *path = "build/test_probe.txt";
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        write_text(path, files[i].text);
+        CHECK(tc_file_starts_like_assembly(path) == files[i].is_asm, "%s: taken for %s", files[i].what,
+              files[i].is_asm ? "Pascal" : "assembly");
+    }
+    remove(path);
+    CHECK(!tc_file_starts_like_assembly("build/no-such-file.txt"), "a missing file is not assembly");
+
+    CHECK(tc_path_names_module("LIBS/LIBQD/libqd-GRAFASM.TEXT.unix.txt", "GRAFASM"), "module in the file name");
+    CHECK(tc_path_names_module("LIBS/LIBQD/libqd-grafasm.text.unix.txt", "GRAFASM"), "the match ignores case");
+    CHECK(tc_path_names_module("GRAFASM.TEXT", "GRAFASM"), "module at the start of the name");
+    CHECK(!tc_path_names_module("LIBS/LIBQD/libqd-GRAFASM2.TEXT.unix.txt", "GRAFASM"), "GRAFASM2 is not GRAFASM");
+    CHECK(!tc_path_names_module("LIBS/LIBFM/libfm-FMGRASM.TEXT.unix.txt", "ASM"), "ASM is not a word of FMGRASM");
+    CHECK(!tc_path_names_module("LIBS/GRAFASM/libqd-OTHER.TEXT.unix.txt", "GRAFASM"), "folder names do not count");
+    CHECK(tc_path_names_module("libhw-DRIVERS.TEXT.unix.txt", "libhw-DRIVERS"), "a key with its library prefix");
+    CHECK(!tc_path_names_module("libhw-DRIVERS.TEXT.unix.txt", "libqd-DRIVERS"), "another library's file");
+}
+
+/* Routines of Apple's segments are located through Apple's link map, piece
+ * by piece: only between entry routines the file moves by the same amount. */
+static void test_apple_segment_addresses(void) {
+    const char *entries = "build/test_locate.entries", *map = "build/test_locate.map";
+    write_text(entries,
+        "S ONE 20\n"
+        "E FIRST 280008\nE SECOND 28000C\nE THIRD 280010\n"
+        "R FIRST 280018\nR SECOND 280078\nR THIRD 2800B8\n");
+    /* The file has SECOND and THIRD $10 lower than the map says. */
+    const char *good =
+        "ONE      : FIRST    at 00000018\n"
+        "ONE      : MID      at 00000040\n"
+        "ONE      : SECOND   at 00000088\n"
+        "ONE      : LATE     at 000000A0\n"
+        "ONE      : THIRD    at 000000C8\n"
+        "ONE      : TAIL     at 000000E0\n"
+        "OTHER    : ELSEWHER at 00000020\n"
+        "FIRST - FIRST @ ONE : 00000018 JT: 00280008\n"
+        "SECOND - SECOND @ ONE : 00000088 JT: 0028000C\n"
+        "THIRD - THIRD @ ONE : 000000C8 JT: 00280010\n";
+    write_text(map, good);
+    int count = 0, nentries = 0, located = 0, unlocated = 0;
+    link_extern_t *rows = tc_apple_segment_addresses(entries, map, "TESTLIB", &count, &nentries, &located, &unlocated);
+    CHECK(rows != NULL, "a consistent map and entry table are accepted");
+    if (rows) {
+        CHECK(nentries == 3 && located == 2 && unlocated == 1,
+              "%d entries, %d located, %d not; want 3, 2, 1", nentries, located, unlocated);
+        uint32_t late = 0, tail = 0;
+        bool mid = false, elsewhere = false;
+        for (int i = 0; i < count; i++) {
+            if (strcmp(rows[i].name, "LATE") == 0) late = rows[i].address;
+            if (strcmp(rows[i].name, "TAIL") == 0) tail = rows[i].address;
+            if (strcmp(rows[i].name, "MID") == 0) mid = true;
+            if (strcmp(rows[i].name, "ELSEWHER") == 0) elsewhere = true;
+            if (i < nentries) CHECK(rows[i].entry && strcmp(rows[i].seg, "ONE") == 0, "row %d is an entry of ONE", i);
+            else CHECK(!rows[i].entry, "row %d is not an entry", i);
+        }
+        CHECK(late == 0x280090, "LATE, between two entries moved by -$10, is at $%X, want $280090", late);
+        CHECK(tail == 0x2800D0, "TAIL, after the last entry, is at $%X, want $2800D0", tail);
+        CHECK(!mid, "MID lies between entries moved by different amounts: it must not be located");
+        CHECK(!elsewhere, "a routine of a segment the file does not have must not be located");
+        free(rows);
+    }
+    /* A map of another build: an entry's jump-table address differs. */
+    write_text(map,
+        "ONE      : FIRST    at 00000018\n"
+        "FIRST - FIRST @ ONE : 00000018 JT: 00280008\n"
+        "SECOND - SECOND @ ONE : 00000088 JT: 00280014\n"
+        "THIRD - THIRD @ ONE : 000000C8 JT: 00280010\n");
+    rows = tc_apple_segment_addresses(entries, map, "TESTLIB", &count, &nentries, &located, &unlocated);
+    CHECK(rows == NULL, "a map whose entry is at another address must be refused");
+    free(rows);
+    /* A map that lacks an entry of the file. */
+    write_text(map,
+        "ONE      : FIRST    at 00000018\n"
+        "FIRST - FIRST @ ONE : 00000018 JT: 00280008\n");
+    rows = tc_apple_segment_addresses(entries, map, "TESTLIB", &count, &nentries, &located, &unlocated);
+    CHECK(rows == NULL, "a map with fewer entries than the file must be refused");
+    free(rows);
+    remove(map);
+    rows = tc_apple_segment_addresses(entries, map, "TESTLIB", &count, &nentries, &located, &unlocated);
+    CHECK(rows == NULL, "a missing map must be refused");
+    free(rows);
+    remove(entries);
+}
+
 int main(void) {
+    test_source_file_recognition();
+    test_apple_segment_addresses();
     test_source_text_helpers();
     test_program_imports();
     test_entry_order();

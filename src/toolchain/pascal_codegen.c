@@ -14,6 +14,7 @@
  */
 
 #include "pascal_codegen.h"
+#include "peep68k.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -133,6 +134,19 @@ static void patch16(codegen_t *cg, uint32_t offset, uint16_t val) {
 }
 
 
+
+/* Bytes [start, here) of the procedure being compiled are data, not
+ * instructions: the peephole pass must step over them. */
+static void apple_mark_data(codegen_t *cg, uint32_t start) {
+    if (cg->scope_depth == 0 || cg->code_size == start) return;
+    if (cg->num_data_marks >= CODEGEN_MAX_DATA_MARKS) {
+        cg_error(cg, 0, "too many constants inside one procedure");
+        return;
+    }
+    cg->data_marks[cg->num_data_marks].start = start;
+    cg->data_marks[cg->num_data_marks].end = cg->code_size;
+    cg->num_data_marks++;
+}
 
 /* Record current code position as a label target */
 #define HERE(cg) ((cg)->code_size)
@@ -1486,6 +1500,8 @@ static int apple_alloc_temp(codegen_t *cg, int size, int line) {
 }
 static void apple_emit_nonlocal_arrival(codegen_t *cg, cg_scope_t *sc, int sp_temp);
 static uint32_t apple_emit_nonlocal_jump(codegen_t *cg, int hops);
+static void apple_define_body_symbol(codegen_t *cg, const char *name, int line);
+static void apple_note_segment(codegen_t *cg, ast_node_t *d);
 static void add_local_fixup(codegen_t *cg, int kind, int target, int label,
                             uint32_t patch, uint32_t lea_patch, int line);
 static void resolve_local_fixups(codegen_t *cg, int kind, int target, int label,
@@ -2180,16 +2196,17 @@ static bool peep_drop_saved_d0(codegen_t *cg, uint32_t push_at) {
     return true;
 }
 
-/* Branch (word form) when the condition just evaluated into D0 is false;
- * the caller emits the displacement. Apple ABI: when that condition was a
- * comparison, drop its Scc/NEG/EXT tail and branch on the CMP's flags. */
-static void emit_branch_if_false(codegen_t *cg) {
+/* Branch (word form) when the condition just evaluated into D0 equals
+ * `sense`; the caller emits the displacement. Apple ABI: when that
+ * condition was a comparison, drop its Scc/NEG/EXT tail and branch on the
+ * CMP's flags. */
+static void emit_branch_if(codegen_t *cg, bool sense) {
     if (cg->peep_scc_end != 0 && cg->peep_scc_end == cg->code_size) {
         int cc = (cg->peep_scc_opcode >> 8) & 0xF;
         cg->code_size -= 8;
         cg->const_load_end = 0; cg->ext_l_end = 0;
         cg->peep_scc_end = 0;
-        emit16(cg, (uint16_t)(0x6000 | ((cc ^ 1) << 8)));  /* B<not cc>.W */
+        emit16(cg, (uint16_t)(0x6000 | ((sense ? cc : cc ^ 1) << 8)));  /* Bcc.W */
         return;
     }
     if (cg->peep_bytepop_end != 0 && cg->peep_bytepop_end == cg->code_size) {
@@ -2199,11 +2216,11 @@ static void emit_branch_if_false(codegen_t *cg) {
         cg->const_load_end = 0; cg->ext_l_end = 0;
         cg->peep_bytepop_end = 0;
         emit16(cg, 0x101F);  /* MOVE.B (SP)+,D0 */
-        emit16(cg, 0x6700);  /* BEQ.W */
+        emit16(cg, sense ? 0x6600 : 0x6700);  /* BNE.W / BEQ.W */
         return;
     }
     emit16(cg, 0x4A40);  /* TST.W D0 */
-    emit16(cg, 0x6700);  /* BEQ.W */
+    emit16(cg, sense ? 0x6600 : 0x6700);  /* BNE.W / BEQ.W */
 }
 
 /* Callee symbol for a call relocation. P128k: `Recover` is nested in many
@@ -2263,6 +2280,44 @@ static void resolve_local_fixups(codegen_t *cg, int kind, int target, int label,
         cg->local_fixups[i] = cg->local_fixups[--cg->num_local_fixups];
         i--;
     }
+}
+
+/* Linker names of things private to a procedure: a nested procedure, a
+ * label a nested procedure jumps to, the exit point it leaves through.
+ * They carry the procedure's scope id and the unit's id, so no two are
+ * alike, and a dot, which the linker matches exactly and never by its
+ * first 8 characters. The nested procedure's own name comes first: that
+ * is the name Apple's link map has for it. */
+static void apple_private_name(codegen_t *cg, char *out, size_t out_size, const char *what,
+                               const char *owner, int scope_id, int line) {
+    int n = snprintf(out, out_size, "%s.%s.%d.%d", what, owner, scope_id, cg->apple_unit_id);
+    if (n < 0 || (size_t)n >= out_size)
+        cg_error(cg, line, "the linker name of '%s' in '%s' is too long", what, owner);
+}
+
+static void apple_nested_name(codegen_t *cg, cg_proc_sig_t *sig, char *out, size_t out_size, int line) {
+    apple_private_name(cg, out, out_size, sig->name, sig->parent_proc, sig->owner_scope, line);
+}
+
+static void apple_label_name(codegen_t *cg, cg_scope_t *sc, int label, char *out, size_t out_size, int line) {
+    char what[16];
+    if (label < 0) snprintf(what, sizeof(what), "%%exit");
+    else snprintf(what, sizeof(what), "%%L%d", label);
+    apple_private_name(cg, out, out_size, what, sc->proc_name, sc->id, line);
+}
+
+/* A 16-bit PC-relative field at `offset` the linker points at `symbol`. */
+static void apple_add_pc_reloc(codegen_t *cg, const char *symbol, uint32_t offset, int line) {
+    if (cg->num_relocs >= CODEGEN_MAX_RELOCS) {
+        cg_error(cg, line, "too many relocations");
+        return;
+    }
+    cg_reloc_t *r = &cg->relocs[cg->num_relocs++];
+    memset(r, 0, sizeof(*r));
+    snprintf(r->symbol, sizeof(r->symbol), "%s", symbol);
+    r->offset = offset;
+    r->size = 2;
+    r->pc_relative = true;
 }
 
 /* Apple ABI: push the static link for a call to nested procedure `sig`,
@@ -2327,12 +2382,11 @@ static void apple_push_proc_arg(codegen_t *cg, ast_node_t *arg) {
         emit16(cg, 0x2F28); emit16(cg, 4);      /* MOVE.L 4(A0),-(SP) — address */
         emit16(cg, 0x2F10);                     /* MOVE.L (A0),-(SP) — static link */
     } else if (sig->owner_scope) {
+        char target[64];
+        apple_nested_name(cg, sig, target, sizeof(target), arg->line);
         emit16(cg, 0x487A);                     /* PEA d16(PC) */
         emit16(cg, 0);
-        if (sig->local_entry >= 0)
-            patch_pc16(cg, cg->code_size - 2, (uint32_t)sig->local_entry, arg->line);
-        else
-            add_local_fixup(cg, CG_FIX_CALL, (int)(sig - cg->proc_sigs), 0, cg->code_size - 2, 0, arg->line);
+        apple_add_pc_reloc(cg, target, cg->code_size - 2, arg->line);
         apple_push_static_link(cg, sig, arg->line);
     } else {
         if (cg->num_relocs >= CODEGEN_MAX_RELOCS) {
@@ -2365,13 +2419,14 @@ static void emit_jsr_symbol(codegen_t *cg, cg_proc_sig_t *sig, const char *name)
         return;
     }
     if (sig && sig->owner_scope) {
+        /* The linker places a nested procedure by its own segment, so
+         * the call is its to resolve. */
+        char target[64];
+        apple_nested_name(cg, sig, target, sizeof(target), 0);
         apple_push_static_link(cg, sig, 0);
         emit16(cg, 0x4EBA);  /* JSR d16(PC) */
         emit16(cg, 0);
-        if (sig->local_entry >= 0)
-            patch_pc16(cg, cg->code_size - 2, (uint32_t)sig->local_entry, 0);
-        else
-            add_local_fixup(cg, CG_FIX_CALL, (int)(sig - cg->proc_sigs), 0, cg->code_size - 2, 0, 0);
+        apple_add_pc_reloc(cg, target, cg->code_size - 2, 0);
         return;
     }
     if (cg->num_relocs >= CODEGEN_MAX_RELOCS) {
@@ -3279,6 +3334,7 @@ static void gen_expression(codegen_t *cg, ast_node_t *node) {
             emit8(cg, (uint8_t)len);
             for (int i = 0; i < len; i++) emit8(cg, node->str_val[i]);
             if (cg->code_size % 2) emit8(cg, 0); /* pad to word */
+            apple_mark_data(cg, str_start);
             /* Patch displacement and branch */
             patch16(cg, disp_pos, (uint16_t)(str_start - after + 2));
             patch16(cg, bra_pos, (uint16_t)(cg->code_size - after - 2));
@@ -4136,8 +4192,10 @@ static void gen_expression(codegen_t *cg, ast_node_t *node) {
                 } else {
                     cg->scopes[owner].exit_nonlocal = true;
                     cg->scopes[owner].nonlocal_target = true;
+                    char target[64];
+                    apple_label_name(cg, &cg->scopes[owner], -1, target, sizeof(target), node->line);
                     uint32_t patch = apple_emit_nonlocal_jump(cg, (cg->scope_depth - 1) - owner);
-                    add_local_fixup(cg, CG_FIX_EXIT, cg->scopes[owner].id, 0, patch, 0, node->line);
+                    apple_add_pc_reloc(cg, target, patch, node->line);
                 }
                 break;
             }
@@ -5357,6 +5415,7 @@ static void apple_gen_method_call(codegen_t *cg, ast_node_t *node) {
     emit_push_d0(cg, at, 0x2F00);                   /* MOVE.L D0,-(SP) — SELF */
     emit16(cg, 0x4E95);                             /* JSR (A5) */
     emit16(cg, (uint16_t)(sig->method_level << 8 | sig->method_number));
+    apple_mark_data(cg, cg->code_size - 2);
     cg->const_load_end = 0; cg->ext_l_end = 0;
     cg->peep_read_end = 0; cg->peep_adda_end = 0; cg->peep_scc_end = 0;
     apple_pop_result(cg, sig);
@@ -5760,13 +5819,93 @@ static bool apple_gen_large_set_assign(codegen_t *cg, ast_node_t *lhs, ast_node_
     gen_lvalue_addr(cg, lhs);
     emit16(cg, 0x43FA); emit16(cg, 6);              /* LEA const(PC),A1 */
     emit16(cg, 0x6000); emit16(cg, (uint16_t)(lt->size + 2));  /* BRA.W over the constant */
+    uint32_t const_at = cg->code_size;
     for (int i = 0; i < lt->size; i++) emit8(cg, bytes[i]);
+    apple_mark_data(cg, const_at);
     emit16(cg, (uint16_t)(0x7000 | (lt->size / 2 - 1)));       /* MOVEQ #words-1,D0 */
     emit16(cg, 0x30D9);                             /* MOVE.W (A1)+,(A0)+ */
     emit16(cg, 0x51C8); emit16(cg, 0xFFFC);         /* DBRA D0,loop */
     cg->const_load_end = 0; cg->ext_l_end = 0;
     cg->peep_read_end = 0; cg->peep_adda_end = 0; cg->peep_scc_end = 0;
     return true;
+}
+
+/* Branches of one condition that wait for their target. */
+#define CG_COND_MAX 96
+typedef struct { uint32_t at[CG_COND_MAX]; int n; } cond_list_t;
+
+static void cond_land_at(codegen_t *cg, cond_list_t *list, uint32_t target) {
+    for (int i = 0; i < list->n; i++)
+        patch16(cg, list->at[i], (uint16_t)((int32_t)target - (int32_t)list->at[i]));
+    list->n = 0;
+}
+
+/* Could evaluating `n` do anything but read? (A call of anything that is
+ * not a pure built-in.) */
+static bool apple_has_side_effects(codegen_t *cg, ast_node_t *n) {
+    if (!n) return false;
+    if (n->type == AST_FUNC_CALL || n->type == AST_CALL) {
+        static const char *const pure[] = { "ORD", "ORD4", "CHR", "ABS", "SIZEOF", "LENGTH", "ODD",
+                                            "POINTER", "SUCC", "PRED", NULL };
+        bool is_pure = strcmp(n->str_val, "METHOD") != 0 && !find_proc_sig(cg, n->name);
+        if (is_pure) {
+            is_pure = false;
+            for (int i = 0; pure[i]; i++)
+                if (str_eq_nocase(n->name, pure[i])) is_pure = true;
+        }
+        if (!is_pure) return true;
+    }
+    bool any = false, nested = false;
+    apple_scan_calls(cg, n, &any, &nested);
+    if (any) return true;
+    for (int i = 0; i < n->num_children; i++)
+        if (apple_has_side_effects(cg, n->children[i])) return true;
+    return false;
+}
+
+/* Evaluate the boolean `n` and branch when it equals `sense`; fall through
+ * otherwise. The branches are added to `out`. NOT, AND and OR become
+ * branches instead of values; the right operand of AND/OR is skipped when
+ * the left one decides, which is only done when evaluating it can do
+ * nothing but read (Apple's compiler always evaluates both). */
+static void gen_cond_jump(codegen_t *cg, ast_node_t *n, bool sense, cond_list_t *out) {
+    long known;
+    if (apple_const_eval(cg, n, &known)) {
+        if ((known != 0) != sense) return;
+        emit16(cg, 0x6000);                 /* BRA.W */
+    } else if (n->type == AST_UNARY_OP && n->op == TOK_NOT && n->num_children == 1 &&
+               apple_operand_is_boolean(cg, n->children[0])) {
+        gen_cond_jump(cg, n->children[0], !sense, out);
+        return;
+    } else if (n->type == AST_BINARY_OP && (n->op == TOK_AND || n->op == TOK_OR) && n->num_children == 2 &&
+               apple_operand_is_boolean(cg, n->children[0]) && apple_operand_is_boolean(cg, n->children[1]) &&
+               !apple_is_set_expr(cg, n->children[0]) && !apple_is_set_expr(cg, n->children[1]) &&
+               !apple_has_side_effects(cg, n->children[1])) {
+        /* AND branching on false, OR branching on true: either operand decides. */
+        if ((n->op == TOK_AND) != sense) {
+            gen_cond_jump(cg, n->children[0], sense, out);
+            gen_cond_jump(cg, n->children[1], sense, out);
+        } else {
+            cond_list_t skip;
+            skip.n = 0;
+            gen_cond_jump(cg, n->children[0], !sense, &skip);
+            gen_cond_jump(cg, n->children[1], sense, out);
+            cond_land_at(cg, &skip, cg->code_size);
+            cg->const_load_end = 0; cg->ext_l_end = 0;
+            cg->peep_read_end = 0; cg->peep_adda_end = 0; cg->peep_scc_end = 0; cg->peep_bytepop_end = 0;
+        }
+        return;
+    } else {
+        gen_expression(cg, n);
+        emit_branch_if(cg, sense);
+    }
+    if (out->n >= CG_COND_MAX) {
+        cg_error(cg, n->line, "condition has too many terms");
+        emit16(cg, 0);
+        return;
+    }
+    out->at[out->n++] = cg->code_size;
+    emit16(cg, 0);
 }
 
 static void gen_statement(codegen_t *cg, ast_node_t *node) {
@@ -6322,8 +6461,12 @@ static void gen_statement(codegen_t *cg, ast_node_t *node) {
             lsc->labels[li].offset = (int32_t)cg->code_size;
             lsc->labels[li].sp_temp = cg->apple_sp_temp;
             resolve_local_fixups(cg, CG_FIX_LABEL, lsc->id, lbl, cg->code_size, cg->apple_sp_temp);
-            if (lsc->labels[li].nonlocal)
+            if (lsc->labels[li].nonlocal) {
+                char name[64];
+                apple_label_name(cg, lsc, lbl, name, sizeof(name), node->line);
+                apple_define_body_symbol(cg, name, node->line);
                 apple_emit_nonlocal_arrival(cg, lsc, cg->apple_sp_temp);
+            }
             if (node->num_children > 0)
                 gen_statement(cg, node->children[0]);
             break;
@@ -6344,9 +6487,10 @@ static void gen_statement(codegen_t *cg, ast_node_t *node) {
                 /* The label's own arrival code re-bases SP. */
                 osc->labels[li].nonlocal = true;
                 osc->nonlocal_target = true;
+                char target[64];
+                apple_label_name(cg, osc, lbl, target, sizeof(target), node->line);
                 uint32_t patch = apple_emit_nonlocal_jump(cg, (cg->scope_depth - 1) - owner);
-                add_local_fixup(cg, CG_FIX_LABEL, osc->id, lbl, patch, 0, node->line);
-                cg->local_fixups[cg->num_local_fixups - 1].sp_temp = -1;
+                apple_add_pc_reloc(cg, target, patch, node->line);
                 break;
             }
             if (osc->labels[li].offset >= 0) {
@@ -6383,10 +6527,9 @@ static void gen_statement(codegen_t *cg, ast_node_t *node) {
                 else if (node->num_children > 2) gen_statement(cg, node->children[2]);
                 break;
             }
-            gen_expression(cg, node->children[0]);
-            emit_branch_if_false(cg);  /* to else_branch */
-            uint32_t else_pos = cg->code_size;
-            emit16(cg, 0);       /* displacement - patch later */
+            cond_list_t to_else;
+            to_else.n = 0;
+            gen_cond_jump(cg, node->children[0], false, &to_else);
 
             gen_statement(cg, node->children[1]);
 
@@ -6395,23 +6538,22 @@ static void gen_statement(codegen_t *cg, ast_node_t *node) {
                 uint32_t end_pos = cg->code_size;
                 emit16(cg, 0);
                 align_code(cg);
-                patch16(cg, else_pos, (uint16_t)(cg->code_size - else_pos));
+                cond_land_at(cg, &to_else, cg->code_size);
                 gen_statement(cg, node->children[2]);
                 align_code(cg);
                 patch16(cg, end_pos, (uint16_t)(cg->code_size - end_pos));
             } else {
                 align_code(cg);
-                patch16(cg, else_pos, (uint16_t)(cg->code_size - else_pos));
+                cond_land_at(cg, &to_else, cg->code_size);
             }
             break;
         }
 
         case AST_WHILE: {
             uint32_t loop_start = cg->code_size;
-            gen_expression(cg, node->children[0]);
-            emit_branch_if_false(cg);  /* to end_while */
-            uint32_t end_pos = cg->code_size;
-            emit16(cg, 0);
+            cond_list_t to_end;
+            to_end.n = 0;
+            gen_cond_jump(cg, node->children[0], false, &to_end);
 
             gen_statement(cg, node->children[1]);
             align_code(cg);
@@ -6419,7 +6561,7 @@ static void gen_statement(codegen_t *cg, ast_node_t *node) {
             emit16(cg, (uint16_t)((int32_t)loop_start - (int32_t)cg->code_size));
 
             align_code(cg);
-            patch16(cg, end_pos, (uint16_t)(cg->code_size - end_pos));
+            cond_land_at(cg, &to_end, cg->code_size);
             break;
         }
 
@@ -6429,9 +6571,10 @@ static void gen_statement(codegen_t *cg, ast_node_t *node) {
             for (int i = 0; i < node->num_children - 1; i++) {
                 gen_statement(cg, node->children[i]);
             }
-            gen_expression(cg, node->children[node->num_children - 1]);
-            emit_branch_if_false(cg);  /* to loop_start */
-            emit16(cg, (uint16_t)((int32_t)loop_start - (int32_t)cg->code_size));
+            cond_list_t to_start;
+            to_start.n = 0;
+            gen_cond_jump(cg, node->children[node->num_children - 1], false, &to_start);
+            cond_land_at(cg, &to_start, loop_start);
             break;
         }
 
@@ -7448,6 +7591,7 @@ static uint32_t apple_emit_nonlocal_jump(codegen_t *cg, int hops) {
     emit16(cg, 0);
     uint32_t patch = cg->code_size - 2;
     emit16(cg, 0);                               /* Apple's compiler emits this word after the jump */
+    apple_mark_data(cg, cg->code_size - 2);
     return patch;
 }
 
@@ -7463,6 +7607,100 @@ static void apple_emit_stack_probe(codegen_t *cg, int frame_size, int line) {
     }
     emit16(cg, 0x4A6F);                             /* TST.W d16(SP) */
     emit16(cg, (uint16_t)(int16_t)(-(frame_size + 0x1000)));
+}
+
+/* Give the current code position inside the open procedure body a linker
+ * name (a place a nested procedure jumps to). */
+static void apple_define_body_symbol(codegen_t *cg, const char *name, int line) {
+    cg_symbol_t *s = add_global_sym(cg, name, NULL);
+    if (!s || cg->num_body_syms >= CODEGEN_MAX_BODY_SYMS) {
+        cg_error(cg, line, "too many places in one procedure that nested procedures jump to");
+        return;
+    }
+    s->offset = (int)cg->code_size;
+    cg->body_syms[cg->num_body_syms++] = (int)(s - cg->globals);
+}
+
+/* Run the peephole pass over the body just generated, [start, here), and
+ * move everything that points into it. */
+static void apple_optimize_body(codegen_t *cg, uint32_t start, int line) {
+    uint32_t end = cg->code_size;
+    if (cg->peephole_disable == P68_RULE_ALL || cg->num_errors || end <= start ||
+        end > CODEGEN_MAX_OUTPUT)
+        return;
+    cg_scope_t *sc = current_scope(cg);
+    uint32_t *map = malloc((end - start + 1) * sizeof(uint32_t));
+    uint32_t *opaque = malloc(((size_t)cg->num_relocs + 2 * (size_t)cg->num_local_fixups + 1) * sizeof(uint32_t));
+    uint32_t entries[CODEGEN_MAX_BODY_SYMS];
+    p68_range_t *data = malloc(((size_t)cg->num_data_marks + 1) * sizeof(p68_range_t));
+    if (!map || !opaque || !data) {
+        cg_error(cg, line, "out of memory in the peephole pass");
+        free(map); free(opaque); free(data);
+        return;
+    }
+    int nopaque = 0, nentries = 0;
+    for (int i = cg->num_relocs - 1; i >= 0 && cg->relocs[i].offset >= start; i--)
+        opaque[nopaque++] = cg->relocs[i].offset;
+    for (int i = 0; i < cg->num_local_fixups; i++) {
+        if (cg->local_fixups[i].patch >= start) opaque[nopaque++] = cg->local_fixups[i].patch;
+        if (cg->local_fixups[i].lea_patch >= start) opaque[nopaque++] = cg->local_fixups[i].lea_patch;
+    }
+    for (int i = 0; i < cg->num_body_syms; i++)
+        entries[nentries++] = (uint32_t)cg->globals[cg->body_syms[i]].offset;
+    for (int i = 0; i < cg->num_data_marks; i++) {
+        data[i].start = cg->data_marks[i].start;
+        data[i].end = cg->data_marks[i].end;
+    }
+    p68_job_t job;
+    memset(&job, 0, sizeof(job));
+    job.code = cg->code;
+    job.start = start;
+    job.end = end;
+    job.data = data;
+    job.num_data = cg->num_data_marks;
+    job.opaque = opaque;
+    job.num_opaque = nopaque;
+    job.entries = entries;
+    job.num_entries = nentries;
+    job.disable = cg->peephole_disable;
+    job.map = map;
+    uint32_t new_end = end;
+    bool moved_ok = true;
+#define MOVED(field) do { \
+        if ((field) >= start && (field) <= end) { \
+            if (map[(field) - start] == P68_GONE) moved_ok = false; \
+            else (field) = map[(field) - start]; \
+        } \
+    } while (0)
+    if (!p68_optimize(&job, &new_end)) {
+        cg_error(cg, line, "peephole pass: %s", job.error);
+    } else {
+        for (int i = cg->num_relocs - 1; i >= 0 && cg->relocs[i].offset >= start; i--) MOVED(cg->relocs[i].offset);
+        for (int i = 0; i < cg->num_local_fixups; i++) {
+            MOVED(cg->local_fixups[i].patch);
+            if (cg->local_fixups[i].lea_patch) MOVED(cg->local_fixups[i].lea_patch);
+        }
+        for (int i = 0; i < cg->num_frame_patches; i++) MOVED(cg->frame_patches[i].patch);
+        for (int i = 0; sc && i < sc->num_labels; i++) {
+            if (sc->labels[i].offset < 0) continue;
+            uint32_t o = (uint32_t)sc->labels[i].offset;
+            MOVED(o);
+            sc->labels[i].offset = (int32_t)o;
+        }
+        for (int i = 0; i < cg->num_body_syms; i++) {
+            uint32_t o = (uint32_t)cg->globals[cg->body_syms[i]].offset;
+            MOVED(o);
+            cg->globals[cg->body_syms[i]].offset = (int)o;
+        }
+        if (!moved_ok) cg_error(cg, line, "peephole pass removed code that something still points at");
+        cg->code_size = new_end;
+    }
+#undef MOVED
+    cg->num_body_syms = 0;
+    cg->num_data_marks = 0;
+    cg->const_load_end = 0; cg->ext_l_end = 0;
+    cg->peep_read_end = 0; cg->peep_adda_end = 0; cg->peep_scc_end = 0; cg->peep_bytepop_end = 0;
+    free(map); free(opaque); free(data);
 }
 
 static void gen_proc_or_func(codegen_t *cg, ast_node_t *node) {
@@ -7583,6 +7821,7 @@ static void gen_proc_or_func(codegen_t *cg, ast_node_t *node) {
      * module and reached through its signature, not a linker symbol. */
     cg_symbol_t *entry = (apple_nested || apple_method) ? NULL : add_global_sym(cg, reg_name, NULL);
     if (entry) entry->offset = (int)cg->code_size;
+    bool entry_pending = apple_nested;      /* named once its signature is known */
 
     /* Apple ABI: this nested procedure's FORWARD declaration, if any. */
     cg_proc_sig_t *nested_sig = NULL;
@@ -8004,6 +8243,9 @@ static void gen_proc_or_func(codegen_t *cg, ast_node_t *node) {
      * AST_LABEL_DECL patching sees them. */
     for (int i = 0; i < node->num_children; i++) {
         ast_node_t *child = node->children[i];
+        /* {$S} takes effect where it stands: between nested procedures,
+         * or before this procedure's own BEGIN. */
+        apple_note_segment(cg, child);
         if (child->type == AST_PROC_DECL || child->type == AST_FUNC_DECL) {
             int save_num_labels = cg->num_labels;
             int save_num_pending = cg->num_pending_gotos;
@@ -8055,15 +8297,26 @@ static void gen_proc_or_func(codegen_t *cg, ast_node_t *node) {
      * first nested proc's code. */
     align_code(cg);
     if (entry) entry->offset = (int)cg->code_size;
+    uint32_t body_start = cg->code_size;
+    char body_segment[sizeof(cg->decl_segment)];
+    memcpy(body_segment, cg->decl_segment, sizeof(body_segment));
+    cg->num_data_marks = 0;
+    cg->num_body_syms = 0;
 
     /* LINK A6,#-frame_size */
     if (strcasestr(cg->current_file, "STARTUP") && strcasestr(node->name, "INITSYS"))
         fprintf(stderr, "  INITSYS LINK: frame_size=%d at offset %u\n", frame_size, cg->code_size);
     if (sc && sc->nonlocal_target) frame_size += 4;
     if (sc) { sc->frame_size = frame_size; sc->hidden_off = -frame_size; }
-    if (nested_sig) {
+    if (entry_pending && nested_sig) {
+        /* A nested procedure is private to its module, but the linker
+         * places it (by its own {$S}) and resolves the calls to it. */
+        char name[64];
+        apple_nested_name(cg, nested_sig, name, sizeof(name), node->line);
+        cg_symbol_t *ns = add_global_sym(cg, name, NULL);
+        if (ns) ns->offset = (int)cg->code_size;
+        else cg_error(cg, node->line, "too many symbols");
         nested_sig->local_entry = (int32_t)cg->code_size;
-        resolve_local_fixups(cg, CG_FIX_CALL, (int)(nested_sig - cg->proc_sigs), 0, cg->code_size, 0);
     }
     cg->apple_sp_temp = 0;
     if (apple_method) cg->classes[method_class].methods[method_index].entry = (int32_t)cg->code_size;
@@ -8119,7 +8372,9 @@ static void gen_proc_or_func(codegen_t *cg, ast_node_t *node) {
     }
 
     if (sc && sc->exit_nonlocal) {
-        resolve_local_fixups(cg, CG_FIX_EXIT, sc->id, 0, cg->code_size, 0);
+        char name[64];
+        apple_label_name(cg, sc, -1, name, sizeof(name), node->line);
+        apple_define_body_symbol(cg, name, node->line);
         apple_emit_nonlocal_arrival(cg, sc, 0);
     }
     apple_emit_return(cg);
@@ -8138,18 +8393,36 @@ static void gen_proc_or_func(codegen_t *cg, ast_node_t *node) {
             i--;
         }
     }
+    apple_optimize_body(cg, body_start, node->line);
     for (int i = 0; sc && i < cg->num_local_fixups; i++) {
         if (cg->local_fixups[i].kind == CG_FIX_LABEL && cg->local_fixups[i].target == sc->id)
             cg_error(cg, cg->local_fixups[i].line, "GOTO %d: label is never defined in '%s'",
                      cg->local_fixups[i].label, node->name);
-        else if (cg->local_fixups[i].kind == CG_FIX_CALL &&
-                 cg->proc_sigs[cg->local_fixups[i].target].owner_scope == sc->id)
-            cg_error(cg, node->line, "nested procedure '%s' is declared FORWARD but never defined",
-                     cg->proc_sigs[cg->local_fixups[i].target].name);
         else
             continue;
         cg->local_fixups[i] = cg->local_fixups[--cg->num_local_fixups];
         i--;
+    }
+    for (int i = 0; sc && i < cg->num_proc_sigs; i++)
+        if (cg->proc_sigs[i].owner_scope == sc->id && !cg->proc_sigs[i].is_proc_param &&
+            cg->proc_sigs[i].local_entry < 0)
+            cg_error(cg, node->line, "nested procedure '%s' is declared FORWARD but never defined",
+                     cg->proc_sigs[i].name);
+    if (apple_nested) {
+        /* Apple's compiler puts a nested procedure in the segment of the
+         * {$S} in force at its own body (FontMgr's SpokeName is in another
+         * segment than FMSwapNIn, which declares it). */
+        if (cg->num_seg_extents >= CODEGEN_MAX_SEG_EXTENTS) {
+            cg_error(cg, node->line, "too many procedures in one unit to track their segments");
+        } else if (cg->code_size > body_start) {
+            snprintf(cg->seg_extents[cg->num_seg_extents].seg, sizeof(cg->seg_extents[0].seg), "%s", body_segment);
+            cg->seg_extents[cg->num_seg_extents].start = body_start;
+            cg->seg_extents[cg->num_seg_extents].end = cg->code_size;
+            cg->num_seg_extents++;
+        }
+    } else {
+        cg->toplevel_body_start = body_start;
+        memcpy(cg->toplevel_body_segment, body_segment, sizeof(cg->toplevel_body_segment));
     }
     cg->apple_arg_bytes = saved_apple_arg_bytes;
     pop_scope(cg);
@@ -8176,18 +8449,20 @@ static void apple_note_segment(codegen_t *cg, ast_node_t *d) {
 
 /* Apple ABI: generate one top-level routine and record its segment. */
 static void gen_toplevel_proc(codegen_t *cg, ast_node_t *decl) {
-    uint32_t start = cg->code_size;
+    uint32_t before = cg->code_size;
+    cg->toplevel_body_start = UINT32_MAX;
     gen_proc_or_func(cg, decl);
     /* A routine goes to the segment in force at its body: Menus' ReadMenu
      * is declared under {$S WMcold}, has {$S WMopen1} before its BEGIN,
-     * and is in OPENSEG1 (WMopen1) in Apple's library. */
-    for (int i = 0; i < decl->num_children; i++) apple_note_segment(cg, decl->children[i]);
-    if (cg->code_size == start) return;
+     * and is in OPENSEG1 (WMopen1) in Apple's library. Its nested
+     * procedures have recorded their own pieces. */
+    if (cg->code_size == before || cg->toplevel_body_start == UINT32_MAX) return;
+    uint32_t start = cg->toplevel_body_start;
     if (cg->num_seg_extents >= CODEGEN_MAX_SEG_EXTENTS) {
         cg_error(cg, decl->line, "too many procedures in one unit to track their segments");
         return;
     }
-    snprintf(cg->seg_extents[cg->num_seg_extents].seg, sizeof(cg->seg_extents[0].seg), "%s", cg->decl_segment);
+    snprintf(cg->seg_extents[cg->num_seg_extents].seg, sizeof(cg->seg_extents[0].seg), "%s", cg->toplevel_body_segment);
     cg->seg_extents[cg->num_seg_extents].start = start;
     cg->seg_extents[cg->num_seg_extents].end = cg->code_size;
     cg->num_seg_extents++;

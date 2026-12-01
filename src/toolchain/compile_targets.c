@@ -547,10 +547,9 @@ static const char *const SYS1LIB_ASM_RENAMES[] = { "MQVE", "MOVE", NULL };
 
 static const char *const SYS1LIB_LIBRARIES[] = { "IOSPASLIB", NULL };
 
-/* Segments that are still Apple's (docs/SUBSTITUTION.md): OTHRWORK does
- * not fit a segment with our code size (36,520 bytes; the limit is 32,759);
- * UT and part of OPENSEG1 are UUNIVTEXT's code. */
-static const char *const SYS1LIB_APPLE_SEGMENTS[] = { "OPENSEG1", "OTHRWORK", "UT", NULL };
+/* Segments that are still Apple's (docs/SUBSTITUTION.md): UT and part of
+ * OPENSEG1 are UUNIVTEXT's code, which is not compiled yet. */
+static const char *const SYS1LIB_APPLE_SEGMENTS[] = { "OPENSEG1", "UT", NULL };
 
 static const compile_target_t TARGET_SYS1LIB = {
     .name = "SYS1LIB",

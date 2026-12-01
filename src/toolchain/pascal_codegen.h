@@ -37,6 +37,8 @@
 #define CODEGEN_MAX_VARIANT_DEPTH 4
 #define CODEGEN_MAX_CLASSES 8
 #define CODEGEN_MAX_METHODS 64
+#define CODEGEN_MAX_DATA_MARKS 1024
+#define CODEGEN_MAX_BODY_SYMS 64
 
 /* Type kinds */
 typedef enum {
@@ -449,6 +451,17 @@ typedef struct {
     } classes[CODEGEN_MAX_CLASSES];
     int num_classes;
     char apple_method_class[32];    /* class whose METHODS block is being compiled, or "" */
+
+    /* Peephole pass over each finished procedure body (peep68k). */
+    struct { uint32_t start, end; } data_marks[CODEGEN_MAX_DATA_MARKS];  /* bytes in the open body that are not instructions */
+    int num_data_marks;
+    int body_syms[CODEGEN_MAX_BODY_SYMS];   /* globals[] defined inside the open body (non-local jump targets) */
+    int num_body_syms;
+    /* Where the top-level routine just generated starts, after its nested
+     * procedures, and the {$S} segment in force there. */
+    uint32_t toplevel_body_start;
+    char toplevel_body_segment[16];
+    uint32_t peephole_disable;      /* P68_RULE_* bits to leave out; P68_RULE_ALL = no pass at all */
 } codegen_t;
 
 /* Public API */

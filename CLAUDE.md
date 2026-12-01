@@ -57,7 +57,8 @@ desktop with no shortcuts.
 │   ├── lisa_bridge.c/h C API the Swift app calls
 │   ├── main_sdl.c      Command-line front end (SDL window or headless)
 │   ├── test_*.c        Unit tests (make test)
-│   └── toolchain/      asm68k, pascal_lexer/parser/codegen, linker,
+│   └── toolchain/      asm68k, pascal_lexer/parser/codegen, peep68k
+│                       (peephole pass over each procedure), linker,
 │                       intrinsic_lib, compile_targets (what gets built),
 │                       toolchain_bridge (the build), bootrom (the ROM),
 │                       audit_toolchain, test_toolchain.c, test_intrinsic.c
@@ -169,13 +170,19 @@ The macOS app's Developer > Build from Source runs the same steps.
 - Every Apple-built file calls a library by the absolute address of a
   jump-table slot, so a library of ours must keep each entry's address
   (`build_disk.py` checks it).
-- Limits: a code segment is at most 32,759 bytes (IOSPASLIB's PASIOLIB is
-  at 31,120, Sys1Lib's WORKSET at 31,126; its OTHRWORK would be 36,520 and
-  is therefore still Apple's); the boot loader must fit 29 boot blocks
-  (14,848 bytes) and is at 14,584. Our Pascal code is 1.4 to 1.95 times
-  Apple's size.
+- Limits: a code segment is at most 32,759 bytes (the largest are
+  GRAFSEG at 28,280, which is assembly, and Sys1Lib's OTHRWORK at 27,966;
+  IOSPASLIB's PASIOLIB is at 25,376); the boot loader must fit 29 boot
+  blocks (14,848 bytes) and is at 12,772. Our Pascal code is 1.2 to 1.7
+  times Apple's size (the kernel 1.33, Sys1Lib 1.22 overall).
+- Every procedure body goes through a peephole pass (`peep68k.c`: short
+  branches, operands straight from memory, dead loads) and IF/WHILE/REPEAT
+  conditions are compiled as branches. Nested procedures are placed by
+  their own `{$S}`, as Apple's compiler places them.
 - Build-time developer aids: `LISAEMU_DUMP_SEGMENTS=1` (each segment's
-  code next to `segments.map`), `LISAEMU_DUMP_MODULES=<dir>`.
+  code next to `segments.map`), `LISAEMU_DUMP_MODULES=<dir>`,
+  `LISAEMU_PEEPHOLE_OFF=<hex mask>` (leave out peephole rules, to bisect
+  a miscompile; `FFFFFFFF` = no pass).
 - `gapfill/LIBPL/` holds three small pieces of IOSPASLIB missing from
   Apple's release (see `gapfill/README.md`); it must sit next to
   `Lisa_Source/`.
@@ -188,25 +195,28 @@ The macOS app's Developer > Build from Source runs the same steps.
 - **Ours and running:** the boot loader in the boot blocks, `system.os`,
   `system.lld`, the drivers the boot loads (`system.cd_Profile`,
   `_Console`, `_Sony`), the Pascal runtime library `iospaslib.obj`,
-  `system.shell` (the Environments window), and 15 segments of
-  `Sys1Lib.Obj` (QuickDraw, storage, fonts, windows, alerts, scroll bars).
+  `system.shell` (the Environments window), and 16 segments of
+  `Sys1Lib.Obj` (QuickDraw, storage, fonts, windows, alerts, scroll bars,
+  the field editor's working set).
   `build/LisaOS.image` boots to the same desktop as Apple's disk, with our
   code in memory.
 - **Ours, never run:** the other seven `system.cd_*` drivers,
   `system.bt_Sony`, `system.bt_Priam Disk`, IOSPASLIB's third segment, and
   5 segments of `Sys1Lib.Obj` the boot does not load (`NEVER`, `MOVERS`,
   `FEcold`, `FEcutCop`, `SBcold`).
-- **Still Apple's:** 3 segments of `Sys1Lib.Obj` (`OTHRWORK`: our code is
-  10% too big for a segment; `UT`, `OPENSEG1`: UUNIVTEXT's Clascal is not
-  compiled) and 368 files, among them `Sys2Lib.Obj`, the print system, the
-  Desktop Manager, applications, fonts.
+- **Still Apple's:** 2 segments of `Sys1Lib.Obj` (`UT`, `OPENSEG1`:
+  UUNIVTEXT's Clascal is not compiled) and 368 files, among them
+  `Sys2Lib.Obj`, the print system, the Desktop Manager, applications,
+  fonts.
 - The legacy from-source boot (HLE layer, legacy compiler ABI, generated
   disk image) was retired on 2026-12-01; git history has it.
 
-**Next (toolchain):** finish `Sys1Lib.Obj`: code size (registers for
-locals and the unit data pointer, short branches) to fit `OTHRWORK`; the
-rest of Clascal for UUNIVTEXT (`UT`, `OPENSEG1`); nested procedures in
-their own `{$S}` segment as Apple's compiler places them. Then
+**Next (toolchain):** finish `Sys1Lib.Obj`: the rest of Clascal
+(subclasses, OVERRIDE and DEFAULT methods, creation blocks, fields of
+SELF) so UUNIVTEXT compiles (`UT`, `OPENSEG1`), then let the toolchain
+write the file whole. Code size, if a later library needs it: WITH and
+VAR pointers and the unit data pointer in address registers, as Apple's
+compiler keeps them. Then
 `Sys2Lib.Obj`, `PRLib.Obj`, `System.Print`, `shell.Office System`
 (APPS/APDM), fonts and data files, and building the disk from scratch
 instead of from a copy. No source exists for LisaBug or for the trap
