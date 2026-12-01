@@ -124,6 +124,12 @@ typedef struct {
  * name in upper case and the logical address of its jump-table slot. */
 typedef struct { char name[9]; uint32_t address; } link_import_t;
 
+/* A routine of a library segment that is not linked from our code yet:
+ * its name as Apple's linkmap has it (8 characters, upper case), its
+ * segment, and its address in Apple's file (`entry`: of its jump-table
+ * slot, otherwise of the routine itself). */
+typedef struct { char seg[9]; char name[9]; uint32_t address; bool entry; } link_extern_t;
+
 /* Linker state */
 typedef struct {
     /* Loaded modules */
@@ -184,6 +190,14 @@ typedef struct {
     const link_lib_seg_t *lib_segments;
     const char *const *segment_map;
     int out_seg_number[LINK_MAX_SEGMENTS];
+    /* Segments left as Apple's built them (NULL-terminated names, or NULL):
+     * their code is laid out but not written, has no size limit, and a
+     * reference into one takes the routine's address in Apple's file from
+     * `externals`. */
+    const char *const *external_segments;
+    const link_extern_t *externals;
+    int num_externals;
+    bool out_seg_external[LINK_MAX_SEGMENTS];
     link_lib_entry_t *lib_entries;
     int num_lib_entries;
 
@@ -231,6 +245,13 @@ uint32_t linker_shared_seg_address(int number, uint32_t offset);
 /* Segmented link: A5 offset of jump-table entry `index` in a program of
  * `num_segments` segments (see LOADER.TEXT BUILD_SYSGLOBAL). */
 int32_t linker_jt_a5_offset(int num_segments, int index);
+
+/* Library link with segments left as Apple's: write, for every routine of
+ * our segments that is not an entry and that Apple's link map names once
+ * in the same segment, `<Apple's address> <our address> <name>` (hex).
+ * Apple's remaining segments call some of these by address; whoever joins
+ * the two files redirects those calls with this table. */
+bool linker_write_relink_table(linker_t *lk, const char *filename);
 
 /* Segmented link: write "seg:offset name" lines for every placed symbol. */
 bool linker_write_segment_map(linker_t *lk, const char *filename);

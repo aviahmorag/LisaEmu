@@ -10,8 +10,10 @@ It does two things:
    Lisa Pascal compiler, and linker turn Apple's released Lisa OS 3.1 source
    code into the files of a Lisa system. Today everything that runs from
    power-on until the kernel is up (boot blocks, loader, kernel, drivers),
-   the Pascal runtime library and the first shell are built from source and
-   boot a real disk to the desktop. The other libraries, the desktop and the
+   the Pascal runtime library, the first shell and most of the graphics and
+   window library (QuickDraw, fonts, windows, alerts: 20 of its 23 code
+   segments) are built from source and boot a real disk to the desktop. The
+   rest of that library, the other libraries, the desktop and the
    applications are next. `docs/SUBSTITUTION.md` lists every file and
    whether it is ours yet.
 

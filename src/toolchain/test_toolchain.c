@@ -967,14 +967,6 @@ static void test_nested_errors(void) {
         "  procedure N; forward;\n"
         "begin N end;\n"
         "end.\n");
-    expect_compile_error("a union of sets of more than 32 elements",
-        "unit t; interface implementation\n"
-        "procedure A; var s: set of 0..63; begin s := s + [40] end;\n"
-        "end.\n");
-    expect_compile_error("a non-constant constructor for a set of more than 32 elements",
-        "unit t; interface implementation\n"
-        "procedure A; var s: set of 0..63; i: integer; begin s := [i] end;\n"
-        "end.\n");
     expect_compile_error("the address of a packed boolean array element",
         "unit t; interface implementation\n"
         "procedure Q(var b: boolean); begin end;\n"
@@ -2856,7 +2848,250 @@ static void test_gapfill_pasmem(void) {
     if (lk) run_both(lk, check_pasmem);
 }
 
+/* ---- Sys1Lib: sets on the stack, text files, constant conditions --------- */
+
+static const char *STACKSET_PASCAL =
+    "unit t; interface\n"
+    "type big = set of 0..63;\n"
+    "     res = array[0..7] of integer;\n"
+    "     pres = ^res;\n"
+    "procedure Sets(r: pres; i: integer);\n"
+    "implementation\n"
+    "procedure Sets;\n"
+    "var a, b: big; s: set of 0..7;\n"
+    "begin\n"
+    "  a := [];\n"
+    "  a := a + [i];\n"
+    "  a := a + [3, i + 1..i + 3];\n"
+    "  b := [3, 60];\n"
+    "  r^[0] := ord(40 in a) + 2 * ord(44 in a) + 4 * ord(i + 3 in a) + 8 * ord(63 in a);\n"
+    "  r^[1] := ord(a = b) + 2 * ord(a <> b) + 4 * ord(a * b = [3]) + 8 * ord(a - b = [40..43]);\n"
+    "  b := a;\n"
+    "  r^[2] := ord(a = b) + 2 * ord(b <= a) + 4 * ord(a >= b + [5]);\n"
+    "  s := [i - 39];\n"
+    "  r^[3] := ord(s = [1]) + 2 * ord(i in [3, i]) + 4 * ord(i in [3, i + 1]);\n"
+    "  r^[4] := ord(100 in a) + 2 * ord(-1 in a) + 4 * ord(3 in a);\n"
+    "  s := [];\n"
+    "  s := s + [i - 38, 5];\n"
+    "  r^[5] := ord(s = [2, 5]);\n"
+    "end;\n"
+    "end.\n";
+
+static const char *STACKSET_HARNESS =
+    "        .PROC   HARNESS\n"
+    "        .REF    SETS\n"
+    "        LEA     $7400,A5\n"
+    "        PEA     $7000\n"
+    "        MOVE.W  #40,-(SP)\n"
+    "        JSR     SETS\n"
+    "        MOVE.L  SP,$7010\n"
+    "DONE    BRA.S   DONE\n"
+    "        .END\n";
+
+static void check_stack_sets(uint32_t base) {
+    (void)base;
+    CHECK(r16(OUT) == 5, "IN on a 64-element set built at run time: %u, want 5", r16(OUT));
+    CHECK(r16(OUT + 2) == 14, "=, <>, * and - on 64-element sets: %u, want 14", r16(OUT + 2));
+    CHECK(r16(OUT + 4) == 3, "copy, <= and >= on 64-element sets: %u, want 3", r16(OUT + 4));
+    CHECK(r16(OUT + 6) == 3, "small set from a run-time element, IN a run-time constructor: %u, want 3", r16(OUT + 6));
+    CHECK(r16(OUT + 8) == 4, "elements outside the set: %u, want 4", r16(OUT + 8));
+    CHECK(r16(OUT + 10) == 1, "union into a one-byte set: %u, want 1", r16(OUT + 10));
+    CHECK(r32(OUT + 16) == STACK, "stack not balanced (SP=$%X)", r32(OUT + 16));
+}
+
+/* Sets of more than 32 elements run on Apple's own PASSET (LIBPL). */
+static void test_stack_sets(void) {
+    printf("test_stack_sets\n");
+    const char *root = getenv("LISA_SOURCE");
+    if (!root) root = "Lisa_Source";
+    char path[1024];
+    snprintf(path, sizeof(path), "%s%s", root, "/LISA_OS/LIBS/LIBPL/libpl-PASSET.TEXT.unix.txt");
+    char *passet = slurp(path);
+    if (!passet) {
+        printf("  SKIPPED: Apple's sources not found under '%s' (set LISA_SOURCE)\n", root);
+        return;
+    }
+    linker_t *lk = calloc(1, sizeof(linker_t));
+    linker_init(lk);
+    bool ok = load_asm(lk, "harness", STACKSET_HARNESS) && load_pascal(lk, "unit", STACKSET_PASCAL) &&
+              load_asm(lk, "passet", passet) && load_asm(lk, "runtime", RUNTIME_ASM) && linker_link(lk);
+    free(passet);
+    CHECK(ok, "build failed (%d link errors)", linker_get_error_count(lk));
+    if (ok) run_both(lk, check_stack_sets);
+    else { linker_free(lk); free(lk); }
+}
+
+static bool has_reloc_to(const codegen_t *cg, const char *sym) {
+    for (int i = 0; i < cg->num_relocs; i++)
+        if (strcmp(cg->relocs[i].symbol, sym) == 0) return true;
+    return false;
+}
+
+/* File I/O as Apple's compiler calls the runtime (Menus' ReadMenu, UnitFile). */
+static void test_file_io_encoding(void) {
+    printf("test_file_io_encoding\n");
+    parser_t p;
+    codegen_t *cg = compile_only(
+        "unit t; interface implementation\n"
+        "type s20 = string[20];\n"
+        "var g: file; cnt: integer;\n"
+        "procedure R(var f: text; var n: integer; var s: s20; b: boolean);\n"
+        "begin readln(f, n); read(f, s); writeln(f, b); write(b:3) end;\n"
+        "procedure F(var name: s20; var buf: s20);\n"
+        "begin\n"
+        "  rewrite(g, name); reset(g, name);\n"
+        "  cnt := blockread(g, buf, 2, 7); cnt := blockwrite(g, buf, 2);\n"
+        "  close(g, lock); close(g);\n"
+        "  cnt := ioresult;\n"
+        "  cnt := scaneq(10, 'x', buf) + scanne(10, 'x', buf)\n"
+        "end;\n"
+        "end.\n", &p);
+    CHECK(cg->num_errors == 0, "%d codegen errors", cg->num_errors);
+    /* MOVE.L 20(A6),-(SP) ; JSR %R_I ; ... ; MOVE.L (SP)+,D0 ; MOVE.W D0,(A0) */
+    static const uint8_t read_int[] = { 0x20, 0x1F, 0x30, 0x80 };
+    /* MOVE.W #20,-(SP) ; JSR %R_STR */
+    static const uint8_t read_str[] = { 0x3F, 0x3C, 0x00, 0x14, 0x4E, 0xBA };
+    /* MOVE.B D0,-(SP) ; MOVE.W #5,-(SP) ; JSR %W_B */
+    static const uint8_t write_bool[] = { 0x1F, 0x00, 0x3F, 0x3C, 0x00, 0x05, 0x4E, 0xBA };
+    /* MOVE.W #-1,-(SP) ; JSR: an untyped file, and a sequential BLOCKWRITE */
+    static const uint8_t kind_file[] = { 0x3F, 0x3C, 0xFF, 0xFF, 0x4E, 0xBA };
+    /* MOVE.W #1,-(SP) ; JSR %_CLOSE */
+    static const uint8_t close_lock[] = { 0x3F, 0x3C, 0x00, 0x01, 0x4E, 0xBA };
+    CHECK(code_has(cg, read_int, sizeof(read_int)), "READ of an integer does not pop a long and store a word");
+    CHECK(code_has(cg, read_str, sizeof(read_str)), "READ of a string does not pass its maximum length");
+    CHECK(code_has(cg, write_bool, sizeof(write_bool)), "a boolean is not written with the default width 5");
+    CHECK(code_has(cg, kind_file, sizeof(kind_file)), "REWRITE of an untyped file does not pass kind -1");
+    CHECK(code_has(cg, close_lock, sizeof(close_lock)), "CLOSE(f, LOCK) does not pass mode 1");
+    static const char *const calls[] = { "%R_I", "%R_LN", "%R_STR", "%W_B", "%W_LN", "%_REWRT", "%_RESET",
+                                         "%_BLKRD", "%_BLKWR", "%_CLOSE", "%_IORES", "%_SCANE", "%_SCANN" };
+    for (size_t i = 0; i < sizeof(calls) / sizeof(calls[0]); i++)
+        CHECK(has_reloc_to(cg, calls[i]), "no call to %s", calls[i]);
+    /* The standard output file is not used when a file is named: no MOVE.L 12(A5),-(SP) in R before %W_LN. */
+    codegen_free(cg);
+    free(cg);
+    parser_free(&p);
+
+    /* PRSTDINFO's data size in Apple's library puts a Text variable at 602 bytes. */
+    cg = compile_only(
+        "unit t; interface\n"
+        "var a: integer; f: text; b: integer;\n"
+        "implementation end.\n", &p);
+    CHECK(global_offset(cg, "a") - global_offset(cg, "b") == 604, "a Text variable takes %d bytes, want 602",
+          global_offset(cg, "a") - global_offset(cg, "b") - 2);
+    codegen_free(cg);
+    free(cg);
+    parser_free(&p);
+}
+
+/* A constant condition leaves only the branch taken (Apple's HLockN has no
+ * trace of `IF fTstHz THEN WRITELN(...)`), and a procedure's own types hide
+ * outer ones without replacing them. */
+static void test_constant_conditions_and_local_types(void) {
+    printf("test_constant_conditions_and_local_types\n");
+    parser_t p;
+    codegen_t *cg = compile_only(
+        "unit t; interface implementation\n"
+        "const dbg = false; lim = 3;\n"
+        "type rec = record dbg: boolean end;\n"
+        "var g: integer;\n"
+        "procedure A(var r: rec);\n"
+        "begin\n"
+        "  if dbg then writeln('never');\n"
+        "  if dbg or (lim > 4) then g := 1 else g := 2;\n"
+        "  if not dbg and (lim = 3) then g := g + 1;\n"
+        "  with r do if dbg then g := 7\n"
+        "end;\n"
+        "end.\n", &p);
+    CHECK(cg->num_errors == 0, "%d codegen errors", cg->num_errors);
+    CHECK(!has_reloc_to(cg, "%W_STR") && !has_reloc_to(cg, "%W_LN"), "code was generated for `if false then writeln`");
+    int branches = 0;
+    for (uint32_t i = 0; i + 2 <= cg->code_size; i += 2)
+        if (cg->code[i] == 0x67 && cg->code[i + 1] == 0x00) branches++;
+    CHECK(branches == 1, "%d conditional branches, want 1 (only the WITH field `dbg` is tested at run time)", branches);
+    codegen_free(cg);
+    free(cg);
+    parser_free(&p);
+
+    cg = compile_only(
+        "unit t; interface implementation\n"
+        "type T = integer;\n"
+        "var g: T;\n"
+        "procedure A;\n"
+        "type T = array[0..9] of longint;\n"
+        "var x: T;\n"
+        "begin x[1] := 1 end;\n"
+        "procedure B;\n"
+        "var y: T;\n"
+        "begin y := 5; g := y end;\n"
+        "end.\n", &p);
+    CHECK(cg->num_errors == 0, "%d codegen errors", cg->num_errors);
+    /* B's frame holds one word: LINK A6,#-2. A's local T must not have replaced the unit's. */
+    static const uint8_t link_word[] = { 0x4E, 0x56, 0xFF, 0xFE };
+    static const uint8_t link_array[] = { 0x4E, 0x56, 0xFF, 0xD8 };
+    CHECK(code_has(cg, link_word, sizeof(link_word)), "after a procedure with a local type T, the unit's T is not an integer");
+    CHECK(code_has(cg, link_array, sizeof(link_array)), "the local type T (40 bytes) was not used inside its procedure");
+    codegen_free(cg);
+    free(cg);
+    parser_free(&p);
+
+    /* A routine belongs to the segment in force at its body (Menus' ReadMenu). */
+    cg = compile_only(
+        "unit t; interface implementation\n"
+        "{$S first}\n"
+        "procedure A;\n"
+        "var i: integer;\n"
+        "{$S second}\n"
+        "begin i := 1 end;\n"
+        "procedure B;\n"
+        "begin end;\n"
+        "end.\n", &p);
+    CHECK(cg->num_errors == 0, "%d codegen errors", cg->num_errors);
+    CHECK(cg->num_seg_extents == 2 && strcmp(cg->seg_extents[0].seg, "second") == 0 &&
+          strcmp(cg->seg_extents[1].seg, "second") == 0,
+          "segments '%s' and '%s', want 'second' for both", cg->seg_extents[0].seg, cg->seg_extents[1].seg);
+    codegen_free(cg);
+    free(cg);
+    parser_free(&p);
+}
+
+/* QuickDraw's `EOR #4,D5`, and INTRASM's VERYWEAK: a label in one
+ * procedure, an equate in others. */
+static void test_asm_sys1lib_fixes(void) {
+    printf("test_asm_sys1lib_fixes\n");
+    asm68k_t *as = assemble(
+        "        .PROC   ONE\n"
+        "VW      .EQU    8\n"
+        "        EOR     #4,D5\n"
+        "        EOR.B   #$FF,6(A6)\n"
+        "        MOVE.B  VW(A6),D2\n"
+        "        RTS\n"
+        "        .PROC   TWO\n"
+        "        BEQ     VW\n"
+        "        NOP\n"
+        "VW      RTS\n"
+        "        .PROC   THREE\n"
+        "VW      .EQU    10\n"
+        "        MOVE.B  VW(A6),D2\n"
+        "        RTS\n"
+        "        .END\n");
+    CHECK(asm68k_get_error_count(as) == 0, "%d assembly errors", asm68k_get_error_count(as));
+    CHECK(word_at(as, 0) == 0x0A45 && word_at(as, 2) == 0x0004, "EOR #4,D5 = %04X %04X, want EORI.W 0A45 0004",
+          word_at(as, 0), word_at(as, 2));
+    CHECK(word_at(as, 4) == 0x0A2E && word_at(as, 6) == 0x00FF && word_at(as, 8) == 0x0006,
+          "EOR.B #$FF,6(A6) = %04X %04X %04X", word_at(as, 4), word_at(as, 6), word_at(as, 8));
+    CHECK(word_at(as, 12) == 0x0008, "VW(A6) in ONE uses displacement %u, want the equate 8", word_at(as, 12));
+    CHECK(word_at(as, 16) == 0x6700 && word_at(as, 18) == 0x0004, "BEQ VW in TWO = %04X %04X, want the label 4 bytes on",
+          word_at(as, 16), word_at(as, 18));
+    CHECK(word_at(as, 26) == 0x000A, "VW(A6) in THREE uses displacement %u, want the equate 10", word_at(as, 26));
+    asm68k_free(as);
+    free(as);
+}
+
 int main(void) {
+    test_stack_sets();
+    test_file_io_encoding();
+    test_constant_conditions_and_local_types();
+    test_asm_sys1lib_fixes();
     test_shell_constructs();
     test_intrinsic_unit_and_class();
     test_library_constructs();

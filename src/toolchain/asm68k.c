@@ -88,6 +88,7 @@ static struct {
     char name[ASM_MAX_LABEL];
     int32_t pcs[MULTIDEF_MAX_PCS];
     int count;
+    bool also_equ;  /* the name is an equate in other procedures */
 } multidef[MAX_MULTIDEF];
 static int num_multidef = 0;
 /* Pass 1 found more definitions than the table holds (reported in pass 2). */
@@ -110,8 +111,14 @@ static void multidef_add(const char *name, int32_t pc) {
         strncpy(multidef[num_multidef].name, name, ASM_MAX_LABEL - 1);
         multidef[num_multidef].pcs[0] = pc;
         multidef[num_multidef].count = 1;
+        multidef[num_multidef].also_equ = false;
         num_multidef++;
     }
+}
+
+static void multidef_mark_equ(const char *name) {
+    for (int i = 0; i < num_multidef; i++)
+        if (strncasecmp(multidef[i].name, name, ASM_SYM_SIGCHARS) == 0) multidef[i].also_equ = true;
 }
 
 /* Find the nearest definition of a multiply-defined label to ref_pc.
@@ -119,7 +126,7 @@ static void multidef_add(const char *name, int32_t pc) {
 static int32_t multidef_resolve(asm68k_t *as, const char *name, int32_t ref_pc) {
     for (int i = 0; i < num_multidef; i++) {
         if (strncasecmp(multidef[i].name, name, ASM_SYM_SIGCHARS) == 0 &&
-            multidef[i].count > 1) {
+            (multidef[i].count > 1 || multidef[i].also_equ)) {
             /* Apple's assembler scopes a label to its .PROC/.FUNC. */
             uint32_t lo = 0, hi = 0xFFFFFFFFu;
             for (int p = 0; p < as->num_proc_starts; p++) {
@@ -136,6 +143,9 @@ static int32_t multidef_resolve(asm68k_t *as, const char *name, int32_t ref_pc) 
                 }
                 found = multidef[i].pcs[j];
             }
+            /* INTRASM: VERYWEAK is a label in one procedure and an equate
+             * in two others, which see the equate. */
+            if (found < 0 && multidef[i].also_equ) return -1;
             if (found < 0)
                 asm_error(as, "label '%s' is defined in other procedures but not in this one", name);
             return found;
@@ -175,10 +185,21 @@ static int add_symbol(asm68k_t *as, const char *name, sym_type_t type, int32_t v
              * Record BOTH the previous definition and the new one. */
             if (name[0] != '@') {
                 /* A `.DEF name` ahead of the label is a declaration, not a definition. */
-                if (!(as->symbols[idx].type == SYM_DEF))
-                    multidef_add(effective_name, as->symbols[idx].value); /* previous */
-                multidef_add(effective_name, value);                  /* new */
+                if (as->symbols[idx].type == SYM_EQU) {
+                    multidef_add(effective_name, value);
+                    multidef_mark_equ(effective_name);
+                } else {
+                    if (!(as->symbols[idx].type == SYM_DEF))
+                        multidef_add(effective_name, as->symbols[idx].value); /* previous */
+                    multidef_add(effective_name, value);                  /* new */
+                }
             }
+        }
+        /* The reverse order: a label first, then the name as an equate. */
+        if (as->pass == 1 && as->symbols[idx].defined && type == SYM_EQU &&
+            as->symbols[idx].type == SYM_LABEL && name[0] != '@') {
+            multidef_add(effective_name, as->symbols[idx].value);
+            multidef_mark_equ(effective_name);
         }
         as->symbols[idx].value = value;
         as->symbols[idx].defined = true;
@@ -1563,11 +1584,19 @@ static bool assemble_instruction(asm68k_t *as, const char *mnemonic, const char 
         }
 
         if (strcmp(base, "EOR") == 0) {
-            if (op1.type != OP_DATA_REG) {
-                asm_error(as, "EOR needs a data register source");
+            encode_ea(&op2, &dst_mode, &dst_reg);
+            /* `EOR #4,D5` (QuickDraw) is EORI, as with the other ALU names. */
+            if (op1.type == OP_IMMEDIATE) {
+                emit16(as, 0x0A00 | (size_enc(size) << 6) | (dst_mode << 3) | dst_reg);
+                if (size == 4) emit32(as, op1.imm);
+                else emit16(as, op1.imm & (size == 1 ? 0xFF : 0xFFFF));
+                emit_ea_extension(as, &op2, size);
                 return true;
             }
-            encode_ea(&op2, &dst_mode, &dst_reg);
+            if (op1.type != OP_DATA_REG) {
+                asm_error(as, "EOR needs a data register or an immediate source");
+                return true;
+            }
             emit16(as, 0xB100 | (op1.reg << 9) | (size_enc(size) << 6) | (dst_mode << 3) | dst_reg);
             emit_ea_extension(as, &op2, size);
             return true;

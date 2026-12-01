@@ -175,6 +175,10 @@ typedef struct {
     bool nonlocal_target;   /* any label or the exit point is `nonlocal` */
     uint32_t link_patch;    /* offset of the LINK displacement, patched to the final frame size */
     int hidden_off;         /* frame offset of the %_LSTSG marker (nonlocal_target only) */
+    /* Types declared inside this procedure start at this index of the
+     * type table; they hide outer types of the same name and are
+     * forgotten when the procedure ends. */
+    int types_base;
 } cg_scope_t;
 
 /* Procedure signature — tracks VAR params, sizes, and calling convention */

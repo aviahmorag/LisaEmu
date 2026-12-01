@@ -471,6 +471,10 @@ static bool lexer_handle_directive(lexer_t *lex, const char *dir) {
     bool is_i = (dir[1] == 'I' || dir[1] == 'i');
     bool is_ifc = is_i && (dir[2] == 'F' || dir[2] == 'f') &&
                   (dir[3] == 'C' || dir[3] == 'c');
+    /* {$I+} and {$I-} switch I/O checking, which leaves no trace in Apple's
+     * code (UNITFILE's BlockRead under $I- and REWRITE under $I+ are both
+     * bare runtime calls). */
+    if (is_i && (dir[2] == '+' || dir[2] == '-')) return true;
     if (is_i && !is_ifc) {
         if (lexer_is_active(lex)) {
             const char *p = dir + 2;

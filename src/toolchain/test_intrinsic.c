@@ -293,12 +293,90 @@ static void test_source_text_helpers(void) {
     CHECK(tc_excerpt_text(text, "; File: NONE", "; File: TWO", NULL, NULL, NULL) == NULL, "a missing start marker fails");
 }
 
+/* A library with a segment that is still Apple's: ONE is ours, TWO is not.
+ * ONE's calls into TWO take the addresses Apple's file has (a slot for an
+ * entry, the routine itself otherwise); TWO is not written and has no size
+ * limit; a routine of TWO that Apple's link map does not name is an error. */
+static void test_library_with_apple_segments(void) {
+    static const uint8_t one[] = {
+        0x4E, 0xBA, 0, 0,       /* 0: FIRST: JSR ENTRY2 */
+        0x4E, 0xBA, 0, 0,       /* 4: JSR HIDDEN */
+        0x4E, 0xBA, 0, 0,       /* 8: JSR INNER */
+        0x4E, 0x75,
+        0x4E, 0x75,             /* 14: INNER, not an entry */
+    };
+    static uint8_t two[40000];  /* past the 32,759-byte limit: nobody writes it */
+    static const link_lib_seg_t segs[] = { {"ONE", 20}, {"TWO", 21}, {NULL, 0} };
+    static const char *const apple[] = { "TWO", NULL };
+    static const link_extern_t located[] = {
+        {"TWO", "ENTRY2", 0x2A0010, true},
+        {"TWO", "HIDDEN", 0x2A0456, false},
+        {"ONE", "HIDDEN", 0x280000, false},     /* another segment's: not this one */
+        {"ONE", "INNER", 0x280100, false},      /* where Apple's ONE has INNER */
+        {"ONE", "FIRST", 0x280008, true},
+    };
+    const char *d1[] = {"FIRST", "Inner"}, *d2[] = {"ENTRY2", "HIDDEN"}, *r1[] = {"ENTRY2", "HIDDEN", "Inner"};
+    const uint32_t at0[] = {0, 14}, at1[] = {2, 6, 10}, at2[] = {0, 2};
+    two[0] = 0x4E; two[1] = 0x75; two[2] = 0x4E; two[3] = 0x75;
+    linker_t *lk = calloc(1, sizeof(linker_t));
+    for (int pass = 0; pass < 2; pass++) {
+        linker_init(lk);
+        lk->intrinsic_lib = true;
+        lk->lib_segments = segs;
+        lk->external_segments = apple;
+        lk->externals = located;
+        lk->num_externals = pass == 0 ? 5 : 1;  /* second pass: HIDDEN is not in the map */
+        add_module(lk, "m1", one, sizeof(one), "ONE", d1, at0, 2, r1, at1, 3);
+        add_module(lk, "m2", two, sizeof(two), "TWO", d2, at2, 2, NULL, NULL, 0);
+        linker_export_symbol(lk, "FIRST", false);
+        linker_export_symbol(lk, "ENTRY2", false);
+        bool linked = linker_link(lk);
+        if (pass == 0) {
+            CHECK(linked, "a library with an Apple segment links (%d errors)", lk->num_errors);
+            if (linked) {
+                const uint8_t *code = lk->out_segs[0].code;
+                CHECK(lk->out_seg_external[1] && !lk->out_seg_external[0], "TWO is marked as Apple's, ONE is not");
+                CHECK(be32(code + 4) == 0xA02A0010, "call to an entry of Apple's segment: %08X, want IUJSR $2A0010", be32(code + 4));
+                CHECK(be32(code + 8) == 0xA02A0456, "call to a routine of Apple's segment: %08X, want IUJSR $2A0456", be32(code + 8));
+                /* Apple's remaining code calls INNER at $280100; ours is 14 bytes after the one slot. */
+                const char *table_path = "build/test_relink.txt";
+                char text[128] = "";
+                CHECK(linker_write_relink_table(lk, table_path), "relink table written");
+                FILE *tf = fopen(table_path, "r");
+                size_t got = tf ? fread(text, 1, sizeof(text) - 1, tf) : 0;
+                if (tf) fclose(tf);
+                text[got] = '\0';
+                remove(table_path);
+                CHECK(strcmp(text, "280100 28001A INNER\n") == 0, "relink table is '%s'", text);
+                lib_unit_t unit;
+                memset(&unit, 0, sizeof(unit));
+                snprintf(unit.name, sizeof(unit.name), "U");
+                unit.number = 1;
+                unit.type = 1;
+                uint32_t size = 0;
+                uint8_t *file = intrinsic_library_build(lk, 4, &unit, 1, &size);
+                CHECK(file != NULL, "library file with one of two segments");
+                int codes = 0;
+                for (uint32_t at = 0; file && at + 4 <= size && file[at] != 0; at += be32(file + at) & 0xFFFFFF)
+                    if (file[at] == 0x85) { codes++; CHECK(be32(file + at + 4) == 0x280000, "the code block is ONE's"); }
+                CHECK(codes == 1, "%d code blocks in the file, want only ONE's", codes);
+                free(file);
+            }
+        } else {
+            CHECK(!linked, "a call to a routine Apple's link map does not name must fail the link");
+        }
+        linker_free(lk);
+    }
+    free(lk);
+}
+
 int main(void) {
     test_source_text_helpers();
     test_program_imports();
     test_entry_order();
     test_library_link();
     test_library_link_errors();
+    test_library_with_apple_segments();
     if (failures) { printf("test_intrinsic: %d FAILED\n", failures); return 1; }
     printf("test_intrinsic: all passed\n");
     return 0;

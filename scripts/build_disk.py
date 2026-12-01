@@ -43,11 +43,16 @@ SUBSTITUTIONS = [
 ]
 BOOT_TARGET = ("system.bt_Profile", "SYSTEM.BT_PROFILE")
 
-# (file on the disk, build target, the library's name in the Intrinsic.Lib directory).
+# (file on the disk, build target, the library's name in the Intrinsic.Lib directory, mode).
 # After a library is replaced, its segment locations and sizes and its units' data sizes
 # in Intrinsic.Lib are rewritten from the new file (what IUManager's install does).
+# WHOLE: the file we built replaces Apple's. SEGMENTS: the file we built holds only the
+# segments that are ours so far; their code replaces Apple's inside Apple's file
+# (lisaobj.merge_library checks that the two are interchangeable).
+WHOLE, SEGMENTS = "whole", "segments"
 LIBRARIES = [
-    ("iospaslib.obj", "IOSPASLIB", "IOSPASLIB.OBJ"),
+    ("iospaslib.obj", "IOSPASLIB", "IOSPASLIB.OBJ", WHOLE),
+    ("Sys1Lib.Obj", "SYS1LIB", "SYS1LIB.OBJ", SEGMENTS),
 ]
 DIRECTORY = "Intrinsic.Lib"
 
@@ -118,12 +123,28 @@ def substitute(image: bytes, build_dir: str, substitutions=None, boot_target=BOO
         removed.append((entry.name, "left out", entry.size, 0))
     ours = {}
     updated = {}
-    for name, target, directory_name in libraries:
+    partly = {}
+    for name, target, directory_name, mode in libraries:
         path = built_path(build_dir, name, target)
         if not os.path.isfile(path):
             raise lisafs.LisaFSError(f"{target} was not built: {path} is missing")
         with open(path, "rb") as f:
             contents = f.read()
+        segments = None
+        if mode == SEGMENTS:
+            # The toolchain's table of the routines of our segments that are not entries:
+            # where Apple's file has each one and where ours does.
+            relink_path = path + ".relink"
+            if not os.path.isfile(relink_path):
+                raise lisafs.LisaFSError(f"{target} was not built: {relink_path} is missing")
+            try:
+                with open(relink_path) as f:
+                    moved = lisaobj.parse_relink_table(f.read())
+                contents, segments, relinked = lisaobj.merge_library(volume.read_file(volume.find(name)),
+                                                                     contents, moved)
+            except lisaobj.LisaObjError as err:
+                raise lisafs.LisaFSError(f"cannot put our segments into {name}: {err}") from err
+            segments = segments + [f"; {relinked} calls from Apple's segments relinked"] if relinked else segments
         old_dir = volume.find(directory)
         try:
             new_dir = lisaobj.install_library(volume.read_file(old_dir), contents, directory_name)
@@ -132,7 +153,10 @@ def substitute(image: bytes, build_dir: str, substitutions=None, boot_target=BOO
         old = volume.find(name)
         check_entries_kept(name, volume.read_file(old), contents)
         new = volume.replace_file(old, contents)
-        ours[old.fileid] = (old.size, new.size)
+        if segments is None:
+            ours[old.fileid] = (old.size, new.size)
+        else:
+            partly[old.fileid] = (old.size, new.size, segments)
         replaced = volume.replace_file(volume.find(directory), new_dir)
         updated[replaced.fileid] = (old_dir.size, replaced.size)
     for name, target in substitutions:
@@ -156,6 +180,10 @@ def substitute(image: bytes, build_dir: str, substitutions=None, boot_target=BOO
     for entry in volume.files():
         if entry.fileid in ours:
             rows.append((entry.name, "ours", ours[entry.fileid][0], ours[entry.fileid][1]))
+        elif entry.fileid in partly:
+            old_size, new_size, segments = partly[entry.fileid]
+            rows.append((f"{entry.name} (segments {' '.join(segments).replace(' ;', ';')})", "partly ours",
+                         old_size, new_size))
         elif entry.fileid in updated:
             rows.append((entry.name, "updated", updated[entry.fileid][0], updated[entry.fileid][1]))
         else:
@@ -165,9 +193,9 @@ def substitute(image: bytes, build_dir: str, substitutions=None, boot_target=BOO
 
 def format_report(rows) -> str:
     lines = []
-    for owner in ("ours", "updated", "left out", "Apple's"):
+    for owner in ("ours", "partly ours", "updated", "left out", "Apple's"):
         group = [r for r in rows if r[1] == owner]
-        if owner == "left out" and not group:
+        if owner in ("left out", "partly ours") and not group:
             continue
         files = [r for r in group if r[2] is not None]   # the boot blocks are not a file
         size = sum(r[2] if owner == "left out" else r[3] for r in files)

@@ -565,6 +565,13 @@ class LinkTableTests(unittest.TestCase):
         table = lisaobj.link_table(self.library([("%_NEW", "%_NEW", 0x220008), ("blockio", "BLOCKIO", 0x22000C)]))
         self.assertEqual(table, "U UNITA 5 1 78\nS SegOne 17\nE %_NEW 220008\nE BLOCKIO 22000C\n")
 
+    def test_routine_behind_each_jump_table_slot(self):
+        library = self.library([("%_NEW", "%_NEW", 0x220008), ("blockio", "BLOCKIO", 0x22000C)])
+        library.blocks.append(lisaobj.CodeBlock(0x220000, b"\x4e\xfa\x00\x06\x4e\xfa\xff\xfc\x4e\x75\x4e\x75"))
+        self.assertEqual(lisaobj.link_table(library),
+                         "U UNITA 5 1 78\nS SegOne 17\nE %_NEW 220008\nE BLOCKIO 22000C\n"
+                         "R %_NEW 220010\nR BLOCKIO 22000A\n")
+
     def test_a_file_without_entries_or_tables_is_refused(self):
         with self.assertRaisesRegex(lisaobj.LisaObjError, "not a linked intrinsic library"):
             lisaobj.link_table(self.library([]))
@@ -834,6 +841,129 @@ class ReferenceDiskTests(unittest.TestCase):
             self.assertEqual(len(set(apple)), len(apple), (name, segment))
             pairs += max(0, len(apple) - 1)
         self.assertGreater(pairs, 2000)
+
+
+def make_entry_library(codes, units=((b"UNITA", 0x4E),), entries=None):
+    """A library of segments SEGA ($280000: entries AAA, BBB) and SEGB ($2A0000: entry CCC)."""
+    if entries is None:
+        entries = {"SEGA": [("AAA", 0x280008), ("BBB", 0x28000C)], "SEGB": [("CCC", 0x2A0008)]}
+    bases = {"SEGA": 0x280000, "SEGB": 0x2A0000}
+
+    def blocks(at):
+        out = [lisaobj.VersionCtrl(), None]
+        out += [lisaobj.UnitBlock(name, 0, 0, 0, size, lisaobj.UNIT_INTRINSIC, b"interface\r") for name, size in units]
+        where = {}
+        for name, contents in codes.items():
+            out.append(lisaobj.ModuleName("IntrinSg", name, 0))
+            out += [lisaobj.EntryPoint(e, e, loc) for e, loc in entries[name]]
+            where[name] = len(out)
+            out += [lisaobj.CodeBlock(bases[name], contents), lisaobj.EndBlock(len(contents))]
+        out[1] = lisaobj.SegLocation([(name, 20 + i, 0, 0, 1, 4, at[where[name]], 0, len(contents) + 8)
+                                      for i, (name, contents) in enumerate(codes.items())])
+        return out
+    return layout(blocks)
+
+
+JUMPS_A = b"\x4e\xfa\x00\x06\x4e\xfa\x00\x04"        # SEGA's two jump-table slots
+APPLE_A = JUMPS_A + b"\x4e\x75" * 4
+APPLE_B = b"\x4e\xfa\x00\x02" + b"\xa0\x28\x00\x08" + b"\x4e\x75"       # CCC: IUJSR $280008 (AAA's slot)
+OUR_A = JUMPS_A + b"\x70\x01\x4e\x75" * 5
+
+
+class MergeTests(unittest.TestCase):
+    def test_our_segment_replaces_apples_code_and_nothing_else(self):
+        apple = make_entry_library({"SEGA": APPLE_A, "SEGB": APPLE_B})
+        ours = make_entry_library({"SEGA": OUR_A})
+        merged_bytes, names, relinked = lisaobj.merge_library(apple.emit(), ours.emit())
+        self.assertEqual((names, relinked), (["SEGA"], 0))
+        merged = lisaobj.parse(merged_bytes)
+        self.assertEqual(len(merged_bytes) % 512, 0)
+        segments = {s.name.rstrip(): s for s in lisaobj.code_segments(merged)}
+        self.assertEqual(segments["SEGA"].code, OUR_A)
+        self.assertEqual(segments["SEGB"].code, APPLE_B)
+        self.assertEqual([type(b) for b in merged.blocks], [type(b) for b in apple.blocks])
+        self.assertEqual(merged.of_type(lisaobj.EntryPoint), apple.of_type(lisaobj.EntryPoint))
+        self.assertEqual(merged.of_type(lisaobj.UnitBlock), apple.of_type(lisaobj.UnitBlock))
+        self.assertEqual([b.csize for b in merged.of_type(lisaobj.EndBlock)], [len(OUR_A), len(APPLE_B)])
+        rows = {lisaobj.name_text(e.seg_name).rstrip(): e for e in merged.only(lisaobj.SegLocation).entries}
+        self.assertEqual(rows["SEGA"].size_unpacked, len(OUR_A) + 8)
+        self.assertEqual(rows["SEGB"].file_location,
+                         apple.only(lisaobj.SegLocation).entries[1].file_location + len(OUR_A) - len(APPLE_A))
+
+    def test_all_segments_and_none(self):
+        apple = make_entry_library({"SEGA": APPLE_A, "SEGB": APPLE_B})
+        both = make_entry_library({"SEGA": OUR_A, "SEGB": APPLE_B + b"\x4e\x71"})
+        merged, names, _ = lisaobj.merge_library(apple.emit(), both.emit())
+        self.assertEqual(names, ["SEGA", "SEGB"])
+        self.assertEqual([s.code for s in lisaobj.code_segments(lisaobj.parse(merged))], [OUR_A, APPLE_B + b"\x4e\x71"])
+
+    def test_entry_points_must_be_apples(self):
+        apple = make_entry_library({"SEGA": APPLE_A, "SEGB": APPLE_B}).emit()
+        moved = make_entry_library({"SEGA": OUR_A}, entries={"SEGA": [("AAA", 0x280008), ("BBB", 0x280010)]})
+        with self.assertRaisesRegex(LisaObjError, "segment 'SEGA': 1 entry points differ .* BBB"):
+            lisaobj.merge_library(apple, moved.emit())
+        extra = make_entry_library({"SEGA": OUR_A}, entries={"SEGA": [("AAA", 0x280008), ("BBB", 0x28000C),
+                                                                      ("NEW", 0x280010)]})
+        with self.assertRaisesRegex(LisaObjError, "1 entry points differ .* NEW"):
+            lisaobj.merge_library(apple, extra.emit())
+
+    def test_unit_data_must_have_apples_size(self):
+        apple = make_entry_library({"SEGA": APPLE_A, "SEGB": APPLE_B}).emit()
+        with self.assertRaisesRegex(LisaObjError, "unit 'UNITA   ': 80 bytes of data, .* Apple's has 78"):
+            lisaobj.merge_library(apple, make_entry_library({"SEGA": OUR_A}, units=((b"UNITA", 0x50),)).emit())
+        with self.assertRaisesRegex(LisaObjError, "unit 'UNITZ   ' is not in Apple's library"):
+            lisaobj.merge_library(apple, make_entry_library({"SEGA": OUR_A}, units=((b"UNITZ", 0x4E),)).emit())
+
+    def test_apple_calls_inside_a_replaced_segment_are_relinked(self):
+        # SEGB calls $280010 and loads the address $280012, both past SEGA's two slots.
+        inside = (b"\x4e\xfa\x00\x02" + b"\xa0\x28\x00\x10" +
+                  (0xA8800000 | (0x280012 >> 1)).to_bytes(4, "big") + b"\x4e\x75")
+        apple = make_entry_library({"SEGA": APPLE_A, "SEGB": inside}).emit()
+        ours = make_entry_library({"SEGA": OUR_A}).emit()
+        merged, names, relinked = lisaobj.merge_library(apple, ours, {0x280010: 0x280014, 0x280012: 0x28001A})
+        self.assertEqual((names, relinked), (["SEGA"], 2))
+        codes = {s.name.rstrip(): s.code for s in lisaobj.code_segments(lisaobj.parse(merged))}
+        self.assertEqual(codes["SEGB"], b"\x4e\xfa\x00\x02" + b"\xa0\x28\x00\x14" +
+                         (0xA8800000 | (0x28001A >> 1)).to_bytes(4, "big") + b"\x4e\x75")
+        self.assertEqual(codes["SEGA"], OUR_A)
+        with self.assertRaisesRegex(LisaObjError, "at \\$280012, .* not in the relink table"):
+            lisaobj.merge_library(apple, ours, {0x280010: 0x280014})
+        with self.assertRaisesRegex(LisaObjError, "cannot name the odd address"):
+            lisaobj.merge_library(apple, ours, {0x280010: 0x280014, 0x280012: 0x28001B})
+
+    def test_relink_table(self):
+        self.assertEqual(lisaobj.parse_relink_table("441B54 441F00 RETURNVA\n\n3E014A 3E0200 SPOKENAM\n"),
+                         {0x441B54: 0x441F00, 0x3E014A: 0x3E0200})
+        with self.assertRaisesRegex(LisaObjError, "relink table line 1"):
+            lisaobj.parse_relink_table("zz 10 X\n")
+        with self.assertRaisesRegex(LisaObjError, "line 2: \\$10 is given two new addresses"):
+            lisaobj.parse_relink_table("10 20 A\n10 30 B\n")
+
+    def test_apple_code_that_calls_inside_a_replaced_segment(self):
+        # SEGB calls $280010: past SEGA's two slots, an address inside Apple's code.
+        inside = b"\x4e\xfa\x00\x02" + b"\xa0\x28\x00\x10" + b"\x4e\x75"
+        apple = make_entry_library({"SEGA": APPLE_A, "SEGB": inside}).emit()
+        with self.assertRaisesRegex(LisaObjError, "Apple's segment 'SEGB' calls into segment 'SEGA' at \\$280010"):
+            lisaobj.merge_library(apple, make_entry_library({"SEGA": OUR_A}).emit())
+        # The same call as a load-address word: $A8000000 + address/2.
+        lea = b"\x4e\xfa\x00\x02" + (0xA8000000 | (0x280010 >> 1)).to_bytes(4, "big") + b"\x4e\x75"
+        with self.assertRaisesRegex(LisaObjError, "calls into segment 'SEGA'"):
+            lisaobj.merge_library(make_entry_library({"SEGA": APPLE_A, "SEGB": lea}).emit(),
+                                  make_entry_library({"SEGA": OUR_A}).emit())
+
+    def test_segment_apple_does_not_have(self):
+        apple = make_entry_library({"SEGA": APPLE_A}).emit()
+        with self.assertRaisesRegex(LisaObjError, "segment 'SEGB' is not in Apple's library"):
+            lisaobj.merge_library(apple, make_entry_library({"SEGB": APPLE_B}).emit())
+
+    def test_calls_past_jump_table(self):
+        word = (0xA4 << 24 | 0x280012).to_bytes(4, "big")
+        self.assertEqual(lisaobj.calls_past_jump_table(b"\x4e\x71" + word, 0, 0x280000, 100, 8), [(2, 0x280012)])
+        self.assertEqual(lisaobj.calls_past_jump_table(b"\x4e\x71" + word, 0, 0x280000, 100, 12), [(2, 0x280012)])
+        slot = (0xAC << 24 | 0x28000C).to_bytes(4, "big")
+        self.assertEqual(lisaobj.calls_past_jump_table(slot, 0, 0x280000, 100, 8), [])
+        self.assertEqual(lisaobj.calls_past_jump_table(word, 4, 0x280000, 100, 8), [])      # inside its own table
+        self.assertEqual(lisaobj.calls_past_jump_table(word, 0, 0x2A0000, 100, 8), [])      # another segment
 
 
 if __name__ == "__main__":

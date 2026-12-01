@@ -114,15 +114,16 @@ was verified).
 `make disk` does three things:
 
 1. `scripts/build_disk.py libraries`: extracts Apple's libraries our
-   programs are still linked against (today `Sys1Lib.Obj`) and their entry
-   tables into `build/apple_libraries/`.
+   programs are still linked against (today `Sys1Lib.Obj`, which is ours
+   only in part) and their entry tables into `build/apple_libraries/`.
 2. `lisaemu --build`: builds every target in
    `src/toolchain/compile_targets.c` into `build/system/<TARGET>/<file>`.
 3. `scripts/build_disk.py image`: writes `build/LisaOS.image`, a copy of
    the reference image (`prebuilt/los_compilation_base.image`, never
-   modified) with our files in place of Apple's, our loader in the boot
-   blocks, `Intrinsic.Lib` updated for our library, and LisaBug
-   (`system.debug`, `system.debug2`: no source) left out.
+   modified) with our files in place of Apple's, our segments of
+   `Sys1Lib.Obj` put into Apple's file (`lisaobj.merge_library`), our
+   loader in the boot blocks, `Intrinsic.Lib` updated for our libraries,
+   and LisaBug (`system.debug`, `system.debug2`: no source) left out.
 
 The macOS app's Developer > Build from Source runs the same steps.
 
@@ -163,13 +164,16 @@ The macOS app's Developer > Build from Source runs the same steps.
   convention read out of Apple's binaries: `docs/TOOLCHAIN.md`.
 - A target (`compile_target_t`) lists its sources and how it links: single
   segment (drivers, loaders), segmented (`system.os`, `system.shell`), or
-  intrinsic library (`iospaslib.obj`).
+  intrinsic library (`iospaslib.obj`; `Sys1Lib.Obj` segment by segment:
+  `apple_segments` names the ones still Apple's).
 - Every Apple-built file calls a library by the absolute address of a
   jump-table slot, so a library of ours must keep each entry's address
   (`build_disk.py` checks it).
 - Limits: a code segment is at most 32,759 bytes (IOSPASLIB's PASIOLIB is
-  at 31,126); the boot loader must fit 29 boot blocks (14,848 bytes) and is
-  at 14,584. Our Pascal code is about 1.5 times Apple's size.
+  at 31,120, Sys1Lib's WORKSET at 31,126; its OTHRWORK would be 36,520 and
+  is therefore still Apple's); the boot loader must fit 29 boot blocks
+  (14,848 bytes) and is at 14,584. Our Pascal code is 1.4 to 1.95 times
+  Apple's size.
 - Build-time developer aids: `LISAEMU_DUMP_SEGMENTS=1` (each segment's
   code next to `segments.map`), `LISAEMU_DUMP_MODULES=<dir>`.
 - `gapfill/LIBPL/` holds three small pieces of IOSPASLIB missing from
@@ -183,22 +187,30 @@ The macOS app's Developer > Build from Source runs the same steps.
   alert).
 - **Ours and running:** the boot loader in the boot blocks, `system.os`,
   `system.lld`, the drivers the boot loads (`system.cd_Profile`,
-  `_Console`, `_Sony`), the Pascal runtime library `iospaslib.obj` and
-  `system.shell` (the Environments window). `build/LisaOS.image` boots to
-  the same desktop as Apple's disk, with our code in memory.
+  `_Console`, `_Sony`), the Pascal runtime library `iospaslib.obj`,
+  `system.shell` (the Environments window), and 15 segments of
+  `Sys1Lib.Obj` (QuickDraw, storage, fonts, windows, alerts, scroll bars).
+  `build/LisaOS.image` boots to the same desktop as Apple's disk, with our
+  code in memory.
 - **Ours, never run:** the other seven `system.cd_*` drivers,
-  `system.bt_Sony`, `system.bt_Priam Disk`, IOSPASLIB's third segment.
-- **Still Apple's:** 369 files, among them `Sys1Lib.Obj`, `Sys2Lib.Obj`,
-  the print system, the Desktop Manager, applications, fonts.
+  `system.bt_Sony`, `system.bt_Priam Disk`, IOSPASLIB's third segment, and
+  5 segments of `Sys1Lib.Obj` the boot does not load (`NEVER`, `MOVERS`,
+  `FEcold`, `FEcutCop`, `SBcold`).
+- **Still Apple's:** 3 segments of `Sys1Lib.Obj` (`OTHRWORK`: our code is
+  10% too big for a segment; `UT`, `OPENSEG1`: UUNIVTEXT's Clascal is not
+  compiled) and 368 files, among them `Sys2Lib.Obj`, the print system, the
+  Desktop Manager, applications, fonts.
 - The legacy from-source boot (HLE layer, legacy compiler ABI, generated
   disk image) was retired on 2026-12-01; git history has it.
 
-**Next (toolchain):** `Sys1Lib.Obj` (34 units, 23 segments, 854 entries
-that must keep Apple's addresses; QuickDraw and friends in assembly), then
+**Next (toolchain):** finish `Sys1Lib.Obj`: code size (registers for
+locals and the unit data pointer, short branches) to fit `OTHRWORK`; the
+rest of Clascal for UUNIVTEXT (`UT`, `OPENSEG1`); nested procedures in
+their own `{$S}` segment as Apple's compiler places them. Then
 `Sys2Lib.Obj`, `PRLib.Obj`, `System.Print`, `shell.Office System`
-(APPS/APDM). Code size is the likely blocker. Then fonts and data files,
-and building the disk from scratch instead of from a copy. No source
-exists for LisaBug or for the trap handler inside `Intrinsic.Lib`.
+(APPS/APDM), fonts and data files, and building the disk from scratch
+instead of from a copy. No source exists for LisaBug or for the trap
+handler inside `Intrinsic.Lib`.
 
 **Next (emulator and app):** exercise the desktop (dismiss the alert,
 menus, open icons, launch applications); COPS real-time clock; write disk

@@ -10,7 +10,8 @@ Usage:
         1. the reference image boots to the expected desktop, and the code in memory is
            Apple's (our kernel's code is not there);
         2. the built disk boots to the same desktop with no debugger stops, and the code
-           of every file of ours that the boot loads is in memory.
+           of every file of ours that the boot loads is in memory, as is each segment of
+           ours in a library that is only partly ours.
       Prints one line per check; exits 1 if any fails.
 
 "In memory" is measured by sampling: 32-byte windows of a file, taken every 96 bytes,
@@ -21,6 +22,10 @@ import hashlib
 import os
 import subprocess
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import lisaobj  # noqa: E402
 
 MAIN_SCREEN = 0x1F8000
 SCREEN_BYTES = 90 * 364
@@ -46,6 +51,15 @@ LOADED_FILES = [
     ("SYSTEM.CD_SONY", "system.cd_Sony", 0.90),
     ("SYSTEM.SHELL", "system.shell", 0.90),
     ("IOSPASLIB", "iospaslib.obj", 0.50),
+]
+# (target, file, segments a boot to the desktop loads, least share of each one's windows).
+# The file the toolchain writes holds only the segments of the library that are ours; each
+# is sampled on its own, since a segment is loaded only when something calls into it. A
+# listed segment that is missing from our file fails; one of ours that is not listed is
+# reported without a verdict (the boot does not need it).
+LOADED_LIBRARY_SEGMENTS = [
+    ("SYS1LIB", "Sys1Lib.Obj", ["SYSINIT", "WORKSET", "GRAFSEG", "OPENSEG2", "LWWORK", "ACTIVATE", "ALRTDIAL",
+                                "SUcold", "WMcold", "SCROLL", "OPEN1LW", "PMMSeg", "alert", "SMcold", "INcold"], 0.90),
 ]
 # With Apple's kernel running, at most this share of ours may be found (the assembly
 # routines that assemble to the same bytes).
@@ -126,6 +140,40 @@ def check_files_in_ram(report: Report, ram: bytes, system_dir: str, files=None) 
                      f"(at least {least:.0%} required)")
 
 
+def library_segments(data: bytes) -> dict:
+    """Segment name -> code, for each code block of an intrinsic library file."""
+    try:
+        obj = lisaobj.parse(data)
+    except lisaobj.LisaObjError as err:
+        raise CheckError(f"not an object file: {err}") from err
+    out, current = {}, None
+    for block in obj.blocks:
+        if isinstance(block, lisaobj.ModuleName):
+            current = lisaobj.name_text(block.segment_name).rstrip()
+        elif isinstance(block, lisaobj.CodeBlock):
+            out[current] = block.code
+    return out
+
+
+def check_library_segments_in_ram(report: Report, ram: bytes, system_dir: str, libraries=None) -> None:
+    for target, name, loaded, least in (LOADED_LIBRARY_SEGMENTS if libraries is None else libraries):
+        with open(os.path.join(system_dir, target, name), "rb") as f:
+            segments = library_segments(f.read())
+        for segment in loaded:
+            if segment not in segments:
+                report.check(False, f"{name}: segment {segment} is not in the file we built")
+                continue
+            found, total = share_in_ram(ram, segments[segment])
+            report.check(found >= least * total,
+                         f"{name} segment {segment}: {found}/{total} sampled windows of our code are in "
+                         f"memory (at least {least:.0%} required)")
+        for segment, code in segments.items():
+            if segment not in loaded:
+                found, total = share_in_ram(ram, code)
+                print(f"--    {name} segment {segment}: ours, {found}/{total} windows in memory "
+                      f"(this boot does not load it)")
+
+
 def cmd_screen(ram_path: str) -> int:
     with open(ram_path, "rb") as f:
         got = screen_hash(f.read())
@@ -151,6 +199,7 @@ def cmd_run(lisaemu: str, reference: str, disk: str, system_dir: str, work_dir: 
     ram = boot(lisaemu, disk, os.path.join(work_dir, "disk.ram"), "")
     report.check(screen_hash(ram) == want, f"built disk boots to the expected desktop, no debugger stops ({disk})")
     check_files_in_ram(report, ram, system_dir)
+    check_library_segments_in_ram(report, ram, system_dir)
 
     print("boot checks passed" if report.failures == 0 else f"{report.failures} boot checks FAILED")
     return 0 if report.failures == 0 else 1

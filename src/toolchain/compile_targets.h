@@ -74,6 +74,16 @@ typedef struct {
     const char *const *unexported; /* Library targets: NULL-terminated
                              * assembly names that get no jump-table entry
                              * although a .PROC or .DEF names them. */
+    const char *const *asm_renames; /* NULL-terminated {from, to} pairs:
+                             * assembly symbols renamed before linking. */
+    const char *const *apple_segments; /* Library targets: NULL-terminated
+                             * names of segments that stay Apple's for now.
+                             * They are linked (for the layout of the rest)
+                             * but not written; references into them use the
+                             * addresses of Apple's file, taken from its
+                             * entry table and from `apple_linkmap`. */
+    const char *apple_linkmap; /* Apple's link map of the library, relative
+                             * to the source root (non-entry routines). */
     const char *const *link_libraries; /* NULL-terminated names of intrinsic
                              * library targets (built earlier in the
                              * registry) the program is linked against. */

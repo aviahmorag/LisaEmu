@@ -348,8 +348,63 @@ trip every object file on the disk byte for byte.
   aligned; an untyped `FILE` variable is 80 bytes.
 - **Sets over 32 elements** are stored with element e in bit e mod 8 of
   the byte e div 8 back from the last byte; a constant constructor is
-  copied from code and IN is a range check plus `BTST`. Other operations
-  on such sets are compile errors (IOSPASLIB needs none).
+  copied from code and IN of a variable is a range check plus `BTST`.
+  Everything else goes through LIBPL's PASSET on the stack, as in Apple's
+  code (Events' `expandSet := expandSet + [opAB[i]]`): a set is pushed as
+  its memory image under a word holding its size (`MOVE.W -(A0),-(SP)`
+  from its end, then `MOVE.W #size,-(SP)`); `%_SING` and `%_RANGE` build
+  constructor elements; `%_UNION`, `%_DIFF`, `%_INTER` combine;
+  `MOVE.W #size,-(SP); %_ADJ` then pops of `(SP)+` store; `%_SETEQ`,
+  `%_SETNE`, `%_SETLE`, `%_SETGE` leave a byte; IN on a stacked set is
+  Apple's inline test (`BTST D1,1(SP,D0.W)` ... `ADDA.W (SP)+,SP`). A
+  constructor with a run-time element, or an operand of more than 32
+  elements, makes the whole expression take this path. The test runs it
+  on Apple's PASSET.
+- **Constant conditions.** `IF` with a compile-time constant condition
+  compiles only the branch taken (Apple's HLockN has no trace of `IF
+  fTstHz THEN WRITELN(...)`). A field of an open WITH is not a constant
+  even when a constant has its name.
+- **A routine's segment** is the `{$S}` in force at its body, not at its
+  heading (Menus' ReadMenu: `{$S WMcold}` above, `{$S WMopen1}` before
+  BEGIN, and Apple has it in OPENSEG1).
+- **A procedure's own types** hide outer types of the same name while the
+  procedure is compiled and are forgotten after it (FmgrUtil has a local
+  `TRgb`; it must not replace UnitStd's).
+- **Text and file I/O** (Apple's ReadMenu, UnitFile, journal code): READ
+  and WRITE take a file as first argument (its address is pushed in place
+  of the standard files at 8(A5)/12(A5)); `READ(n)` is `%R_I` and a long
+  popped into the variable; `READ(s)` is `PEA s; MOVE.W #max,-(SP);
+  %R_STR`; a boolean is written with width 5; `REWRITE`/`RESET(f, name)`
+  push the file, the name and a kind word (-1 untyped, -2 text);
+  `CLOSE(f[, LOCK])` pushes the mode (NORMAL 0, LOCK 1, PURGE 2, CRUNCH
+  3); `BLOCKREAD`/`BLOCKWRITE(f, buf, n[, block])` and `IORESULT` leave a
+  word; `SCANEQ`/`SCANNE(len, ch, var)` are `%_SCANE`/`%_SCANN`. `{$I+}`
+  and `{$I-}` change nothing (Apple's code shows no check either way). A
+  `Text` variable is 602 bytes (PRSTDINFO's data size in Apple's file).
+- **A library that is ours segment by segment** (`apple_segments`,
+  `apple_linkmap`: SYS1LIB). Every source is compiled and linked, so the
+  layout of our segments is final, but the segments named as Apple's are
+  not written and have no size limit. A reference from our code into one
+  of them takes the address the routine has in Apple's file: its
+  jump-table slot if it is an entry (`<LIB>.entries`), else the routine
+  itself, located through Apple's link map of the library. The map is
+  checked against the file (every jump-table address) and, because it is
+  not exactly the disk's build, a routine that is not an entry is used
+  only when the entry routines before and after it are displaced by the
+  same amount in the file. The linker also writes `<file>.relink`: for
+  each routine of our segments that is not an entry, where Apple's file
+  has it and where ours does. `scripts/build_disk.py` joins the two files
+  (`lisaobj.merge_library`): our segments' code replaces Apple's, and
+  calls from Apple's remaining segments into ours that bypass the jump
+  table are redirected with that table. Programs link against Apple's
+  entry table until the library is whole. `asm_renames` renames assembly
+  symbols before linking (QuickDraw's `MQVE` is `MOVE`: Apple's build
+  patched the object file with libqd/fixmove).
+- **Not like Apple's.** A nested procedure stays in its parent's segment;
+  Apple's compiler places it by its own `{$S}`. Clascal beyond the subset
+  above is a compile error (UUNIVTEXT). Code size: in Sys1Lib our Pascal
+  is 1.4 to 1.95 times Apple's, whose compiler keeps locals, pointers and
+  the unit's data pointer in registers and uses short branches.
 - **Not reproduced.** No `{$R+}` range checks (Apple's CHK instructions).
   The UnitBlock's interface text (what the Workshop
   compiler reads when a program USES the unit) has our comment stripping
@@ -377,6 +432,11 @@ Apple's `system.lld` byte for byte.
 - A `.IF` or `.ELSE` inside a skipped region assembles nothing (LIBHW's
   TAIL macro nests them).
 - `BLO.S` gets the word form (one observation, KEYBD's `BLO.S @3`).
+- `EOR #imm,<ea>` is EORI, like the other ALU names (QuickDraw's
+  `EOR #4,D5`).
+- A name may be a label in one `.PROC` and an equate in others (INTRASM's
+  `VERYWEAK`); each procedure sees its own.
+- A source file that starts `NAME .EQU value` is assembly (INTRASM).
 
 ### The kernel (`SYSTEM.OS`)
 
@@ -405,8 +465,9 @@ Debugging aids (developer-only, observers; `src/main_sdl.c`):
   loader, with file names. The loader is the same binary under Apple's
   kernel and ours, so the two logs can be diffed without symbols.
 - `LISAEMU_DUMP_SEGMENTS=1 make disk` writes each segment's code next to
-  `segments.map` for disassembly; `LISAEMU_DUMP_MODULES=<dir>` writes each
-  compiled module's code.
+  `segments.map` for disassembly (also for a library, and for one whose
+  link failed on size: the map and the dumps say what fills the segment);
+  `LISAEMU_DUMP_MODULES=<dir>` writes each compiled module's code.
 - `LISA_DISKTRACE=<file>` lists the ProFile blocks the guest read;
   `python3 scripts/lisafs.py usage <image> <file>` says which files those
   were. This is how "the boot uses this file" is established.

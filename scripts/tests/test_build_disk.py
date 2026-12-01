@@ -75,7 +75,7 @@ class SubstituteTests(unittest.TestCase):
         library = make_library()
         self.put("LIB", "alpha.bin", library.emit())
         image, rows = msi.substitute(self.image, self.build, [], ("system.bt_Test", "BOOT"),
-                                     libraries=[("alpha.bin", "LIB", "TESTLIB.OBJ")],
+                                     libraries=[("alpha.bin", "LIB", "TESTLIB.OBJ", msi.WHOLE)],
                                      directory="Beta.Text", left_out=[])
         volume = lisafs.Volume(image)
         self.assertEqual(volume.read_file(volume.find("alpha.bin")), library.emit())
@@ -85,6 +85,55 @@ class SubstituteTests(unittest.TestCase):
         self.assertEqual([r[:2] for r in rows],
                          [("(boot blocks)", "ours"), ("alpha.bin", "ours"), ("Beta.Text", "updated")])
         self.assertIn("updated: 1 files", msi.format_report(rows))
+
+    def test_our_segments_go_into_apples_library(self):
+        """A library that is partly ours: Apple's file on the disk gets our segments' code."""
+        apple = make_library()
+        ours = make_library(segments=[("segone", 96, 0xC00000, b"\x4e\xfa\x00\x02\x70\x01\x4e\x75")])
+        volume = lisafs.Volume(self.image)
+        volume.replace_file(volume.find("alpha.bin"), apple.emit())
+        volume.replace_file(volume.find("Beta.Text"), make_directory().emit())
+        self.image = bytes(volume.image)
+        self.put("LIB", "alpha.bin", ours.emit())
+        with self.assertRaisesRegex(lisafs.LisaFSError, "LIB was not built: .*alpha.bin.relink is missing"):
+            msi.substitute(self.image, self.build, [], ("system.bt_Test", "BOOT"),
+                           libraries=[("alpha.bin", "LIB", "TESTLIB.OBJ", msi.SEGMENTS)],
+                           directory="Beta.Text", left_out=[])
+        self.put("LIB", "alpha.bin.relink", b"")
+        image, rows = msi.substitute(self.image, self.build, [], ("system.bt_Test", "BOOT"),
+                                     libraries=[("alpha.bin", "LIB", "TESTLIB.OBJ", msi.SEGMENTS)],
+                                     directory="Beta.Text", left_out=[])
+        volume = lisafs.Volume(image)
+        merged = lisaobj.parse(volume.read_file(volume.find("alpha.bin")))
+        codes = {s.name.rstrip(): s.code for s in lisaobj.code_segments(merged)}
+        self.assertEqual(codes["SegOne"], apple.of_type(lisaobj.CodeBlock)[0].code)
+        self.assertEqual(codes["segone"], ours.of_type(lisaobj.CodeBlock)[0].code)
+        directory = lisaobj.parse(volume.read_file(volume.find("Beta.Text")))
+        mine = [e for e in directory.only(lisaobj.SegLocation).entries if e.file_number == LIB_FILE]
+        self.assertEqual(mine, merged.only(lisaobj.SegLocation).entries)
+        self.assertEqual([r[:2] for r in rows], [("(boot blocks)", "ours"),
+                                                 ("alpha.bin (segments segone)", "partly ours"),
+                                                 ("Beta.Text", "updated")])
+        report = msi.format_report(rows)
+        self.assertIn("partly ours: 1 files", report)
+        self.assertNotIn("ours: 1 files", report.replace("partly ours: 1 files", ""))
+
+    def test_segments_that_cannot_replace_apples_are_an_error(self):
+        self.with_directory()
+        volume = lisafs.Volume(self.image)
+        volume.replace_file(volume.find("alpha.bin"), make_library().emit())
+        self.image = bytes(volume.image)
+        self.put("LIB", "alpha.bin", make_library(segments=[("NOSUCH", 96, 0xC00000, b"\x4e\x75")]).emit())
+        self.put("LIB", "alpha.bin.relink", b"not a table\n")
+        with self.assertRaisesRegex(lisafs.LisaFSError, "cannot put our segments into alpha.bin: relink table line 1"):
+            msi.substitute(self.image, self.build, [], ("system.bt_Test", "BOOT"),
+                           libraries=[("alpha.bin", "LIB", "TESTLIB.OBJ", msi.SEGMENTS)],
+                           directory="Beta.Text", left_out=[])
+        self.put("LIB", "alpha.bin.relink", b"")
+        with self.assertRaisesRegex(lisafs.LisaFSError, "cannot put our segments into alpha.bin: segment 'NOSUCH'"):
+            msi.substitute(self.image, self.build, [], ("system.bt_Test", "BOOT"),
+                           libraries=[("alpha.bin", "LIB", "TESTLIB.OBJ", msi.SEGMENTS)],
+                           directory="Beta.Text", left_out=[])
 
     def test_library_must_keep_the_entry_addresses(self):
         def library(loc):
@@ -100,10 +149,10 @@ class SubstituteTests(unittest.TestCase):
         self.put("LIB", "alpha.bin", make_library().emit())
         with self.assertRaisesRegex(lisafs.LisaFSError, "cannot install alpha.bin in Beta.Text"):
             msi.substitute(self.image, self.build, [], ("system.bt_Test", "BOOT"),
-                           libraries=[("alpha.bin", "LIB", "NOSUCH.OBJ")], directory="Beta.Text", left_out=[])
+                           libraries=[("alpha.bin", "LIB", "NOSUCH.OBJ", msi.WHOLE)], directory="Beta.Text", left_out=[])
         with self.assertRaisesRegex(lisafs.LisaFSError, "GONE was not built"):
             msi.substitute(self.image, self.build, [], ("system.bt_Test", "BOOT"),
-                           libraries=[("alpha.bin", "GONE", "TESTLIB.OBJ")], directory="Beta.Text", left_out=[])
+                           libraries=[("alpha.bin", "GONE", "TESTLIB.OBJ", msi.WHOLE)], directory="Beta.Text", left_out=[])
 
     def test_left_out_files_are_deleted_and_reported(self):
         image, rows = self.substitute(left_out=["Beta.Text"])

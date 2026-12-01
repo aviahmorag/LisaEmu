@@ -9,6 +9,7 @@ from contextlib import redirect_stderr, redirect_stdout
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
 import check_boot  # noqa: E402
+import lisaobj  # noqa: E402
 
 SCRATCH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".claude-tmp", "tests")
 
@@ -97,6 +98,36 @@ class SamplingTests(unittest.TestCase):
             self.assertIn("FAIL  b.bin: 0/", out.getvalue())
             with self.assertRaises(OSError):
                 check_boot.check_files_in_ram(report, b"", tmp, [("C", "missing.bin", 0.9)])
+
+
+class LibrarySegmentTests(unittest.TestCase):
+    def library(self, segments):
+        blocks = []
+        for name, contents in segments:
+            blocks += [lisaobj.ModuleName("IntrinSg", name, 0), lisaobj.CodeBlock(0x220000, contents),
+                       lisaobj.EndBlock(len(contents))]
+        return lisaobj.ObjFile(blocks).emit()
+
+    def test_each_segment_is_sampled_on_its_own(self):
+        os.makedirs(SCRATCH, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as tmp:
+            os.makedirs(os.path.join(tmp, "LIB"))
+            with open(os.path.join(tmp, "LIB", "lib.obj"), "wb") as f:
+                f.write(self.library([("ONE", code(1, 3000)), ("TWO", code(2, 3000)), ("SPARE", code(3, 3000))]))
+            report = check_boot.Report()
+            with redirect_stdout(io.StringIO()) as out:
+                check_boot.check_library_segments_in_ram(
+                    report, code(1, 3000) + code(3, 3000), tmp, [("LIB", "lib.obj", ["ONE", "TWO", "GONE"], 0.9)])
+            text = out.getvalue()
+            self.assertEqual(report.failures, 2)
+            self.assertIn("ok    lib.obj segment ONE", text)
+            self.assertIn("FAIL  lib.obj segment TWO: 0/", text)
+            self.assertIn("FAIL  lib.obj: segment GONE is not in the file we built", text)
+            self.assertIn("--    lib.obj segment SPARE: ours, ", text)
+
+    def test_file_that_is_not_an_object_file(self):
+        with self.assertRaisesRegex(check_boot.CheckError, "not an object file"):
+            check_boot.library_segments(b"\x85\x00\x00\x02")
 
 
 class CliTests(unittest.TestCase):

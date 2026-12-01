@@ -373,13 +373,209 @@ static const compile_target_t TARGET_IOSPASLIB = {
     .unexported = IOSPASLIB_UNEXPORTED,
 };
 
+#define LIBS "LISA_OS/LIBS/"
+/* ---- Sys1Lib.Obj: QuickDraw, fonts, windows, storage, alerts ----
+ *
+ * The files and their order are those of Apple's LOS 3.0 link
+ * (Linkmaps and Misc. 3.0/linkmap-sys1lib); the `+m` segment mapping is
+ * APIN/APIN-LINK-SYSLIB's, completed from the same linkmap; the
+ * assembly segments are BUILD-MAKE-ASYS1LIB's CHANGESEG arguments.
+ *
+ * The library is ours segment by segment: the file built here holds the
+ * segments not listed in SYS1LIB_APPLE_SEGMENTS, and scripts/build_disk.py
+ * puts their code into Apple's file. It is built after the programs that
+ * use it, which link against Apple's entry table: the merged file has
+ * every entry at Apple's address. */
+#define HW "LISA_OS/LIBHW/"
+static const char *const SYS1LIB_SOURCES[] = {
+    LIBS "LIBOS/libos-syscall.text.unix.txt",
+    LIBS "LIBOS/libos-psyscall.text.unix.txt",
+    LIBS "LIBFC/LIBFC-SYS1LOCK.TEXT.unix.txt",
+    HW "libhw-HWINT.TEXT.unix.txt",
+    LIBS "LIBPM/LibPM-PMDECL.TEXT.unix.txt",
+    LIBS "LIBPM/LibPM-PMM.TEXT.unix.txt",
+    LIBS "LIBSM/LIBSM-UNITSTD.TEXT.unix.txt",
+    LIBS "LIBSM/LIBSM-UNITHZ.TEXT.unix.txt",
+    LIBS "LIBFM/libfm-fontmgr.text.unix.txt",
+    LIBS "LIBQD/libqd-STORAGE.TEXT.unix.txt",
+    LIBS "LIBQD/libqd-QUICKDRAW.TEXT.unix.txt",
+    LIBS "LIBFM/LIBFM-FMGRUTIL.TEXT.unix.txt",
+    LIBS "LIBQD/libqd-GRAFUTIL.TEXT.unix.txt",
+    LIBS "LIBSM/libsm-unit68k.text.unix.txt",
+    HW "libhw-HWINTL.TEXT.unix.txt",
+    LIBS "LIBFM/libfm-FM68K.TEXT.unix.txt",
+    LIBS "LIBQD/libqd-LCURSOR.TEXT.unix.txt",
+    LIBS "LIBQD/libqd-RRECTS.TEXT.unix.txt",
+    LIBS "LIBQD/libqd-ARCS.TEXT.unix.txt",
+    LIBS "LIBQD/libqd-DRAWARC.TEXT.unix.txt",
+    LIBS "LIBQD/libqd-ANGLES.TEXT.unix.txt",
+    LIBS "LIBQD/libqd-GRAFASM.TEXT.unix.txt",
+    LIBS "LIBQD/libqd-BITBLT.TEXT.unix.txt",
+    LIBS "LIBQD/libqd-RGNBLT.TEXT.unix.txt",
+    LIBS "LIBQD/libqd-SEEKRGN.TEXT.unix.txt",
+    LIBS "LIBQD/libqd-RGNOP.TEXT.unix.txt",
+    LIBS "LIBQD/libqd-SORTPOINTS.TEXT.unix.txt",
+    LIBS "LIBQD/libqd-PACKRGN.TEXT.unix.txt",
+    LIBS "LIBQD/libqd-PUTRGN.TEXT.unix.txt",
+    LIBS "LIBQD/libqd-DRAWLINE.TEXT.unix.txt",
+    LIBS "LIBQD/libqd-PUTLINE.TEXT.unix.txt",
+    LIBS "LIBQD/libqd-PUTOVAL.TEXT.unix.txt",
+    LIBS "LIBQD/libqd-DRAWTEXT.TEXT.unix.txt",
+    LIBS "LIBQD/LIBQD-UTIL.TEXT.unix.txt",
+    LIBS "LIBQD/libqd-FIXMATH.TEXT.unix.txt",
+    LIBS "LIBQD/libqd-text.text.unix.txt",
+    LIBS "LIBQD/libqd-LINES.TEXT.unix.txt",
+    LIBS "LIBQD/libqd-RECTS.TEXT.unix.txt",
+    LIBS "LIBQD/libqd-OVALS.TEXT.unix.txt",
+    LIBS "LIBQD/libqd-POLYGONS.TEXT.unix.txt",
+    LIBS "LIBQD/libqd-REGIONS.TEXT.unix.txt",
+    LIBS "LIBQD/libqd-PICTURES.TEXT.unix.txt",
+    LIBS "LIBQD/libqd-STRETCH.TEXT.unix.txt",
+    LIBS "LIBQD/libqd-BITMAPS.TEXT.unix.txt",
+    LIBS "LIBWM/LIBWM-ASM.TEXT.unix.txt",
+    LIBS "LIBWM/LIBWM-EVENTS.TEXT.unix.txt",
+    LIBS "LIBWM/LIBWM-WINDOWS.TEXT.unix.txt",
+    LIBS "LIBWM/libwm-folders.text.unix.txt",
+    LIBS "LIBWM/LIBWM-MENUS.TEXT.unix.txt",
+    LIBS "LIBPR/LibPr-PRSTDINFO.TEXT.unix.txt",
+    LIBS "LIBPR/LibPr-PRREC68K.TEXT.unix.txt",
+    LIBS "LIBSB/libsb-WMLSTD.TEXT.unix.txt",
+    LIBS "LIBSB/libsb-WMLGROW.TEXT.unix.txt",
+    LIBS "LIBSB/libsb-WMLSB.TEXT.unix.txt",
+    LIBS "LIBSB/libsb-WMLCRS.TEXT.unix.txt",
+    LIBS "LIBAM/LIBAM-ALERTMGR.TEXT.unix.txt",
+    LIBS "LIBAM/libam-ALERTPROCS.TEXT.unix.txt",
+    LIBS "LIBSU/libsu-uNITFMT.TEXT.unix.txt",
+    LIBS "LIBSU/libsu-UNITCS.TEXT.unix.txt",
+    LIBS "LIBSU/libsu-unitff.text.unix.txt",
+    LIBS "LIBSU/libsu-UNITFIGATOM.TEXT.unix.txt",
+    LIBS "LIBSU/libsu-uNITFILE.TEXT.unix.txt",
+    LIBS "LIBSU/libsu-scrap.text.unix.txt",
+    LIBS "LIBDB/libdb-DBENV.TEXT.unix.txt",
+    LIBS "LIBFE/LIBFE-FEDEC.TEXT.unix.txt",
+    LIBS "LIBFE/libfe-fldut.text.unix.txt",
+    LIBS "LIBFE/libfe-fld.main.text.unix.txt",
+    LIBS "LIBFC/libfc-FILERCOMM.TEXT.unix.txt",
+    LIBS "LIBIN/libin-INTRLIB.TEXT.unix.txt",
+    LIBS "LIBIN/libin-INTRASM.TEXT.unix.txt",
+    /* Not compiled yet: LIBUT/UUNIVTEXT (unit UUNIVERS) and LIBUT/UTEXTASM,
+     * the last two files of Apple's link. UUNIVTEXT is Clascal beyond what
+     * the compiler has (subclasses, DEFAULT methods, creation blocks); its
+     * code is segment UT and part of OPENSEG1, which stay Apple's. */
+    NULL
+};
+
+static const char *const SYS1LIB_INTERFACE_ONLY[] = {
+    LIBS "LIBOS/libos-syscall.text.unix.txt",
+    LIBS "LIBOS/libos-psyscall.text.unix.txt",
+    NULL
+};
+
+static const char *const SYS1LIB_ASM_SEGMENTS[] = {
+    "UNIT68K", "SMwork", "FM68K", "FMwork", "HWINTL", "Drivers",
+    "LCURSOR", "Graf", "UTIL", "Graf", "FIXMATH", "Graf", "GRAFASM", "Graf",
+    "libqd-text", "Graf", "DRAWTEXT", "Graf", "LINES", "Graf", "DRAWLINE", "Graf",
+    "PUTLINE", "Graf", "RECTS", "Graf", "BITBLT", "Graf", "RGNBLT", "Graf",
+    "RRECTS", "Graf", "OVALS", "Graf", "PUTOVAL", "Graf", "ARCS", "Graf",
+    "DRAWARC", "Graf", "ANGLES", "Graf", "POLYGONS", "Graf",
+    "REGIONS", "Graf", "SEEKRGN", "Graf", "RGNOP", "Graf",
+    "SORTPOINTS", "Graf", "PACKRGN", "Graf", "PUTRGN", "Graf",
+    "PICTURES", "Graf", "STRETCH", "Graf", "BITMAPS", "Graf",
+    "ASM", "WMwork", "ALERTPROCS", "alert", "INTRASM", "INcold",
+    NULL
+};
+
+static const char *const SYS1LIB_SEGMENT_MAP[] = {
+    "SegPxScr", "NEVER", "SegPxHz", "NEVER", "AMcold", "NEVER", "WMJrnl", "NEVER",
+    "pminitse", "SYSINIT", "SegInit", "SYSINIT", "FMinit", "SYSINIT",
+    "WMinit", "SYSINIT", "FEinit", "SYSINIT", "SUinit", "SYSINIT",
+    "PrBtnIni", "SYSINIT", "FCInit", "SYSINIT",
+    "AMwork", "WORKSET", "SegScrap", "WORKSET", "SMwork", "WORKSET",
+    "FMwork", "WORKSET", "WMwork", "WORKSET", "SBwork", "WORKSET",
+    "SUwork", "WORKSET",
+    "SMgraf", "GRAFSEG", "Graf", "GRAFSEG", "Drivers", "GRAFSEG",
+    "SMopen1", "OPENSEG1", "FMopen", "OPENSEG1", "WMopen1", "OPENSEG1",
+    "SBopen1", "OPENSEG1", "AMopen1", "OPENSEG1", "SUopen1", "OPENSEG1",
+    "FEopen1", "OPENSEG1", "PMopen1", "OPENSEG1", "FmgrUtil", "OPENSEG1",
+    "SBopen2", "OPENSEG2", "WMopen2", "OPENSEG2", "FCopen2", "OPENSEG2",
+    "PrRec68K", "OPENSEG2", "WMclose", "OPENSEG2", "SMclose", "OPENSEG2",
+    "SMlwwrk", "LWWORK", "FMlwwrk", "LWWORK", "SUlwwrk", "LWWORK",
+    "SMothrwk", "OTHRWORK", "WMothrwk", "OTHRWORK", "SBothrwk", "OTHRWORK",
+    "FEothrwk", "OTHRWORK", "SUothrwk", "OTHRWORK", "AMothrwk", "OTHRWORK",
+    "WMmovrs", "MOVERS", "SBmovrs", "MOVERS",
+    "WMact", "ACTIVATE", "SBact", "ACTIVATE", "FEact", "ACTIVATE",
+    "FCact", "ACTIVATE", "INact", "ACTIVATE",
+    "WMalert", "ALRTDIAL", "SMalert", "ALRTDIAL", "SBalert", "ALRTDIAL",
+    "SBscrol", "SCROLL", "WMscrol", "SCROLL",
+    "SUfig", "SUcold", "FCwork", "WMcold", "FMwarm", "WMcold",
+    "WMwarm", "WMcold",
+    "SMlwop1", "OPEN1LW", "SUlwop1", "OPEN1LW",
+    /* Not in the 3.1 script; from where the 3.0 linkmap has the routines. */
+    "INTRCold", "INcold",
+    NULL
+};
+
+static const target_seg_t SYS1LIB_SEGMENTS[] = {
+    {"NEVER", 23}, {"SYSINIT", 65}, {"WORKSET", 68}, {"GRAFSEG", 69},
+    {"OPENSEG1", 21}, {"OPENSEG2", 73}, {"LWWORK", 18}, {"OTHRWORK", 19},
+    {"MOVERS", 75}, {"ACTIVATE", 20}, {"ALRTDIAL", 78}, {"SUcold", 34},
+    {"WMcold", 31}, {"SCROLL", 38}, {"OPEN1LW", 79}, {"UT", 51},
+    {"PMMSeg", 67}, {"alert", 30}, {"SMcold", 32}, {"FEcold", 71},
+    {"SBcold", 72}, {"INcold", 22}, {"FEcutCop", 70},
+    {NULL, 0}
+};
+
+static const target_unit_t SYS1LIB_UNITS[] = {
+    {"INTERNAT", 19, 1}, {"FILERCOM", 75, 2},
+    {"FIELDEDI", 71, 1}, {"FLDUT", 14, 1}, {"FEDEC", 8, 1},
+    {"DBENV", 63, 1}, {"SCRAP", 73, 2}, {"UNITFILE", 25, 2},
+    {"UNITFIGA", 45, 2}, {"UNITFF", 23, 2}, {"UNITCS", 24, 2},
+    {"UNITFMT", 26, 2}, {"ALERTMGR", 21, 1}, {"WMLCRS", 16, 1},
+    {"WMLSB", 18, 1}, {"WMLGROW", 17, 1}, {"WMLSTD", 15, 1},
+    {"PRSTDINF", 77, 2}, {"MENUS", 13, 2}, {"FOLDERS", 12, 2},
+    {"WINDOWS", 11, 2}, {"EVENTS", 10, 2}, {"GRAFUTIL", 3, 1},
+    {"FMGRUTIL", 42, 1}, {"QUICKDRA", 6, 1}, {"STORAGE", 5, 1},
+    {"FONTMGR", 9, 2}, {"UNITHZ", 4, 2}, {"UNITSTD", 2, 1}, {"PMM", 43, 2},
+    {"PMDECL", 44, 1}, {"HWINT", 7, 1}, {"SYS1LOCK", 46, 1},
+    {NULL, 0, 0}
+};
+
+/* QuickDraw's Move is assembled as MQVE ("assembler restrictions": MOVE is
+ * an instruction) and Apple's build patched the object file with
+ * libqd/fixmove (BUILD-MAKE-ASYS1LIB). */
+static const char *const SYS1LIB_ASM_RENAMES[] = { "MQVE", "MOVE", NULL };
+
+static const char *const SYS1LIB_LIBRARIES[] = { "IOSPASLIB", NULL };
+
+/* Segments that are still Apple's (docs/SUBSTITUTION.md): OTHRWORK does
+ * not fit a segment with our code size (36,520 bytes; the limit is 32,759);
+ * UT and part of OPENSEG1 are UUNIVTEXT's code. */
+static const char *const SYS1LIB_APPLE_SEGMENTS[] = { "OPENSEG1", "OTHRWORK", "UT", NULL };
+
+static const compile_target_t TARGET_SYS1LIB = {
+    .name = "SYS1LIB",
+    .out_path = "Sys1Lib.Obj",
+    .modules = NO_MODULES,
+    .search_dirs = OS_SOURCE_DIRS,
+    .source_files = SYS1LIB_SOURCES,
+    .interface_only = SYS1LIB_INTERFACE_ONLY,
+    .asm_segments = SYS1LIB_ASM_SEGMENTS,
+    .lib_segments = SYS1LIB_SEGMENTS,
+    .lib_file_number = 4,
+    .lib_units = SYS1LIB_UNITS,
+    .segment_map = SYS1LIB_SEGMENT_MAP,
+    .link_libraries = SYS1LIB_LIBRARIES,
+    .asm_renames = SYS1LIB_ASM_RENAMES,
+    .apple_segments = SYS1LIB_APPLE_SEGMENTS,
+    .apple_linkmap = "LISA_OS/Linkmaps and Misc. 3.0/linkmap-sys1lib.TEXT.unix.txt",
+};
+
 /* ---- system.shell: the Environments window (APPS/APEW) ----
  *
  * One program, linked against SYS1LIB and IOSPASLIB (OS exec files:
  * build-linkshell, ALEX-LINK-OSPROGS). The units it USES are compiled for
  * their interfaces; their code is in the libraries. Apple's file has the
  * blank segment and 'graf'. */
-#define LIBS "LISA_OS/LIBS/"
 static const char *const SHELL_UNITS[] = {
     LIBS "LIBOS/libos-syscall.text.unix.txt",
     LIBS "LIBOS/libos-psyscall.text.unix.txt",
@@ -415,7 +611,7 @@ static const char *const SHELL_SOURCES[] = {
 
 static const char *const SHELL_SEGMENTS[] = { "", "graf", NULL };
 
-/* SYS1LIB is not built yet: Apple's, through its entry table. */
+/* SYS1LIB through Apple's entry table: ours is built later and keeps every address. */
 static const char *const SHELL_LIBRARIES[] = { "SYS1LIB", "IOSPASLIB", NULL };
 
 static const compile_target_t TARGET_SHELL = {
@@ -429,8 +625,10 @@ static const compile_target_t TARGET_SHELL = {
     .link_libraries = SHELL_LIBRARIES,
 };
 
-/* Registry, in build order: a library comes before the programs linked
- * against it. docs/SUBSTITUTION.md lists what is still to come. */
+/* Registry, in build order: a library that is wholly ours comes before
+ * the programs linked against it; SYS1LIB, partly ours, comes last (its
+ * users link against Apple's entry table). docs/SUBSTITUTION.md lists
+ * what is still to come. */
 static const compile_target_t *const ALL_TARGETS[] = {
     &TARGET_CD_PROFILE,
     &TARGET_CD_CONSOLE,
@@ -449,6 +647,7 @@ static const compile_target_t *const ALL_TARGETS[] = {
     &TARGET_IOSPASLIB,
     &TARGET_LLD,
     &TARGET_SHELL,
+    &TARGET_SYS1LIB,
     NULL
 };
 

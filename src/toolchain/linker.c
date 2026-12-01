@@ -1022,6 +1022,38 @@ static bool lib_add_entry(linker_t *lk, int *capacity, int seg, uint32_t target,
     return true;
 }
 
+/* The address in Apple's file of the routine at `target` of external
+ * segment t->seg_idx: its slot if it is an entry there, else the routine
+ * itself, which must be the start of a routine Apple's linkmap names once. */
+static bool lib_external_address(linker_t *lk, const link_piece_t *t, uint32_t target, const char *symbol,
+                                 const link_module_t *from, uint32_t off, uint32_t *address) {
+    const char *seg = lk->out_segs[t->seg_idx].name;
+    link_lib_entry_t *e = lib_find_entry(lk, t->seg_idx, target);
+    char name[9];
+    if (e) {
+        memcpy(name, e->user_name, 9);
+    } else {
+        size_t n = 0;
+        for (; symbol[n] && n < 8; n++) name[n] = (char)toupper((unsigned char)symbol[n]);
+        name[n] = '\0';
+    }
+    const link_extern_t *found = NULL;
+    int matches = 0;
+    for (int i = 0; i < lk->num_externals; i++) {
+        const link_extern_t *x = &lk->externals[i];
+        if (x->entry != (e != NULL) || strcmp(x->seg, seg) != 0 || strcmp(x->name, name) != 0) continue;
+        if (found && found->address != x->address) matches++;
+        if (!found) { found = x; matches = 1; }
+    }
+    if (matches != 1) {
+        link_error(lk, "%s+$%X: '%s' is in segment '%s', which is still Apple's, and Apple's link map has %d "
+                   "routines of that name there", from->name, off, symbol, seg, matches);
+        return false;
+    }
+    *address = found->address;
+    return true;
+}
+
 static bool linker_link_intrinsic(linker_t *lk) {
     if (!lk->lib_segments) {
         link_error(lk, "intrinsic library link without a segment list");
@@ -1099,6 +1131,9 @@ static bool linker_link_intrinsic(linker_t *lk) {
         if (lk->num_out_segs >= LINK_MAX_SEGMENTS) { link_error(lk, "too many segments"); return false; }
         snprintf(lk->out_segs[lk->num_out_segs].name, sizeof(lk->out_segs[0].name), "%s", g->name);
         lk->out_seg_number[lk->num_out_segs] = g->number;
+        lk->out_seg_external[lk->num_out_segs] = false;
+        for (const char *const *x = lk->external_segments; x && *x; x++)
+            if (strcmp(*x, g->name) == 0) lk->out_seg_external[lk->num_out_segs] = true;
         lk->num_out_segs++;
     }
     for (int m = 0; m < lk->num_modules; m++) {
@@ -1133,6 +1168,7 @@ static bool linker_link_intrinsic(linker_t *lk) {
     qsort(lk->lib_entries, (size_t)lk->num_lib_entries, sizeof(lk->lib_entries[0]), lib_entry_order);
 
     /* Layout: each segment is its jump table, then its pieces. */
+    bool too_big = false;
     for (int s = 0; s < lk->num_out_segs; s++) {
         uint32_t size = 0;
         for (int i = 0; i < lk->num_lib_entries; i++) {
@@ -1152,20 +1188,22 @@ static bool linker_link_intrinsic(linker_t *lk) {
         /* The loader keeps a segment's size, header included, in a signed
          * 16-bit integer (LOAD: SegDirEntry.sSegSize); no segment of Apple's
          * libraries exceeds it. */
-        if (size + 8 > 32767) {
+        if (size + 8 > 32767 && !lk->out_seg_external[s]) {
             link_error(lk, "segment '%s' is %u bytes; a shared segment holds at most 32759", lk->out_segs[s].name, size);
-            return false;
+            too_big = true;                     /* go on: the map explains what is too big */
         }
         lk->out_segs[s].size = size;
         lk->out_segs[s].code = calloc(1, size ? size : 1);
         if (!lk->out_segs[s].code) { link_error(lk, "out of memory"); return false; }
     }
+    int size_errors = lk->num_errors;
     for (int i = 0; i < lk->num_lib_entries; i++) {
         link_lib_entry_t *e = &lk->lib_entries[i];
         link_symbol_t *sym = &lk->symbols[e->target];
         link_piece_t *p = piece_at(lk->modules[sym->module_idx], (uint32_t)sym->value);
         e->target = p->addr + ((uint32_t)sym->value - p->start);
         int32_t disp = (int32_t)e->target - (int32_t)(e->slot + 2);
+        if (lk->out_seg_external[e->seg]) continue;       /* not written */
         if (disp > 32767) {
             link_error(lk, "entry '%.8s' is %d bytes from its jump-table slot", e->link_name, disp);
             continue;
@@ -1174,7 +1212,8 @@ static bool linker_link_intrinsic(linker_t *lk) {
         slot[0] = 0x4E; slot[1] = 0xFA;
         slot[2] = (uint8_t)(disp >> 8); slot[3] = (uint8_t)disp;
     }
-    if (lk->num_errors > 0) return false;
+    if (!too_big && lk->num_errors > size_errors) return false;
+    size_errors = lk->num_errors;
 
     int out_of_range = 0;
     for (int m = 0; m < lk->num_modules; m++) {
@@ -1188,11 +1227,25 @@ static bool linker_link_intrinsic(linker_t *lk) {
                            mod->name, off, mod->relocs[r].symbol);
                 continue;
             }
+            if (lk->out_seg_external[p->seg_idx]) continue;   /* not written */
             link_module_t *dm;
             uint32_t doff;
             link_piece_t *t = seg_reloc_target(lk, mod, r, &dm, &doff);
-            if (!t) continue;
+            if (!t) {
+                /* An entry of another library (the Pascal runtime). */
+                const link_import_t *imp = find_import(lk, mod->relocs[r].symbol);
+                if (imp && patch_intrinsic_word(lk, mod, off, imp->address, mod->relocs[r].symbol))
+                    lk->imports_used++;
+                continue;
+            }
             uint32_t target = t->addr + (doff - t->start);
+            if (lk->out_seg_external[t->seg_idx]) {
+                /* Apple's code is still in that segment: its address there. */
+                uint32_t address;
+                if (lib_external_address(lk, t, target, mod->relocs[r].symbol, mod, off, &address))
+                    (void)patch_intrinsic_word(lk, mod, off, address, mod->relocs[r].symbol);
+                continue;
+            }
             if (t->seg_idx == p->seg_idx) {
                 int32_t disp = (int32_t)target - (int32_t)(p->addr + (off - p->start));
                 if (disp < -32768 || disp > 32767) {
@@ -1218,7 +1271,7 @@ static bool linker_link_intrinsic(linker_t *lk) {
     }
     if (out_of_range > 0)
         link_error(lk, "%d references are out of 16-bit PC-relative range within their segment", out_of_range);
-    if (lk->num_errors > 0) return false;
+    if (lk->num_errors > size_errors) return false;
 
     uint32_t live_bytes = 0, dead_bytes = 0;
     for (int m = 0; m < lk->num_modules; m++) {
@@ -1251,7 +1304,40 @@ static bool linker_link_intrinsic(linker_t *lk) {
     }
     fprintf(stderr, "=== END LIBRARY SEGMENT MAP (%u bytes linked, %u bytes unreferenced) ===\n",
             live_bytes, dead_bytes);
-    return true;
+    return !too_big;
+}
+
+bool linker_write_relink_table(linker_t *lk, const char *filename) {
+    FILE *f = fopen(filename, "w");
+    if (!f) { link_error(lk, "cannot create '%s'", filename); return false; }
+    for (int i = 0; i < lk->num_externals; i++) {
+        const link_extern_t *x = &lk->externals[i];
+        if (x->entry) continue;
+        int seg = -1;
+        for (int s = 0; s < lk->num_out_segs; s++)
+            if (strcmp(lk->out_segs[s].name, x->seg) == 0) seg = s;
+        if (seg < 0 || lk->out_seg_external[seg]) continue;
+        /* One routine of that name in Apple's map of the segment, and one in ours. */
+        int apple_count = 0, our_count = 0;
+        uint32_t ours = 0;
+        for (int k = 0; k < lk->num_externals; k++)
+            if (!lk->externals[k].entry && strcmp(lk->externals[k].seg, x->seg) == 0 &&
+                strcmp(lk->externals[k].name, x->name) == 0)
+                apple_count++;
+        for (int k = 0; k < lk->num_symbols; k++) {
+            const link_symbol_t *sym = &lk->symbols[k];
+            if (sym->type != LSYM_ENTRY || !sym->resolved || sym->is_const || sym->segment_idx != seg) continue;
+            char name[9];
+            size_t n = 0;
+            for (; sym->name[n] && n < 8; n++) name[n] = (char)toupper((unsigned char)sym->name[n]);
+            name[n] = '\0';
+            if (strcmp(name, x->name) != 0) continue;
+            our_count++;
+            ours = linker_shared_seg_address(lk->out_seg_number[seg], (uint32_t)sym->value);
+        }
+        if (apple_count == 1 && our_count == 1) fprintf(f, "%06X %06X %s\n", x->address, ours, x->name);
+    }
+    return fclose(f) == 0;
 }
 
 bool linker_write_segment_map(linker_t *lk, const char *filename) {

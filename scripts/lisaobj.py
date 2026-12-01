@@ -19,7 +19,8 @@ named <file-name> (e.g. IOSPASLIB.OBJ) and writes the new directory to <out>.
 `entries` writes what a program needs to link against an intrinsic library,
 one item per line: `U <unit> <number> <type> <data size>` for each unit the
 library defines, `S <segment> <number>` for each of its segments and
-`E <name> <address>` (hex) for each entry point.
+`E <name> <address>` (hex) for each entry point (the address of its jump-table slot) and
+`R <name> <address>` for the routine that slot jumps to.
 
 An object file is a sequence of blocks. Each starts with a big-endian long:
 the top byte is the block type, the low 24 bits the block size including that
@@ -1074,6 +1075,160 @@ def install_library(directory: bytes, library: bytes, file_name: str) -> bytes:
     return ObjFile(blocks, dir_obj.trailer).emit()
 
 
+def _segment_groups(obj: ObjFile) -> dict:
+    """Segment name -> (index of its CodeBlock in obj.blocks, {user name: address} of its entries)."""
+    groups, current, entries = {}, None, {}
+    for i, block in enumerate(obj.blocks):
+        if isinstance(block, ModuleName):
+            current, entries = name_text(block.segment_name).rstrip(), {}
+        elif isinstance(block, EntryPoint):
+            entries[block.user_name] = block.loc
+        elif isinstance(block, CodeBlock):
+            if current is None:
+                raise LisaObjError("a CodeBlock has no ModuleName block before it")
+            if current in groups:
+                raise LisaObjError(f"segment '{current}' has two CodeBlocks")
+            if i + 1 >= len(obj.blocks) or not isinstance(obj.blocks[i + 1], EndBlock):
+                raise LisaObjError(f"segment '{current}': no EndBlock after its code")
+            groups[current] = (i, entries)
+    return groups
+
+
+INTRINSIC_CALLS = (0xA0, 0xA4, 0xAC)    # IUJSR, IUJMP, IUPEA; $A8-$AF load the address into An
+
+
+def calls_past_jump_table(code: bytes, slots: int, base: int, size: int, table_bytes: int) -> list:
+    """(offset in `code`, address) of each intrinsic call word that names an address in
+    [base+8, base+8+size) other than a jump-table slot (the first `table_bytes` bytes of the
+    target segment). `slots` is the length of this code's own jump table, which is skipped."""
+    found = []
+    for at in range(slots, len(code) - 3, 2):
+        word = int.from_bytes(code[at:at + 4], "big")
+        top = word >> 24
+        if top in INTRINSIC_CALLS:
+            target = word & 0xFFFFFF
+        elif 0xA8 <= top <= 0xAF:
+            target = (word & 0x7FFFFF) << 1
+        else:
+            continue
+        offset = target - base - CODE_HEADER
+        if 0 <= offset < size and not (offset < table_bytes and offset % 4 == 0):
+            found.append((at, target))
+    return found
+
+
+def _retarget(code: bytearray, at: int, address: int) -> None:
+    """Point the intrinsic call word at code[at] to `address`, keeping its kind."""
+    word = int.from_bytes(code[at:at + 4], "big")
+    if word >> 24 in INTRINSIC_CALLS:
+        word = (word & 0xFF000000) | address
+    else:
+        if address & 1:
+            raise LisaObjError(f"the load-address word at +${at:X} cannot name the odd address ${address:X}")
+        word = (word & 0xFF800000) | (address >> 1)
+    code[at:at + 4] = word.to_bytes(4, "big")
+
+
+def parse_relink_table(text: str) -> dict:
+    """Apple's address -> ours, from the toolchain's table of the routines it moved: lines
+    `<Apple's address> <our address> <name>` in hex, for routines that are not entries."""
+    moved = {}
+    for number, line in enumerate(text.splitlines(), 1):
+        parts = line.split()
+        if not parts:
+            continue
+        try:
+            old, new = int(parts[0], 16), int(parts[1], 16)
+        except (ValueError, IndexError):
+            raise LisaObjError(f"relink table line {number}: not `<address> <address> <name>`: {line!r}") from None
+        if moved.get(old, new) != new:
+            raise LisaObjError(f"relink table line {number}: ${old:X} is given two new addresses")
+        moved[old] = new
+    return moved
+
+
+def merge_library(apple: bytes, ours: bytes, moved: dict = None) -> tuple:
+    """Apple's intrinsic library with the code of every segment `ours` has put in its place.
+
+    Returns (the new file, the names of the segments replaced, the number of calls relinked).
+    The result is Apple's file in every other respect (unit blocks, entry lists, the segments
+    not in `ours`), so it is only valid if our segments are interchangeable with Apple's:
+      - each has exactly Apple's entry points, at Apple's addresses;
+      - each unit of ours has the data size of Apple's unit (the same variables at the same
+        offsets, as far as a size can show), since both sides' code uses them;
+      - where a segment that stays Apple's calls into a replaced one past its jump table (at
+        the address of a routine inside Apple's code), the call is relinked: `moved` maps
+        Apple's address of each such routine to ours. A call to an address not in `moved`
+        cannot be relinked.
+    Anything else raises LisaObjError.
+    """
+    moved = {} if moved is None else moved
+    apple_obj, our_obj = parse(apple), parse(ours)
+    apple_groups, our_groups = _segment_groups(apple_obj), _segment_groups(our_obj)
+    for name in our_groups:
+        if name not in apple_groups:
+            raise LisaObjError(f"segment '{name}' is not in Apple's library")
+    apple_units = _unique("unit", [(b.unit_name, b) for b in apple_obj.of_type(UnitBlock)])
+    for unit in our_obj.of_type(UnitBlock):
+        theirs = apple_units.get(unit.unit_name)
+        if theirs is None:
+            raise LisaObjError(f"unit '{name_text(unit.unit_name)}' is not in Apple's library")
+        if (theirs.global_size, theirs.unit_type) != (unit.global_size, unit.unit_type):
+            raise LisaObjError(f"unit '{name_text(unit.unit_name)}': {unit.global_size} bytes of data, type "
+                               f"{unit.unit_type}; Apple's has {theirs.global_size}, type {theirs.unit_type}")
+
+    blocks = list(apple_obj.blocks)
+    for name, (ours_at, our_entries) in our_groups.items():
+        apple_at, apple_entries = apple_groups[name]
+        if our_entries != apple_entries:
+            differ = sorted(name_text(n).rstrip() for n in set(our_entries) | set(apple_entries)
+                            if our_entries.get(n) != apple_entries.get(n))
+            raise LisaObjError(f"segment '{name}': {len(differ)} entry points differ from Apple's "
+                               f"(missing, extra or at another address): {' '.join(differ[:8])}")
+        code = our_obj.blocks[ours_at]
+        if code.addr != blocks[apple_at].addr:
+            raise LisaObjError(f"segment '{name}' is at ${code.addr:X}, Apple's at ${blocks[apple_at].addr:X}")
+        blocks[apple_at] = code
+        blocks[apple_at + 1] = EndBlock(len(code.code))
+
+    relinked = 0
+    for name, (apple_at, entries) in apple_groups.items():
+        if name in our_groups:
+            continue
+        kept = bytearray(apple_obj.blocks[apple_at].code)
+        for target_name in our_groups:
+            target_at, target_entries = apple_groups[target_name]
+            target = apple_obj.blocks[target_at]
+            for at, address in calls_past_jump_table(bytes(kept), 4 * len(entries), target.addr,
+                                                     len(target.code), 4 * len(target_entries)):
+                if address not in moved:
+                    raise LisaObjError(f"Apple's segment '{name}' calls into segment '{target_name}' at "
+                                       f"${address:X}, not through its jump table, and that routine is not "
+                                       f"in the relink table: the two cannot be separated")
+                _retarget(kept, at, moved[address])
+                relinked += 1
+        if bytes(kept) != apple_obj.blocks[apple_at].code:
+            blocks[apple_at] = CodeBlock(apple_obj.blocks[apple_at].addr, bytes(kept))
+
+    merged = ObjFile(blocks)
+    offsets = merged.offsets()
+    locations = {name: offsets[at] for name, (at, _) in apple_groups.items()}
+    seg_loc = apple_obj.only(SegLocation)
+    new_entries = []
+    for e in seg_loc.entries:
+        name = name_text(e.seg_name).rstrip()
+        if name not in locations:
+            raise LisaObjError(f"segment '{name}' is in Apple's SegLocation table but has no code")
+        if name in our_groups:
+            size = len(blocks[apple_groups[name][0]].code) + CODE_HEADER
+            e = e._replace(file_location=locations[name], size_packed=0, size_unpacked=size)
+        else:
+            e = e._replace(file_location=locations[name])
+        new_entries.append(e)
+    blocks = [replace(b, entries=new_entries) if b is seg_loc else b for b in blocks]
+    return ObjFile(blocks).emit(), sorted(our_groups), relinked
+
+
 # Rank of each character in a library segment's jump table, from 2,127 adjacent
 # pairs in Apple's libraries: ASCII order, except '%' sorts after digits,
 # letters and '_', and a space after all of those. No pair compares ' ' with
@@ -1170,6 +1325,14 @@ def link_table(obj: ObjFile) -> str:
         if seen.setdefault(name, entry.loc) != entry.loc:
             raise LisaObjError(f"entry {name} has two addresses")
         lines.append(f"E {name} {entry.loc:06X}")
+    # Where each entry's routine is: its jump-table slot is `JMP d16(PC)`.
+    blocks = [b for b in obj.of_type(CodeBlock)]
+    for entry in entries:
+        for code in blocks:
+            at = entry.loc - code.addr - CODE_HEADER
+            if 0 <= at and at + 4 <= len(code.code) and code.code[at:at + 2] == b"\x4e\xfa":
+                target = entry.loc + 2 + int.from_bytes(code.code[at + 2:at + 4], "big", signed=True)
+                lines.append(f"R {name_text(entry.user_name).rstrip()} {target:06X}")
     return "\n".join(lines) + "\n"
 
 

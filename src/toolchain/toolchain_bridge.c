@@ -68,6 +68,13 @@ static bool file_starts_like_assembly(const char *path) {
         if (*p == '.' && strchr("IiPpDdTtMmSsEeRrFfBb", p[1])) {
             is_asm = true; break;
         }
+        /* `DEBUGF .EQU 1` (INTRASM): a label followed by a directive. */
+        const char *q = p;
+        while (isalnum((unsigned char)*q) || *q == '_' || *q == '%') q++;
+        if (q > p && (*q == ' ' || *q == '\t')) {
+            while (*q == ' ' || *q == '\t') q++;
+            if (*q == '.' && isalpha((unsigned char)q[1])) { is_asm = true; break; }
+        }
         /* PAGE directive (common asm formatting) */
         if (strncasecmp(p, "PAGE", 4) == 0 && (p[4]=='\0'||p[4]==' '||p[4]=='\n'||p[4]=='\r'))
             continue;
@@ -243,7 +250,7 @@ static bool record_unit_symbols(const char *unit, const lexer_t *lex) {
 }
 
 /* Apple ABI: bytes of code per segment name across a target's modules. */
-#define MAX_SEG_TOTALS 64
+#define MAX_SEG_TOTALS 256
 static struct { char seg[16]; uint32_t bytes; } seg_totals[MAX_SEG_TOTALS];
 static int num_seg_totals = 0;
 
@@ -439,8 +446,10 @@ static int load_apple_library(const char *name) {
             snprintf(lib->entries[lib->num_entries].name, 9, "%s", item);
             lib->entries[lib->num_entries].address = a;
             lib->num_entries++;
+        } else if (line[0] == 'R' && line[1] == ' ') {
+            /* where an entry's routine is: used only to locate Apple's segments */
         } else {
-            fprintf(stderr, "ERROR: %s:%d: not a U, S or E line\n", path, line_no);
+            fprintf(stderr, "ERROR: %s:%d: not a U, S, E or R line\n", path, line_no);
             ok = false;
         }
     }
@@ -472,6 +481,170 @@ static bool gather_imports(const compile_target_t *target, link_import_t **out, 
     return true;
 }
 
+/* Addresses, in Apple's file, of the routines of the library segments
+ * `target` leaves as Apple's: entries from `<dir>/<target>.entries`, the
+ * other routines from Apple's link map of the library.
+ *
+ * The map need not be of exactly the build on the disk (LOS 3.0's
+ * Sys1Lib has every entry where the map says, but its GRAFSEG is 16 bytes
+ * shorter from some point on and its `alert` drifts by a few bytes). So
+ * every jump-table address the map gives is compared with the entry table,
+ * and a routine that is not an entry is located only between entries that
+ * agree: its map address plus the difference (file minus map) of the
+ * nearest entry routine before it and after it, which must be the same.
+ * Returns a malloc'd array, NULL after printing why. */
+typedef struct { char seg[9]; char name[9]; uint32_t at; int entry; long delta; bool anchor; } map_module_t;
+
+static int map_module_order(const void *a, const void *b) {
+    const map_module_t *x = a, *y = b;
+    int c = strcmp(x->seg, y->seg);
+    if (c) return c;
+    return x->at < y->at ? -1 : x->at > y->at;
+}
+
+static link_extern_t *load_apple_segment_addresses(const compile_target_t *target, const char *source_dir,
+                                                   int *count) {
+    *count = 0;
+    char path[600];
+    if (!g_apple_libraries_dir || !g_apple_libraries_dir[0]) {
+        fprintf(stderr, "ERROR: target %s keeps some of Apple's segments and needs Apple's %s.entries; "
+                "`make disk` provides it\n", target->name, target->name);
+        return NULL;
+    }
+    snprintf(path, sizeof(path), "%s/%s.entries", g_apple_libraries_dir, target->name);
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        fprintf(stderr, "ERROR: target %s keeps some of Apple's segments and needs %s; `make disk` provides it\n",
+                target->name, path);
+        return NULL;
+    }
+    int cap = 4096, n = 0;
+    link_extern_t *out = calloc((size_t)cap, sizeof(*out));
+    uint32_t *routine = calloc((size_t)cap, sizeof(*routine));   /* behind entry i's slot, 0 = unknown */
+    struct { char name[9]; unsigned number; } segs[LINK_MAX_SEGMENTS];
+    int nsegs = 0;
+    char line[256];
+    bool ok = out != NULL && routine != NULL;
+    while (ok && fgets(line, sizeof(line), f)) {
+        char item[16];
+        unsigned a = 0;
+        if (line[0] == 'S' && sscanf(line, "S %8s %u", item, &a) == 2 && nsegs < LINK_MAX_SEGMENTS) {
+            snprintf(segs[nsegs].name, 9, "%s", item);
+            segs[nsegs++].number = a;
+        } else if (line[0] == 'E' && sscanf(line, "E %8s %x", item, &a) == 2 && n < cap) {
+            snprintf(out[n].name, 9, "%s", item);
+            out[n].address = a;
+            out[n].entry = true;
+            n++;
+        } else if (line[0] == 'R' && sscanf(line, "R %8s %x", item, &a) == 2) {
+            for (int i = 0; i < n; i++)
+                if (strcmp(out[i].name, item) == 0) routine[i] = a;
+        }
+    }
+    fclose(f);
+    int num_entries = n;
+    for (int i = 0; ok && i < num_entries; i++) {
+        for (int k = 0; k < nsegs; k++)
+            if (segs[k].number == out[i].address >> 17) snprintf(out[i].seg, 9, "%s", segs[k].name);
+        if (!out[i].seg[0]) { fprintf(stderr, "ERROR: %s: entry %s is in no segment\n", path, out[i].name); ok = false; }
+    }
+    snprintf(path, sizeof(path), "%s/%s", source_dir, target->apple_linkmap ? target->apple_linkmap : "");
+    f = ok && target->apple_linkmap ? fopen(path, "r") : NULL;
+    if (ok && !f) { fprintf(stderr, "ERROR: target %s: cannot read Apple's link map %s\n", target->name, path); ok = false; }
+    int checked = 0, mcap = 4096, nm = 0;
+    map_module_t *mods = calloc((size_t)mcap, sizeof(*mods));
+    if (!mods) ok = false;
+    while (ok && fgets(line, sizeof(line), f)) {
+        char seg[16], name[16], user[16];
+        unsigned a = 0, jt = 0;
+        if (sscanf(line, "%8[^ :] : %8s at %8x", seg, name, &a) == 3 && strstr(line, " at ")) {
+            if (nm >= mcap) {
+                mcap *= 2;
+                map_module_t *grown = realloc(mods, (size_t)mcap * sizeof(*mods));
+                if (!grown) { ok = false; break; }
+                mods = grown;
+            }
+            memset(&mods[nm], 0, sizeof(mods[nm]));
+            snprintf(mods[nm].seg, 9, "%s", seg);
+            snprintf(mods[nm].name, 9, "%s", name);
+            mods[nm].at = a;
+            mods[nm].entry = -1;
+            nm++;
+        } else if (sscanf(line, "%8s - %8s @ %8[^ :] : %x JT: %x", name, user, seg, &a, &jt) == 5) {
+            bool same = false;
+            for (int i = 0; i < num_entries; i++)
+                if (strcmp(out[i].name, user) == 0 && out[i].address == jt) same = true;
+            if (!same) {
+                fprintf(stderr, "ERROR: %s: entry %s at $%X is not in Apple's file at that address: "
+                        "the link map is of another library\n", path, user, jt);
+                ok = false;
+            }
+            checked++;
+        }
+    }
+    if (f) fclose(f);
+    if (ok && checked != num_entries) {
+        fprintf(stderr, "ERROR: %s lists %d entries, Apple's file has %d\n", path, checked, num_entries);
+        ok = false;
+    }
+    int located = 0, unlocated = 0;
+    if (ok) {
+        qsort(mods, (size_t)nm, sizeof(*mods), map_module_order);
+        /* Anchors: entry routines whose name the map has once in the segment. */
+        for (int i = 0; i < nm; i++) {
+            int same_name = 0;
+            for (int k = 0; k < nm; k++)
+                if (strcmp(mods[k].seg, mods[i].seg) == 0 && strcmp(mods[k].name, mods[i].name) == 0) same_name++;
+            unsigned number = 0;
+            for (int k = 0; k < nsegs; k++) if (strcmp(segs[k].name, mods[i].seg) == 0) number = segs[k].number;
+            if (!number) continue;
+            for (int e = 0; e < num_entries && same_name == 1; e++)
+                if (strcmp(out[e].name, mods[i].name) == 0 && strcmp(out[e].seg, mods[i].seg) == 0 && routine[e]) {
+                    mods[i].entry = e;
+                    mods[i].anchor = true;
+                    mods[i].delta = (long)routine[e] - (long)(number * 0x20000u + mods[i].at);
+                }
+        }
+        for (int i = 0; ok && i < nm; i++) {
+            if (mods[i].anchor) continue;
+            unsigned number = 0;
+            for (int k = 0; k < nsegs; k++) if (strcmp(segs[k].name, mods[i].seg) == 0) number = segs[k].number;
+            if (!number) continue;
+            int before = -1, after = -1;
+            for (int k = i - 1; k >= 0 && strcmp(mods[k].seg, mods[i].seg) == 0 && before < 0; k--)
+                if (mods[k].anchor) before = k;
+            for (int k = i + 1; k < nm && strcmp(mods[k].seg, mods[i].seg) == 0 && after < 0; k++)
+                if (mods[k].anchor) after = k;
+            if ((before < 0 && after < 0) ||
+                (before >= 0 && after >= 0 && mods[before].delta != mods[after].delta)) {
+                unlocated++;
+                continue;
+            }
+            if (n >= cap) {
+                cap *= 2;
+                link_extern_t *grown = realloc(out, (size_t)cap * sizeof(*out));
+                if (!grown) { ok = false; break; }
+                out = grown;
+            }
+            memset(&out[n], 0, sizeof(out[n]));
+            snprintf(out[n].seg, 9, "%s", mods[i].seg);
+            snprintf(out[n].name, 9, "%s", mods[i].name);
+            out[n].address = (uint32_t)((long)(number * 0x20000u + mods[i].at) +
+                                        mods[before >= 0 ? before : after].delta);
+            n++;
+            located++;
+        }
+    }
+    free(mods);
+    free(routine);
+    if (!ok) { free(out); return NULL; }
+    fprintf(stderr, "LIBRARY %s: %d entries of Apple's file; of the other routines in its link map %d are "
+            "located, %d are not (between entries that the map and the file place differently)\n",
+            target->name, num_entries, located, unlocated);
+    *count = n;
+    return out;
+}
+
 static bool string_in_list_nocase(const char *const *list, const char *s) {
     for (; list && *list; list++)
         if (strcasecmp(*list, s) == 0) return true;
@@ -498,7 +671,7 @@ static bool target_is_segmented(const compile_target_t *t) {
 }
 
 /* Intrinsic library targets: the units compiled so far, for the file writer. */
-#define MAX_LIB_UNITS 32
+#define MAX_LIB_UNITS 64
 static struct {
     char name[64];          /* as written in the source */
     char path[512];
@@ -832,6 +1005,7 @@ skip_type_export:;
             snprintf(g_lib_units[g_num_lib_units].path, sizeof(g_lib_units[0].path), "%s", path);
             g_lib_units[g_num_lib_units].data_size = (uint32_t)cg->apple_iu_data_size;
             g_num_lib_units++;
+            fprintf(stderr, "UNIT DATA %s %d\n", ast->name, cg->apple_iu_data_size);
         }
     }
     if ((cg->num_errors > 0 || !apple_ok)) ok = false;
@@ -964,6 +1138,11 @@ static bool assemble_file(const char *path, linker_t *lk, const char *source_roo
         /* Convert assembler symbols to codegen format for the linker.
          * Export .PROC, .FUNC, .DEF symbols AND .REF symbols.
          * .PROC/.FUNC are entry points even without a .DEF directive. */
+        /* Names the assembler could not take (the target's asm_renames). */
+        for (const char *const *r = g_target->asm_renames; r && r[0]; r += 2)
+            for (int i = 0; i < as->num_symbols; i++)
+                if (strcasecmp(as->symbols[i].name, r[0]) == 0)
+                    snprintf(as->symbols[i].name, sizeof(as->symbols[i].name), "%s", r[1]);
         int num_exported = 0;
         for (int i = 0; i < as->num_symbols; i++) {
             if (as->symbols[i].exported || as->symbols[i].external ||
@@ -1840,6 +2019,20 @@ build_result_t toolchain_build(const char *source_dir,
     /* target_seg_t and link_lib_seg_t are the same {name, number} pair. */
     lk->lib_segments = (const link_lib_seg_t *)target->lib_segments;
     lk->segment_map = target->segment_map;
+    link_extern_t *externals = NULL;
+    if (target->apple_segments && target->apple_segments[0]) {
+        externals = load_apple_segment_addresses(target, source_dir, &lk->num_externals);
+        if (!externals) {
+            snprintf(result.error_message, sizeof(result.error_message),
+                     "target %s: cannot locate the routines of Apple's segments", target->name);
+            linker_free(lk);
+            free(lk);
+            free(files);
+            return result;
+        }
+        lk->externals = externals;
+        lk->external_segments = target->apple_segments;
+    }
 
     /* Sort files: boot-entry module must be COMPILED LAST (so it sees
      * all other units' exported globals via the shared table) but
@@ -2029,13 +2222,37 @@ build_result_t toolchain_build(const char *source_dir,
     uint8_t *obj = NULL;
     bool sources_ok = pascal_fail == 0 && asm_ok == asm_count;
     if (target->lib_segments) {
+        if (!link_ok && sources_ok && lk->num_out_segs > 0) {
+            /* The map of a link that failed says which routines fill a segment that is too big. */
+            char map_path[512];
+            snprintf(map_path, sizeof(map_path), "%s/segments.map", target_dir);
+            (void)linker_write_segment_map(lk, map_path);
+        }
+        const char *dump = getenv("LISAEMU_DUMP_SEGMENTS");
+        for (int i = 0; dump && dump[0] == '1' && sources_ok && i < lk->num_out_segs; i++) {
+            char seg_path[512];
+            snprintf(seg_path, sizeof(seg_path), "%s/seg%02d.bin", target_dir, i + 1);
+            FILE *sf = lk->out_segs[i].code ? fopen(seg_path, "wb") : NULL;
+            if (!sf || fwrite(lk->out_segs[i].code, 1, lk->out_segs[i].size, sf) != lk->out_segs[i].size)
+                fprintf(stderr, "ERROR: cannot write %s\n", seg_path);
+            if (sf) fclose(sf);
+        }
         if (link_ok && sources_ok) {
             char map_path[512];
             snprintf(map_path, sizeof(map_path), "%s/segments.map", target_dir);
             if (!linker_write_segment_map(lk, map_path)) link_ok = false;
             for (int i = 0; i < lk->num_out_segs; i++) code_size += lk->out_segs[i].size;
             obj = build_library_file(target, lk, &obj_size);
-            if (obj && !remember_built_library(target, lk)) { free(obj); obj = NULL; }
+            if (obj && target->apple_segments && target->apple_segments[0]) {
+                char relink_path[600];
+                snprintf(relink_path, sizeof(relink_path), "%s/%s.relink", target_dir, target->out_path);
+                if (!linker_write_relink_table(lk, relink_path)) { free(obj); obj = NULL; }
+            }
+            /* A library that is only partly ours is used through Apple's
+             * entry table: the layout of its Apple segments here is not
+             * the one on the disk. */
+            bool partly = target->apple_segments && target->apple_segments[0];
+            if (obj && !partly && !remember_built_library(target, lk)) { free(obj); obj = NULL; }
         }
     } else if (target->segment_order) {
         /* PASCALDEFS describes the kernel's globals; a user program has none of them. */
@@ -2091,6 +2308,7 @@ build_result_t toolchain_build(const char *source_dir,
     linker_free(lk);
     free(lk);
     free(imports);
+    free(externals);
     } /* per-target loop */
 
     free(files);

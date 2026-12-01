@@ -143,6 +143,15 @@ static void patch16(codegen_t *cg, uint32_t offset, uint16_t val) {
 
 static type_desc_t *find_type(codegen_t *cg, const char *name) {
     type_desc_t *local = NULL;
+    /* A type declared in an open procedure hides every other of its name
+     * (FmgrUtil has a local TRgb; UnitStd's TRgb is another type). */
+    if (cg->scope_depth > 0) {
+        int floor = cg->scopes[0].types_base;
+        for (int i = cg->num_types - 1; i >= floor; i--)
+            if (strcasecmp(cg->types[i].name, name) == 0) return &cg->types[i];
+        for (int i = cg->num_types - 1; i >= floor; i--)
+            if (cg->types[i].name[0] && str_eq_nocase(cg->types[i].name, name)) return &cg->types[i];
+    }
     /* P101: prefer an EXACT case-insensitive full-string match over the
      * 8-char-significant fallback. Apple Pascal's 8-char significance
      * rule is for identifiers at the source-language level, but our
@@ -235,7 +244,9 @@ static void init_builtin_types(codegen_t *cg) {
     type_desc_t *bt = add_type(cg, "byte", TK_SUBRANGE, 1);
     if (bt) { bt->range_low = -128; bt->range_high = 127; }
     add_type(cg, "absptr", TK_LONGINT, 4);
-    add_type(cg, "text", TK_FILE, 0);
+    /* PRSTDINFO's data is $5D0 bytes in Apple's library, which gives its one
+     * `Text` variable 602 bytes (the 578-byte file block and 24 more). */
+    add_type(cg, "text", TK_FILE, 602);
     add_type(cg, APPLE_PACKED_CHAR, TK_CHAR, 1);
     /* What CONCAT and COPY yield. */
     type_desc_t *s255 = add_type(cg, APPLE_STRING_255, TK_STRING, 256);
@@ -248,6 +259,8 @@ static cg_symbol_t *find_local(codegen_t *cg, const char *name);
 static cg_symbol_t *find_global(codegen_t *cg, const char *name);
 static cg_symbol_t *find_imported(codegen_t *cg, const char *name);
 static int apple_packed_bits(const type_desc_t *t);
+static int with_lookup_field(codegen_t *cg, const char *name,
+                             type_desc_t **out_type, int *out_with_idx);
 
 /* Apple ABI: the type an element or field takes inside a PACKED structure. */
 static type_desc_t *apple_packed_elem(codegen_t *cg, type_desc_t *t) {
@@ -283,6 +296,8 @@ static bool apple_const_eval(codegen_t *cg, ast_node_t *n, long *out) {
             if (str_eq_nocase(n->name, "true")) { *out = 1; return true; }
             if (str_eq_nocase(n->name, "false")) { *out = 0; return true; }
             if (str_eq_nocase(n->name, "maxint")) { *out = 32767; return true; }
+            /* A field of an open WITH hides a constant of the same name. */
+            if (cg->with_depth > 0 && with_lookup_field(cg, n->name, NULL, NULL) >= 0) return false;
             cg_symbol_t *cs = find_local(cg, n->name);
             if (!cs) cs = find_global(cg, n->name);
             if (!cs) cs = find_imported(cg, n->name);
@@ -306,6 +321,14 @@ static bool apple_const_eval(codegen_t *cg, ast_node_t *n, long *out) {
                 case TOK_STAR:  *out = a * b; return true;
                 case TOK_DIV:   if (b == 0) return false; *out = a / b; return true;
                 case TOK_MOD:   if (b == 0) return false; *out = a % b; return true;
+                case TOK_AND:   *out = a & b; return true;
+                case TOK_OR:    *out = a | b; return true;
+                case TOK_EQ:    *out = a == b; return true;
+                case TOK_NE:    *out = a != b; return true;
+                case TOK_LT:    *out = a < b; return true;
+                case TOK_LE:    *out = a <= b; return true;
+                case TOK_GT:    *out = a > b; return true;
+                case TOK_GE:    *out = a >= b; return true;
                 default: return false;
             }
         case AST_FUNC_CALL:
@@ -1262,12 +1285,26 @@ static void push_scope(codegen_t *cg) {
         cg->scopes[cg->scope_depth].num_labels = 0;
         cg->scopes[cg->scope_depth].exit_nonlocal = false;
         cg->scopes[cg->scope_depth].nonlocal_target = false;
+        cg->scopes[cg->scope_depth].types_base = cg->num_types;
         cg->scope_depth++;
     }
 }
 
 static void pop_scope(codegen_t *cg) {
-    if (cg->scope_depth > 0) cg->scope_depth--;
+    if (cg->scope_depth <= 0) return;
+    cg->scope_depth--;
+    /* The procedure's own types end with it. */
+    for (int i = cg->scopes[cg->scope_depth].types_base; i < cg->num_types; i++)
+        cg->types[i].name[0] = '\0';
+}
+
+/* The type `name` if this procedure itself declared it (a forward stub to
+ * complete), else NULL: a type from outside is hidden, never overwritten. */
+static type_desc_t *apple_own_local_type(codegen_t *cg, const char *name) {
+    cg_scope_t *sc = current_scope(cg);
+    type_desc_t *t = find_type(cg, name);
+    if (!sc || !t || t < &cg->types[0] || t >= &cg->types[cg->num_types]) return NULL;
+    return (t - cg->types) >= sc->types_base ? t : NULL;
 }
 
 /* Find local variable and return its scope depth.
@@ -1406,6 +1443,9 @@ static type_desc_t *apple_bit_array(codegen_t *cg, ast_node_t *node);
 static bool apple_is_set_expr(codegen_t *cg, ast_node_t *n);
 static void apple_gen_set_binop(codegen_t *cg, ast_node_t *node);
 static void apple_gen_set_value(codegen_t *cg, ast_node_t *n);
+static void apple_push_set(codegen_t *cg, ast_node_t *n);
+static void apple_push_word(codegen_t *cg, ast_node_t *n);
+static void apple_jsr_runtime(codegen_t *cg, const char *name);
 static void apple_gen_bit_read(codegen_t *cg, ast_node_t *node, type_desc_t *at);
 static void apple_gen_method_call(codegen_t *cg, ast_node_t *node);
 static bool apple_is_string_builtin(codegen_t *cg, ast_node_t *n);
@@ -3439,6 +3479,12 @@ static void gen_expression(codegen_t *cg, ast_node_t *node) {
                         emit16(cg, 0x7000);  /* MOVEQ #0,D0 */
                     } else if (str_eq_nocase(node->name, "nil")) {
                         emit16(cg, 0x7000);  /* MOVEQ #0,D0 (nil = 0) */
+                    } else if (str_eq_nocase(node->name, "maxint")) {
+                        emit16(cg, 0x303C);  /* MOVE.W #32767,D0 */
+                        emit16(cg, 0x7FFF);
+                    } else if (str_eq_nocase(node->name, "ioresult")) {
+                        apple_jsr_runtime(cg, "%_IORES");
+                        emit16(cg, 0x301F);  /* MOVE.W (SP)+,D0 */
                     } else {
                         apple_unsupported(cg, node->line, "unknown identifier", node->name);
                         emit16(cg, 0x303C);  /* MOVE.W #0,D0 placeholder */
@@ -3456,6 +3502,9 @@ static void gen_expression(codegen_t *cg, ast_node_t *node) {
                 } else if (str_eq_nocase(node->name, "maxint") || str_eq_nocase(node->name, "MAXINT")) {
                     emit16(cg, 0x303C);  /* MOVE.W #32767,D0 */
                     emit16(cg, 0x7FFF);
+                } else if (str_eq_nocase(node->name, "ioresult")) {
+                    apple_jsr_runtime(cg, "%_IORES");
+                    emit16(cg, 0x301F);  /* MOVE.W (SP)+,D0 */
                 } else {
                     apple_unsupported(cg, node->line, "unknown identifier", node->name);
                     /* Unknown — treat as external, emit 0 */
@@ -4651,11 +4700,175 @@ static bool apple_gen_in_constant_set(codegen_t *cg, ast_node_t *elem, ast_node_
     return true;
 }
 
+/* ---- Sets on the stack (PASSET's runtime) --------------------------------
+ * Whatever does not fit the 32-bit mask goes through %_SING, %_RANGE,
+ * %_UNION, %_DIFF, %_INTER, %_ADJ and the %_SET comparisons, as in
+ * Apple's code (InitEvents: `expandSet := expandSet + [opAB[i]]` pushes
+ * the 32 bytes and #32, then %_SING, %_UNION, #32 %_ADJ, and pops the
+ * words back). A set on the stack is its memory image under a size word. */
+
+/* True when the expression cannot be held as a 32-bit mask. */
+static bool apple_set_is_wide(codegen_t *cg, ast_node_t *n) {
+    if (!n) return false;
+    if (n->type == AST_SET_EXPR) {
+        for (int i = 0; i < n->num_children; i++) {
+            ast_node_t *e = n->children[i];
+            long lo, hi;
+            if (e->type == AST_SET_RANGE) {
+                if (!apple_const_eval(cg, e->children[0], &lo) || !apple_const_eval(cg, e->children[1], &hi))
+                    return true;
+                if (lo < 0 || hi > 31) return true;
+            } else if (apple_const_eval(cg, e, &lo) && (lo < 0 || lo > 31)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (n->type == AST_BINARY_OP && n->num_children == 2 &&
+        (n->op == TOK_PLUS || n->op == TOK_MINUS || n->op == TOK_STAR))
+        return apple_set_is_wide(cg, n->children[0]) || apple_set_is_wide(cg, n->children[1]);
+    type_desc_t *t = apple_expr_type(cg, n);
+    return t && t->kind == TK_SET && t->size > 4;
+}
+
+static void apple_forget_peepholes(codegen_t *cg) {
+    cg->const_load_end = 0; cg->ext_l_end = 0;
+    cg->peep_read_end = 0; cg->peep_adda_end = 0; cg->peep_scc_end = 0;
+}
+
+/* Push the set `n` and its size word. */
+static void apple_push_set(codegen_t *cg, ast_node_t *n) {
+    if (n->type == AST_SET_EXPR) {
+        bool pushed = false;
+        for (int i = 0; i < n->num_children; i++) {
+            ast_node_t *e = n->children[i];
+            if (e->type == AST_SET_RANGE) {
+                apple_push_word(cg, e->children[0]);
+                apple_push_word(cg, e->children[1]);
+                apple_jsr_runtime(cg, "%_RANGE");
+            } else {
+                apple_push_word(cg, e);
+                apple_jsr_runtime(cg, "%_SING");
+            }
+            if (pushed) apple_jsr_runtime(cg, "%_UNION");
+            pushed = true;
+        }
+        if (!pushed) emit16(cg, 0x4267);                        /* CLR.W -(SP): the empty set */
+        apple_forget_peepholes(cg);
+        return;
+    }
+    if (n->type == AST_BINARY_OP && n->num_children == 2 && apple_is_set_expr(cg, n) &&
+        (n->op == TOK_PLUS || n->op == TOK_MINUS || n->op == TOK_STAR)) {
+        apple_push_set(cg, n->children[0]);
+        apple_push_set(cg, n->children[1]);
+        apple_jsr_runtime(cg, n->op == TOK_PLUS ? "%_UNION" : n->op == TOK_MINUS ? "%_DIFF" : "%_INTER");
+        apple_forget_peepholes(cg);
+        return;
+    }
+    type_desc_t *t = apple_expr_type(cg, n);
+    if (!t || t->kind != TK_SET) {
+        cg_error(cg, n->line, "this operand is not a set");
+        return;
+    }
+    if (t->size <= 4) {
+        apple_gen_set_value(cg, n);                             /* D0 = the 32-bit mask */
+        emit16(cg, 0x2F00);                                     /* MOVE.L D0,-(SP) */
+        emit16(cg, 0x3F3C); emit16(cg, 4);                      /* MOVE.W #4,-(SP) */
+        apple_forget_peepholes(cg);
+        return;
+    }
+    if ((t->size & 1) || t->size > 256 ||
+        (n->type != AST_IDENT_EXPR && n->type != AST_FIELD_ACCESS && n->type != AST_DEREF &&
+         n->type != AST_ARRAY_ACCESS)) {
+        cg_error(cg, n->line, "this %d-byte set operand is not supported", t->size);
+        return;
+    }
+    gen_lvalue_addr(cg, n);
+    emit16(cg, 0x41E8); emit16(cg, (uint16_t)t->size);          /* LEA size(A0),A0 */
+    emit16(cg, 0x303C); emit16(cg, (uint16_t)(t->size / 2));    /* MOVE.W #words,D0 */
+    emit16(cg, 0x3F20);                                         /* MOVE.W -(A0),-(SP) */
+    emit16(cg, 0x5340);                                         /* SUBQ.W #1,D0 */
+    emit16(cg, 0x6EFA);                                         /* BGT.S loop */
+    emit16(cg, 0x3F3C); emit16(cg, (uint16_t)t->size);          /* MOVE.W #size,-(SP) */
+    apple_forget_peepholes(cg);
+}
+
+/* lhs := the set on the stack. */
+static void apple_pop_set_into(codegen_t *cg, ast_node_t *lhs, type_desc_t *lt) {
+    int size = lt->size == 1 ? 2 : lt->size;
+    if ((size & 1) || size > 256) {
+        cg_error(cg, lhs->line, "set of %d bytes is not supported", lt->size);
+        return;
+    }
+    emit16(cg, 0x3F3C); emit16(cg, (uint16_t)size);             /* MOVE.W #size,-(SP) */
+    apple_jsr_runtime(cg, "%_ADJ");
+    gen_lvalue_addr(cg, lhs);
+    if (lt->size == 1) {
+        emit16(cg, 0x301F);                                     /* MOVE.W (SP)+,D0 */
+        emit16(cg, 0x1080);                                     /* MOVE.B D0,(A0) */
+    } else if (lt->size == 2) {
+        emit16(cg, 0x309F);                                     /* MOVE.W (SP)+,(A0) */
+    } else if (lt->size == 4) {
+        emit16(cg, 0x209F);                                     /* MOVE.L (SP)+,(A0) */
+    } else {
+        emit16(cg, 0x303C); emit16(cg, (uint16_t)(size / 2));   /* MOVE.W #words,D0 */
+        emit16(cg, 0x30DF);                                     /* MOVE.W (SP)+,(A0)+ */
+        emit16(cg, 0x5340);                                     /* SUBQ.W #1,D0 */
+        emit16(cg, 0x6EFA);                                     /* BGT.S loop */
+    }
+    apple_forget_peepholes(cg);
+}
+
+/* D0 := elem IN the set, both evaluated here; the set goes on the stack.
+ * The test is Apple's (FieldEdit): size word on top, element in D1. */
+static void apple_gen_in_stack_set(codegen_t *cg, ast_node_t *elem, ast_node_t *set) {
+    apple_push_set(cg, set);
+    cg->char_literal_context = true;
+    gen_expression(cg, elem);
+    cg->char_literal_context = false;
+    emit16(cg, 0x3200);                                         /* MOVE.W D0,D1 */
+    emit16(cg, 0x4A41);                                         /* TST.W D1 */
+    emit16(cg, 0x6B1A);                                         /* BMI.S out: negative, not a member */
+    emit16(cg, 0x3017);                                         /* MOVE.W (SP),D0 */
+    emit16(cg, 0xE748);                                         /* LSL.W #3,D0 */
+    emit16(cg, 0x5340);                                         /* SUBQ.W #1,D0 */
+    emit16(cg, 0xB240);                                         /* CMP.W D0,D1 */
+    emit16(cg, 0x6E10);                                         /* BGT.S out: past the set's last element */
+    emit16(cg, 0x3001);                                         /* MOVE.W D1,D0 */
+    emit16(cg, 0xE648);                                         /* LSR.W #3,D0 */
+    emit16(cg, 0x4440);                                         /* NEG.W D0 */
+    emit16(cg, 0xD057);                                         /* ADD.W (SP),D0 */
+    emit16(cg, 0x0337); emit16(cg, 0x0001);                     /* BTST D1,1(SP,D0.W) */
+    emit16(cg, 0x0A3C); emit16(cg, 0x0004);                     /* EORI #4,CCR: Z = member */
+    emit16(cg, 0xDEDF);                                         /* out: ADDA.W (SP)+,SP */
+    apple_emit_scc(cg, 0x57C0);                                 /* SEQ */
+}
+
 /* Binary operators whose operands are sets, and IN. */
 static void apple_gen_set_binop(codegen_t *cg, ast_node_t *node) {
     ast_node_t *l = node->children[0], *r = node->children[1];
+    if (node->op != TOK_IN && (apple_set_is_wide(cg, l) || apple_set_is_wide(cg, r))) {
+        const char *rt = node->op == TOK_EQ ? "%_SETEQ" : node->op == TOK_NE ? "%_SETNE" :
+                         node->op == TOK_LE ? "%_SETLE" : node->op == TOK_GE ? "%_SETGE" : NULL;
+        if (!rt) {
+            cg_error(cg, node->line, "a set of more than 32 elements cannot be a value here");
+            return;
+        }
+        apple_push_set(cg, l);
+        apple_push_set(cg, r);
+        apple_jsr_runtime(cg, rt);
+        emit16(cg, 0x7000);                                     /* MOVEQ #0,D0 */
+        emit16(cg, 0x101F);                                     /* MOVE.B (SP)+,D0 */
+        return;
+    }
     if (node->op == TOK_IN) {
         if (r->type == AST_SET_EXPR && apple_gen_in_constant_set(cg, l, r)) return;
+        if (r->type == AST_SET_EXPR || r->type == AST_BINARY_OP) {
+            if (apple_set_is_wide(cg, r) || r->type == AST_SET_EXPR) {
+                apple_gen_in_stack_set(cg, l, r);
+                return;
+            }
+        }
         type_desc_t *rt = r->type == AST_SET_EXPR ? NULL : apple_expr_type(cg, r);
         if (rt && rt->kind == TK_SET && rt->size > 4) {
             /* A set of more than 32 elements lives in memory, element e in
@@ -4814,8 +5027,28 @@ static bool apple_operand_is_boolean(codegen_t *cg, ast_node_t *n) {
     return apple_write_kind(cg, n) == WK_BOOL;
 }
 
+/* The file a READ/WRITE names as its first argument, or NULL for the
+ * standard files. */
+static ast_node_t *apple_io_file_arg(codegen_t *cg, ast_node_t *node) {
+    if (node->num_children == 0) return NULL;
+    ast_node_t *first = node->children[0];
+    if (first->type == AST_WRITE_ARG || first->type == AST_STRING_LITERAL || first->type == AST_INT_LITERAL)
+        return NULL;
+    type_desc_t *t = apple_expr_type(cg, first);
+    return t && t->kind == TK_FILE ? first : NULL;
+}
+
+/* Push the file's address: Apple's ReadMenu pushes its VAR file with
+ * `MOVE.L 12(A6),-(SP)`, the standard files come from 12(A5) and 8(A5). */
+static bool apple_push_io_file(codegen_t *cg, ast_node_t *file, int standard_a5) {
+    if (file) return apple_push_var_addr(cg, file);
+    emit16(cg, 0x2F2D); emit16(cg, (uint16_t)standard_a5);  /* MOVE.L d(A5),-(SP) */
+    return true;
+}
+
 static void apple_gen_write(codegen_t *cg, ast_node_t *node, bool newline) {
-    for (int i = 0; i < node->num_children; i++) {
+    ast_node_t *file = apple_io_file_arg(cg, node);
+    for (int i = file ? 1 : 0; i < node->num_children; i++) {
         ast_node_t *arg = node->children[i];
         ast_node_t *width = NULL;
         if (arg->type == AST_WRITE_ARG) {
@@ -4827,13 +5060,11 @@ static void apple_gen_write(codegen_t *cg, ast_node_t *node, bool newline) {
             arg = arg->children[0];
         }
         write_kind_t kind = apple_write_kind(cg, arg);
-        if (kind == WK_UNKNOWN || (kind == WK_BOOL && !width)) {
-            cg_error(cg, arg->line, kind == WK_BOOL
-                     ? "write of a BOOLEAN needs an explicit field width under the Apple ABI"
-                     : "cannot write a value of this type");
+        if (kind == WK_UNKNOWN) {
+            cg_error(cg, arg->line, "cannot write a value of this type");
             return;
         }
-        emit16(cg, 0x2F2D); emit16(cg, 12);     /* MOVE.L 12(A5),-(SP) — output */
+        if (!apple_push_io_file(cg, file, 12)) return;
         int default_width = 0;
         const char *rt = NULL;
         if (kind == WK_INT) {
@@ -4851,7 +5082,8 @@ static void apple_gen_write(codegen_t *cg, ast_node_t *node, bool newline) {
             gen_expression(cg, arg);
             cg->char_literal_context = false;
             emit16(cg, 0x1F00);                 /* MOVE.B D0,-(SP) */
-            default_width = 1;
+            /* Apple's journal code writes a boolean with `MOVE.W #5,-(SP)`. */
+            default_width = kind == WK_CHAR ? 1 : 5;
             rt = kind == WK_CHAR ? "%W_C" : "%W_B";
         }
         if (width) {
@@ -4864,30 +5096,43 @@ static void apple_gen_write(codegen_t *cg, ast_node_t *node, bool newline) {
         apple_jsr_runtime(cg, rt);
     }
     if (newline) {
-        emit16(cg, 0x2F2D); emit16(cg, 12);     /* MOVE.L 12(A5),-(SP) */
+        if (!apple_push_io_file(cg, file, 12)) return;
         apple_jsr_runtime(cg, "%W_LN");
     }
 }
 
+/* READ of a char, an integer or a string (Apple's ReadMenu: `%R_I; MOVE.L
+ * (SP)+,D0; MOVE.W D0,(A4)` and `PEA str; MOVE.W #255,-(SP); %R_STR`). */
 static void apple_gen_read(codegen_t *cg, ast_node_t *node, bool newline) {
-    for (int i = 0; i < node->num_children; i++) {
+    ast_node_t *file = apple_io_file_arg(cg, node);
+    for (int i = file ? 1 : 0; i < node->num_children; i++) {
         ast_node_t *arg = node->children[i];
         type_desc_t *t = apple_expr_type(cg, arg);
-        if (!t || t->kind != TK_CHAR) {
-            cg_error(cg, arg->line, "only READ of a CHAR variable is supported under the Apple ABI");
+        bool is_int = t && (t->kind == TK_INTEGER || t->kind == TK_LONGINT || t->kind == TK_SUBRANGE ||
+                            t->kind == TK_BYTE);
+        if (!t || (t->kind != TK_CHAR && t->kind != TK_STRING && !is_int)) {
+            cg_error(cg, arg->line, "READ of this type is not supported (char, integer or string only)");
             return;
         }
-        emit16(cg, 0x2F2D); emit16(cg, 8);      /* MOVE.L 8(A5),-(SP) — input */
-        apple_jsr_runtime(cg, "%R_C");
-        emit16(cg, 0x4240);                     /* CLR.W D0 */
-        emit16(cg, 0x101F);                     /* MOVE.B (SP)+,D0 */
-        emit16(cg, 0x3F00);                     /* MOVE.W D0,-(SP) */
+        if (!apple_push_io_file(cg, file, 8)) return;
+        if (t->kind == TK_STRING) {
+            if (!apple_push_var_addr(cg, arg)) return;
+            emit16(cg, 0x3F3C); emit16(cg, (uint16_t)t->max_length);  /* MOVE.W #max,-(SP) */
+            apple_jsr_runtime(cg, "%R_STR");
+            continue;
+        }
+        apple_jsr_runtime(cg, is_int ? "%R_I" : "%R_C");
         gen_lvalue_addr(cg, arg);
-        emit16(cg, 0x301F);                     /* MOVE.W (SP)+,D0 */
+        if (is_int) {
+            emit16(cg, 0x201F);                 /* MOVE.L (SP)+,D0 */
+        } else {
+            emit16(cg, 0x4240);                 /* CLR.W D0 */
+            emit16(cg, 0x101F);                 /* MOVE.B (SP)+,D0 */
+        }
         emit_write_d0_to_a0(cg, t->size);
     }
     if (newline) {
-        emit16(cg, 0x2F2D); emit16(cg, 8);      /* MOVE.L 8(A5),-(SP) */
+        if (!apple_push_io_file(cg, file, 8)) return;
         apple_jsr_runtime(cg, "%R_LN");
     }
 }
@@ -4974,6 +5219,64 @@ static bool apple_gen_builtin_call(codegen_t *cg, ast_node_t *node) {
         emit_push_a0(cg, at);
         emit16(cg, 0x3F3C); emit16(cg, (uint16_t)size);    /* MOVE.W #size,-(SP) */
         apple_jsr_runtime(cg, "%_NEW");
+        return true;
+    }
+    bool rewrite = str_eq_nocase(fn, "REWRITE");
+    if (rewrite || str_eq_nocase(fn, "RESET")) {
+        /* Apple's IfilOpen: PEA file; PEA name; MOVE.W #-1,-(SP); %_REWRT
+         * (the kind word: -2 a text file, -1 an untyped file). */
+        if (n != 2) { cg_error(cg, node->line, "%s takes a file and a name", fn); return true; }
+        type_desc_t *ft = apple_expr_type(cg, node->children[0]);
+        if (!ft || ft->kind != TK_FILE) { cg_error(cg, node->line, "%s needs a file variable", fn); return true; }
+        if (!apple_push_var_addr(cg, node->children[0]) || !apple_push_string_addr(cg, node->children[1]))
+            return true;
+        emit16(cg, 0x3F3C); emit16(cg, ft == find_type(cg, "text") ? 0xFFFE : 0xFFFF);
+        apple_jsr_runtime(cg, rewrite ? "%_REWRT" : "%_RESET");
+        return true;
+    }
+    if (str_eq_nocase(fn, "CLOSE")) {
+        /* Apple's CloseIfil, `CLOSE(f, LOCK)`: PEA file; MOVE.W #1,-(SP); %_CLOSE. */
+        static const char *const modes[] = { "NORMAL", "LOCK", "PURGE", "CRUNCH" };
+        int mode = n == 1 ? 0 : -1;
+        for (int m = 0; n == 2 && m < 4; m++)
+            if (node->children[1]->type == AST_IDENT_EXPR && str_eq_nocase(node->children[1]->name, modes[m]))
+                mode = m;
+        if (mode < 0) { cg_error(cg, node->line, "CLOSE takes a file and NORMAL, LOCK, PURGE or CRUNCH"); return true; }
+        if (!apple_push_var_addr(cg, node->children[0])) return true;
+        emit16(cg, 0x3F3C); emit16(cg, (uint16_t)mode);
+        apple_jsr_runtime(cg, "%_CLOSE");
+        return true;
+    }
+    bool block_read = str_eq_nocase(fn, "BLOCKREAD");
+    if (block_read || str_eq_nocase(fn, "BLOCKWRITE")) {
+        /* Apple's FilFSwapInN: PEA file; MOVE.L buffer,-(SP); MOVE.W blocks,-(SP);
+         * MOVE.W block,-(SP); %_BLKRD; the count comes back on the stack. */
+        if (n != 3 && n != 4) { cg_error(cg, node->line, "%s takes 3 or 4 arguments", fn); return true; }
+        if (!apple_push_var_addr(cg, node->children[0]) || !apple_push_var_addr(cg, node->children[1]))
+            return true;
+        apple_push_word(cg, node->children[2]);
+        if (n == 4) apple_push_word(cg, node->children[3]);
+        else { emit16(cg, 0x3F3C); emit16(cg, 0xFFFF); }       /* MOVE.W #-1,-(SP): sequential */
+        apple_jsr_runtime(cg, block_read ? "%_BLKRD" : "%_BLKWR");
+        emit16(cg, 0x301F);                     /* MOVE.W (SP)+,D0 */
+        return true;
+    }
+    if (str_eq_nocase(fn, "IORESULT")) {
+        if (n != 0) { cg_error(cg, node->line, "IORESULT takes no arguments"); return true; }
+        apple_jsr_runtime(cg, "%_IORES");
+        emit16(cg, 0x301F);                     /* MOVE.W (SP)+,D0 */
+        return true;
+    }
+    bool scan_eq = str_eq_nocase(fn, "SCANEQ");
+    if (scan_eq || str_eq_nocase(fn, "SCANNE")) {
+        /* Apple's IchCr: MOVE.W len,-(SP); MOVE.W #13,-(SP); MOVE.L addr,-(SP);
+         * %_SCANE; MOVE.W (SP)+,D7. */
+        if (n != 3) { cg_error(cg, node->line, "%s takes 3 arguments", fn); return true; }
+        apple_push_word(cg, node->children[0]);
+        apple_push_word(cg, node->children[1]);
+        if (!apple_push_var_addr(cg, node->children[2])) return true;
+        apple_jsr_runtime(cg, scan_eq ? "%_SCANE" : "%_SCANN");
+        emit16(cg, 0x301F);                     /* MOVE.W (SP)+,D0 */
         return true;
     }
     if (str_eq_nocase(fn, "POS")) {
@@ -5416,8 +5719,20 @@ static bool apple_gen_large_set_assign(codegen_t *cg, ast_node_t *lhs, ast_node_
             (rhs->type == AST_IDENT_EXPR || rhs->type == AST_FIELD_ACCESS || rhs->type == AST_DEREF ||
              rhs->type == AST_ARRAY_ACCESS))
             return false;                           /* a plain copy of another set */
-        cg_error(cg, rhs->line, "this expression on sets of more than 32 elements is not supported");
+        apple_push_set(cg, rhs);
+        apple_pop_set_into(cg, lhs, lt);
         return true;
+    }
+    for (int i = 0; i < rhs->num_children; i++) {
+        ast_node_t *e = rhs->children[i];
+        long v;
+        if (e->type == AST_SET_RANGE
+                ? (!apple_const_eval(cg, e->children[0], &v) || !apple_const_eval(cg, e->children[1], &v))
+                : !apple_const_eval(cg, e, &v)) {
+            apple_push_set(cg, rhs);
+            apple_pop_set_into(cg, lhs, lt);
+            return true;
+        }
     }
     uint8_t bytes[256];
     if (lt->size > (int)sizeof(bytes) || (lt->size & 1)) {
@@ -6059,6 +6374,15 @@ static void gen_statement(codegen_t *cg, ast_node_t *node) {
         }
 
         case AST_IF: {
+            /* A constant condition compiles only the branch taken, as
+             * Apple's compiler does (`IF fTstHz THEN WRITELN(...)` leaves
+             * nothing in Apple's HLockN). */
+            long known;
+            if (apple_const_eval(cg, node->children[0], &known)) {
+                if (known) gen_statement(cg, node->children[1]);
+                else if (node->num_children > 2) gen_statement(cg, node->children[2]);
+                break;
+            }
             gen_expression(cg, node->children[0]);
             emit_branch_if_false(cg);  /* to else_branch */
             uint32_t else_pos = cg->code_size;
@@ -7574,7 +7898,7 @@ static void gen_proc_or_func(codegen_t *cg, ast_node_t *node) {
             type_desc_t *t = resolve_type(cg, child->children[0]);
             if (t) {
                 if (t->name[0] && !str_eq_nocase(t->name, child->name)) {
-                    type_desc_t *alias = find_type(cg, child->name);
+                    type_desc_t *alias = apple_own_local_type(cg, child->name);
                     if (!alias) alias = add_type(cg, child->name, t->kind, t->size);
                     if (alias) {
                         char saved_name[64];
@@ -7590,7 +7914,7 @@ static void gen_proc_or_func(codegen_t *cg, ast_node_t *node) {
                      * local resolve_type may produce a copy with zeroed offsets
                      * due to the struct copy corruption bug. Instead, just discard
                      * the locally resolved type and keep the imported one. */
-                    type_desc_t *existing = find_type(cg, child->name);
+                    type_desc_t *existing = apple_own_local_type(cg, child->name);
                     if (existing && existing != t) {
                         /* P80g: protect ANY record with valid field offsets from
                      * being overwritten by *existing = *t. The struct copy
@@ -7854,6 +8178,10 @@ static void apple_note_segment(codegen_t *cg, ast_node_t *d) {
 static void gen_toplevel_proc(codegen_t *cg, ast_node_t *decl) {
     uint32_t start = cg->code_size;
     gen_proc_or_func(cg, decl);
+    /* A routine goes to the segment in force at its body: Menus' ReadMenu
+     * is declared under {$S WMcold}, has {$S WMopen1} before its BEGIN,
+     * and is in OPENSEG1 (WMopen1) in Apple's library. */
+    for (int i = 0; i < decl->num_children; i++) apple_note_segment(cg, decl->children[i]);
     if (cg->code_size == start) return;
     if (cg->num_seg_extents >= CODEGEN_MAX_SEG_EXTENTS) {
         cg_error(cg, decl->line, "too many procedures in one unit to track their segments");

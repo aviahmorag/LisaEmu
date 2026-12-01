@@ -48,7 +48,15 @@ uint8_t *intrinsic_library_build(const linker_t *lk, int file_number,
         fprintf(stderr, "ERROR: intrinsic_library_build: not an intrinsic library link\n");
         return NULL;
     }
-    int nsegs = lk->num_out_segs;
+    /* Segments left as Apple's are not in the file. */
+    int emit[LINK_MAX_SEGMENTS];
+    int nsegs = 0;
+    for (int s = 0; s < lk->num_out_segs; s++)
+        if (!lk->out_seg_external[s]) emit[nsegs++] = s;
+    if (nsegs == 0) {
+        fprintf(stderr, "ERROR: intrinsic_library_build: no segment of the library is ours\n");
+        return NULL;
+    }
     int max_unit = 0;
     for (int u = 0; u < num_units; u++) {
         if (units[u].number < 1 || units[u].number > 128 || (units[u].type != 1 && units[u].type != 2) ||
@@ -62,7 +70,7 @@ uint8_t *intrinsic_library_build(const linker_t *lk, int file_number,
 
     /* Tables list segments and units by ascending number, as Apple's do. */
     int seg_by_number[LINK_MAX_SEGMENTS][2];
-    for (int s = 0; s < nsegs; s++) { seg_by_number[s][0] = lk->out_seg_number[s]; seg_by_number[s][1] = s; }
+    for (int k = 0; k < nsegs; k++) { seg_by_number[k][0] = lk->out_seg_number[emit[k]]; seg_by_number[k][1] = emit[k]; }
     qsort(seg_by_number, (size_t)nsegs, sizeof(seg_by_number[0]), lib_order_by_number);
     int (*unit_by_number)[2] = calloc((size_t)num_units + 1, sizeof(*unit_by_number));
     if (!unit_by_number) return NULL;
@@ -83,7 +91,8 @@ uint8_t *intrinsic_library_build(const linker_t *lk, int file_number,
         unit_at[u] = pos;
         pos += LIB_UNITBLOCK_HDR + units[u].interface_len;
     }
-    for (int s = 0; s < nsegs; s++) {
+    for (int k = 0; k < nsegs; k++) {
+        int s = emit[k];
         int entries = 0;
         for (int i = 0; i < lk->num_lib_entries; i++) entries += lk->lib_entries[i].seg == s;
         pos += LIB_MODNAME_SIZE + (uint32_t)entries * LIB_ENTRY_SIZE;
@@ -159,7 +168,8 @@ uint8_t *intrinsic_library_build(const linker_t *lk, int file_number,
         p += LIB_UNITBLOCK_HDR + units[u].interface_len;
     }
 
-    for (int s = 0; s < nsegs; s++) {
+    for (int k = 0; k < nsegs; k++) {
+        int s = emit[k];
         uint32_t base = (uint32_t)lk->out_seg_number[s] * 0x20000u;
         lib_block(p, 0x80, LIB_MODNAME_SIZE);             /* ModuleName */
         memcpy(p + 4, "IntrinSg", 8);
