@@ -1,54 +1,41 @@
-# LisaEmu — Development Plan
+# LisaEmu Plan
 
 ## Goal
 
-A native macOS app that takes Apple's Lisa OS 3.1 source code as its sole input, compiles everything from source, and boots a fully working Apple Lisa emulator. No external ROM dumps or disk images needed.
+A macOS app that runs a real Apple Lisa, and that can build the Lisa's
+system software from Apple's released source code and run that too.
 
-## Phase 1: Toolchain Correctness (CURRENT)
+## Stage 1: Run Apple's software — done
 
-Run `make audit` to see live metrics. Current status:
+Boot a known-good Apple-built disk image to the desktop on accurately
+emulated hardware.
 
-| Stage | Status | Key Metric |
-|-------|--------|------------|
-| Parser | **Done** | 100% of real source files parse clean |
-| Codegen | **93.0%** symbols resolved | 767 unresolved, improving |
-| Assembler | **~99%** real files | 1 actual failure (LIBWM-ASM) |
-| Linker | **92.5%** JSRs to real code | 2,166 to stub (6.5%), down from 2,702 |
+- Boots to the Lisa Office System desktop with keyboard and mouse
+  (December 2026).
+- The CPU core passes the public SingleStepTests 68000 suite.
 
-### Remaining work (priority order):
+## Stage 2: Make it a product — current
 
-1. **FP wrapper path resolution** — `{$I}` includes for LIBFP implementation files need deeper path mapping. ~400 FP refs.
+- [x] Open a disk image from the macOS app
+- [ ] Save disk changes back to the image file
+- [ ] Real-time clock (removes the "clock not set" alert)
+- [ ] Run at real Lisa speed
+- [ ] Floppy disk images
+- [ ] Support common Lisa image formats (DC42 and others)
+- [ ] Automated boot test that compares a screenshot
+- [ ] Exercise the desktop: menus, windows, Workshop, applications
 
-2. **Clascal vtable dispatch** — Polymorphic method calls need method dispatch table lookup instead of direct JSR. ~500 refs.
+## Stage 3: Build it from source
 
-3. **`%` identifier export** — Runtime functions with `%` prefix (%_InObCN, %_HALT, %f_ADD) need to flow through codegen→linker. ~100 refs.
+Replace Apple's files on the working disk with our compiled versions, one
+file at a time, comparing each against Apple's original:
 
-4. **WRITELN/READLN mangling** — Emit JSR to %W_LN/%_WriteLn instead of stub. ~354 refs.
+1. ProFile driver
+2. Kernel (`SYSTEM.OS`)
+3. System libraries
+4. Desktop shell
+5. Applications
 
-5. **Skip LIBHW include fragments** — 7 files assembled via DRIVERS master need exclusion.
-
-### Acceptance criteria:
-- `make audit` shows >98% JSR to real code
-- All assembly files pass (minus documented skips)
-
-## Phase 2: Runtime Correctness
-
-Once the toolchain produces a clean binary:
-
-1. **Boot sequence** — ROM → $400 (STARTUP) → PASCALINIT → INITSYS → ENTER_SCHEDULER
-2. **TRAP vector installation** — INIT_TRAPV must write correct handler addresses
-3. **Interrupt system** — VIA timers, STOP instruction, scheduler heartbeat
-4. **Memory management** — HAllocate, heap initialization
-5. **Display** — 720×364 monochrome framebuffer at $7A000
-
-## Phase 3: Disk Image & App Integration
-
-- Build disk image builder (ProFile/Sony format, Lisa filesystem)
-- Wire toolchain into Xcode app UI ("Build from Source" workflow)
-- Cache compiled output for instant subsequent launches
-
-## Phase 4: Full System
-
-- Boot to Lisa desktop
-- Mouse and keyboard input
-- Application launch (Filer, LisaCalc, LisaDraw, LisaWrite)
+Known issues going in: our compiled kernel is about 2.7 times the size of
+Apple's, and our from-source boot currently stops with system error 10102
+while starting the shell.

@@ -8,7 +8,7 @@ final class EmulatorViewModel {
     var isRunning = false
     var cpuState = ""
     var romLoaded = false
-    var statusMessage = "Click 'Build from Source' to compile Lisa OS, or load a ROM"
+    var statusMessage = "Open a disk image, then click Power On."
     var showDebugger = false
 
     // Build from source
@@ -227,8 +227,11 @@ final class EmulatorViewModel {
         if let imagePath = builtImagePath {
             let name = (imagePath as NSString).lastPathComponent
             statusMessage = "System: \(name). Power On to boot."
+        } else if let realImagePath {
+            let name = (realImagePath as NSString).lastPathComponent
+            statusMessage = "Disk image: \(name). Power On to boot."
         } else {
-            statusMessage = "Click 'Build from Source' to compile Lisa OS, or open a .lisa"
+            statusMessage = "Open a disk image, then click Power On."
         }
         log("Power Off")
     }
