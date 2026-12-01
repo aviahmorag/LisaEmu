@@ -59,6 +59,7 @@ def build_image(interleaved=False, catalog_size_a=len(DATA_A)):
     mddf[126:128] = struct.pack(">h", 512)
     mddf[136:148] = struct.pack(">iihh", BITMAP_PAGE, FS_PAGES, (FS_PAGES + 7) // 8, 1)
     mddf[186:190] = struct.pack(">i", FREE_PAGES)
+    mddf[176:178] = struct.pack(">h", 2)
     mddf[148:156] = struct.pack(">ihh", SLIST_PAGE, 36, 1)
     mddf[156:162] = struct.pack(">hhh", FILE_A, 7, 36)
     mddf[276:278] = struct.pack(">h", 128)
@@ -211,6 +212,47 @@ def xor_all(block):
     for byte in block:
         out ^= byte
     return out
+
+
+class DeleteTests(unittest.TestCase):
+    def deleted(self, name, interleaved=False):
+        volume = lisafs.Volume(bytes(build_image(interleaved)))
+        volume.delete_file(volume.find(name))
+        return lisafs.Volume(bytes(volume.image))
+
+    def check_delete(self, interleaved):
+        volume = self.deleted("alpha.bin", interleaved)
+        files = volume.files()                               # strict s-list/catalog cross-check
+        self.assertEqual([(f.fileid, f.name) for f in files], [(FILE_B, "Beta.Text")])
+        self.assertEqual(volume.read_file(files[0]), DATA_B)
+        for page in (8, 9, HINT_A):
+            self.assertFalse(volume.page_in_use(page))
+            self.assertEqual(volume.page_tag(page).fileid, 0)
+        mddf = volume.page_data(MDDF_PAGE)
+        self.assertEqual(struct.unpack(">i", mddf[186:190])[0], FREE_PAGES + 3)
+        self.assertEqual(struct.unpack(">h", mddf[176:178])[0], 1)
+        self.assertEqual(struct.unpack(">h", mddf[158:160])[0], FILE_A)
+        self.assertEqual(volume._sentry(FILE_A), (0, 0, 0, 2))
+
+    def test_delete_linear(self):
+        self.check_delete(False)
+
+    def test_delete_interleaved(self):
+        self.check_delete(True)
+
+    def test_delete_last_record_in_node(self):
+        volume = self.deleted("Beta.Text")
+        self.assertEqual([f.name for f in volume.files()], ["alpha.bin"])
+        self.assertEqual(volume.read_file(volume.files()[0]), DATA_A)
+
+    def test_delete_only_record_raises(self):
+        volume = self.deleted("alpha.bin")
+        with self.assertRaises(lisafs.LisaFSError):
+            volume.delete_file(volume.find("Beta.Text"))
+
+    def test_deleted_name_is_gone(self):
+        with self.assertRaises(lisafs.LisaFSError):
+            self.deleted("alpha.bin").find("alpha.bin")
 
 
 class ReplaceTests(unittest.TestCase):

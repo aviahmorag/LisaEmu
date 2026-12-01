@@ -5,6 +5,7 @@ Usage:
   lisafs.py ls <image>
   lisafs.py extract <image> <name-or-fileid> <out-path>
   lisafs.py replace <image> <name-or-fileid> <new-contents> <out-image> [min-pages]
+  lisafs.py delete <image> <name-or-fileid> <out-image>
   lisafs.py cdd <system.cdd-file>
   lisafs.py usage <image> <block-trace>
   lisafs.py bootwrite <image> <system.bt_* object file> <out-image>
@@ -643,6 +644,66 @@ class Volume:
             raise LisaFSError(f"file {sfile} ({entry.name}): read-back after replace does not match")
         return new_entry
 
+    def delete_file(self, entry: FileEntry):
+        """Remove `entry` the way the OS's kill does: release its data and hint
+        pages, empty its s-list slot, drop its catalog record, fix MDDF counts."""
+        sfile = entry.fileid
+        hintaddr, _fileaddr, _size, version = self._sentry(sfile)
+        catalog = self._catalog_records()
+        if sfile not in catalog:
+            raise LisaFSError(f"file {sfile} ({entry.name}) has no catalog record")
+        node_page, rec_offset = catalog[sfile][3:5]
+        if version + 1 >= 0x7FFF:
+            raise LisaFSError(f"file {sfile} ({entry.name}): s-list slot version would wrap")
+
+        node = bytearray(b"".join(self.page_data(node_page + i) for i in range(NODE_PAGES)))
+        table_top = NODE_SIZE - NODE_DESC_SIZE
+        nkeys = struct.unpack(">h", node[table_top:table_top + 2])[0]
+        if nkeys < 2:
+            raise LisaFSError(
+                f"file {sfile} ({entry.name}) is the only record in its catalog node; "
+                "merging catalog nodes is not supported")
+        offsets = [struct.unpack(">h", node[table_top - 2 * (i + 1):table_top - 2 * i])[0]
+                   for i in range(nkeys + 1)]
+        index = offsets.index(rec_offset)
+        length = offsets[index + 1] - rec_offset
+        end = offsets[nkeys]
+        node[rec_offset:end] = node[rec_offset + length:end] + bytes(length)
+        new_offsets = offsets[:index + 1] + [off - length for off in offsets[index + 2:]]
+        node[table_top - 2 * (nkeys + 1):table_top] = (
+            b"\0\0" + b"".join(struct.pack(">h", off) for off in reversed(new_offsets)))
+        node[table_top:table_top + 2] = struct.pack(">h", nkeys - 1)
+        self._patch_span(node_page, 0, bytes(node))
+
+        released = [addr + i for addr, count in entry.extents for i in range(count)] + [hintaddr]
+        bitmap = self._read_bitmap()
+        for page in released:
+            if not 0 <= page < self.bitmap_bits or not bitmap[page >> 3] >> (page & 7) & 1:
+                raise LisaFSError(
+                    f"file {sfile} ({entry.name}): page {page} is not marked allocated in the bitmap")
+            bitmap[page >> 3] &= ~(1 << (page & 7))
+            self._write_block(
+                page, build_tag(0, 0x0100, 0, TAG_HAS_CHECKSUM, page, 0, NO_LINK, NO_LINK),
+                self.page_data(page))
+        self._write_bitmap(bitmap)
+
+        slist_page = self.slist_addr + sfile // self.slist_packing
+        slist_off = (sfile % self.slist_packing) * SENTRY_SIZE
+        self._patch_page(slist_page, slist_off, struct.pack(">iiih", 0, 0, 0, version + 1))
+
+        mddf = self.page_data(0)
+        empty_file = struct.unpack(">h", mddf[158:160])[0]
+        filecount = struct.unpack(">h", mddf[176:178])[0]
+        freecount = struct.unpack(">i", mddf[186:190])[0]
+        if filecount < 1:
+            raise LisaFSError("MDDF file count would go negative")
+        self._patch_page(0, 158, struct.pack(">h", min(empty_file, sfile)))
+        self._patch_page(0, 176, struct.pack(">h", filecount - 1))
+        self._patch_page(0, 186, struct.pack(">i", freecount + len(released)))
+
+        if any(e.fileid == sfile for e in self.files()):
+            raise LisaFSError(f"file {sfile} ({entry.name}) is still listed after delete")
+
     def _find_free_run(self, bitmap: bytes, pages: int) -> int:
         run_start, run_len = 0, 0
         for page in range(self.bitmap_bits):
@@ -760,6 +821,18 @@ def cmd_replace(image_path: str, name_or_id: str, contents_path: str, out_path: 
     )
 
 
+def cmd_delete(image_path: str, name_or_id: str, out_path: str) -> None:
+    if os.path.exists(out_path) and os.path.samefile(image_path, out_path):
+        raise LisaFSError("refusing to overwrite the source image; give a different output path")
+    volume = _load_volume(image_path)
+    entry = volume.find(name_or_id)
+    volume.delete_file(entry)
+    with open(out_path, "wb") as f:
+        f.write(volume.image)
+    print(f"deleted file {entry.fileid} ({entry.name}): released {entry.blocks + 1} pages; "
+          f"wrote {out_path}", file=sys.stderr)
+
+
 def cmd_cdd(cdd_path: str) -> None:
     with open(cdd_path, "rb") as f:
         entries = parse_cdd(f.read())
@@ -804,7 +877,7 @@ def cmd_usage(image_path: str, trace_path: str) -> None:
 
 def main(argv: list) -> int:
     commands = {"ls": (cmd_ls, (1,)), "extract": (cmd_extract, (3,)),
-                "replace": (cmd_replace, (4, 5)), "cdd": (cmd_cdd, (1,)),
+                "replace": (cmd_replace, (4, 5)), "delete": (cmd_delete, (3,)), "cdd": (cmd_cdd, (1,)),
                 "usage": (cmd_usage, (2,)), "bootwrite": (cmd_bootwrite, (3,))}
     if len(argv) < 2 or argv[1] not in commands or len(argv) - 2 not in commands[argv[1]][1]:
         print(__doc__, file=sys.stderr)
