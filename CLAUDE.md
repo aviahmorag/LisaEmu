@@ -145,11 +145,15 @@ linkmaps; (3) only then resume the compile-from-source climb.
 hardware, no symbol map, no HLEs/probes):
 - `prebuilt/los_compilation_base.image` boots Apple's loader → kernel →
   LisaBug twice (deliberate `debugmode` stops; type `g` Return each
-  time) → real ProFile driver → `system.shell` draws the
-  **Environments window** on the main screen (2026-12-01).
-- Next: mouse/keyboard input to press Start and launch
-  `shell.Workshop` / `shell.Office System`; then disk write-back, speed,
-  macOS app wiring.
+  time) → real ProFile driver → `system.shell` draws the Environments
+  window → click Start → **Office System desktop** (menu bar, Internal
+  Hard Disk window, icons, clock-not-set alert) (2026-12-01).
+- Next: exercise the desktop (dismiss alert, menus, open icons, launch
+  Workshop); COPS real-time clock; disk write-back to the image file;
+  real-time speed; macOS app wiring; floppy media.
+- Scripted mouse: `LISA_MOUSE="1700:m118/143,1800:d,1806:u,1850:m321/80,1950:d,1956:u"`
+  (relative moves; x moves ~1.25 px per unit, y 1:1; d/u = button).
+  With the key script below and 6000 frames this reaches the desktop.
 - Accurate-mode pieces in place: retrace latch, video page latch,
   PRAM/ProFile driver ID 35, signal-level ProFile (`src/profile.c`),
   MMU contexts + setup decode + bus/address errors, Lisa 2/5 machine ID
