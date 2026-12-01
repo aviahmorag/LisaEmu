@@ -80,7 +80,6 @@ static void test_library_link(void) {
 
     linker_t *lk = calloc(1, sizeof(linker_t));
     linker_init(lk);
-    lk->position_independent = true;
     lk->intrinsic_lib = true;
     lk->lib_segments = segs;
     lk->segment_map = map;
@@ -196,7 +195,6 @@ static void test_library_link_errors(void) {
     static const link_lib_seg_t segs[] = { {"ONE", 20}, {"TWO", 21}, {NULL, 0} };
     linker_t *lk = calloc(1, sizeof(linker_t));
     linker_init(lk);
-    lk->position_independent = true;
     lk->intrinsic_lib = true;
     lk->lib_segments = segs;
     const char *d1[] = {"FIRST"}, *d2[] = {"OTHER"}, *r2[] = {"OTHER", "OTHER"};
@@ -212,7 +210,6 @@ static void test_library_link_errors(void) {
     linker_free(lk);
 
     linker_init(lk);
-    lk->position_independent = true;
     lk->intrinsic_lib = true;
     lk->lib_segments = segs;
     add_module(lk, "m1", code, sizeof(code), "ONE", d1, zero, 1, r2, at2, 2);
@@ -222,7 +219,6 @@ static void test_library_link_errors(void) {
     linker_free(lk);
 
     linker_init(lk);
-    lk->position_independent = true;
     lk->intrinsic_lib = true;
     lk->lib_segments = segs;
     add_module(lk, "m2", other, sizeof(other), "one", d2, zero, 1, NULL, NULL, 0);
@@ -243,7 +239,6 @@ static void test_program_imports(void) {
     static const link_import_t imports[] = { {"%_BEGIN", 0x220204}, {"MAKE_FIL", 0x220100} };
     linker_t *lk = calloc(1, sizeof(linker_t));
     linker_init(lk);
-    lk->position_independent = true;
     lk->imports = imports;
     lk->num_imports = 2;
     cg_symbol_t syms[2];
@@ -270,7 +265,6 @@ static void test_program_imports(void) {
 
     /* Without the import the same reference is unresolved. */
     linker_init(lk);
-    lk->position_independent = true;
     CHECK(linker_load_codegen(lk, "prog", prog, sizeof(prog), syms, 2, rels, 2), "load program");
     lk->modules[0]->is_program = true;
     lk->modules[0]->program_entry_off = 0;

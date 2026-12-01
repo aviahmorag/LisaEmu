@@ -1,0 +1,4 @@
+# sha256 of the main screen page (32,760 bytes at RAM $1F8000) after 6000 frames:
+# the Office System desktop with the Internal Hard Disk window and the
+# clock-not-set alert. Print a boot's hash with `scripts/check_boot.py screen <ram dump>`.
+654e5989adeb8296644da2708a85b6f4be61c248a79b9cc9a615f71dd68f9080

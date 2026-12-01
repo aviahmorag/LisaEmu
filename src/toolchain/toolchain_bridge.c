@@ -1,12 +1,9 @@
 /*
  * LisaEm Toolchain — C Bridge API
  *
- * Orchestrates the full build pipeline:
- *   1. Find all source files in Lisa_Source
- *   2. Compile Pascal files to OBJ
- *   3. Assemble assembly files to OBJ
- *   4. Link OBJ files into executables
- *   5. Build a bootable disk image
+ * Builds every target in compile_targets.c: gathers the target's sources
+ * from Lisa_Source, compiles the Pascal, assembles the assembly, links, and
+ * writes the result as an Apple object file.
  */
 
 #include "toolchain_bridge.h"
@@ -15,8 +12,6 @@
 #include "pascal_codegen.h"
 #include "asm68k.h"
 #include "linker.h"
-#include "diskimage.h"
-#include "bootrom.h"
 #include "toolchain_fileset.h"
 #include "compile_targets.h"
 #include "intrinsic_lib.h"
@@ -26,11 +21,9 @@
 #include <strings.h>
 #include <ctype.h>
 #include <dirent.h>
+#include <errno.h>
 #include <sys/stat.h>
 
-/* HLE address globals — populated during build, read by lisa.c after */
-uint32_t hle_addr_calldriver = 0;
-uint32_t hle_addr_system_error = 0;
 
 /* ========================================================================
  * File discovery
@@ -129,108 +122,6 @@ static int find_source_files(const char *dir, source_file_t *files, int max_file
     }
     closedir(d);
     return count;
-}
-
-/* Scan a Pascal/asm file for $I include directives (either
- * `{$I name}` or `{$Iname}` / `(*$Iname*)` forms). Fills `out` with
- * the included filenames' basenames (in uppercase, without
- * extension) up to max_out entries. Returns count. */
-static int scan_file_for_includes(const char *path, char out[][64], int max_out) {
-    int n = 0;
-    FILE *f = fopen(path, "r");
-    if (!f) return 0;
-    char line[1024];
-    while (fgets(line, sizeof(line), f) && n < max_out) {
-        for (const char *p = line; *p; p++) {
-            /* Match `{$I` or `(*$I` (not followed by 'F' of IFC). */
-            if (p[0] != '$' || (p[1] != 'I' && p[1] != 'i')) continue;
-            /* Check for preceding '{' or '(*' */
-            bool good_prefix = false;
-            if (p > line && p[-1] == '{') good_prefix = true;
-            if (p >= line + 2 && p[-1] == '*' && p[-2] == '(') good_prefix = true;
-            if (!good_prefix) continue;
-            /* Exclude $IFC */
-            if ((p[2] == 'F' || p[2] == 'f') && (p[3] == 'C' || p[3] == 'c')) continue;
-            /* Parse the include filename (can be with or without space after $I). */
-            const char *q = p + 2;
-            while (*q == ' ' || *q == '\t') q++;
-            char inc[256]; int pi = 0;
-            while (*q && *q != '}' && *q != '*' && *q != ' ' && pi < 255) {
-                inc[pi++] = *q++;
-            }
-            inc[pi] = '\0';
-            if (!inc[0]) continue;
-            /* Strip leading dir prefix (e.g. "source/MM1.text" → "MM1.text"). */
-            const char *slash = strrchr(inc, '/');
-            const char *colon = strrchr(inc, ':');
-            const char *sep = slash ? slash : colon;
-            const char *base_inc = sep ? sep + 1 : inc;
-            /* Strip extension. */
-            char bare[64];
-            size_t blen = strlen(base_inc);
-            if (blen >= sizeof(bare)) blen = sizeof(bare) - 1;
-            memcpy(bare, base_inc, blen);
-            bare[blen] = '\0';
-            char *dot = strchr(bare, '.');
-            if (dot) *dot = '\0';
-            /* Uppercase for comparison. */
-            for (char *c = bare; *c; c++) *c = toupper((unsigned char)*c);
-            if (!bare[0]) continue;
-            strncpy(out[n], bare, 63);
-            out[n][63] = '\0';
-            n++;
-            if (n >= max_out) break;
-        }
-    }
-    fclose(f);
-    return n;
-}
-
-/* Build a set of basenames (uppercase, no extension) that are
- * $I-included by OTHER files in the list. These should be skipped
- * from standalone compilation to avoid double-emission. */
-static int build_included_set(const source_file_t *files, int num_files,
-                              char included[][64], int max_included) {
-    int n = 0;
-    char tmp[32][64];
-    for (int i = 0; i < num_files; i++) {
-        int m = scan_file_for_includes(files[i].path, tmp, 32);
-        for (int j = 0; j < m && n < max_included; j++) {
-            /* Dedupe. */
-            bool dup = false;
-            for (int k = 0; k < n; k++) {
-                if (strcmp(included[k], tmp[j]) == 0) { dup = true; break; }
-            }
-            if (!dup) {
-                strncpy(included[n], tmp[j], 63);
-                included[n][63] = '\0';
-                n++;
-            }
-        }
-    }
-    return n;
-}
-
-/* Check if a file's basename matches any entry in the "included" set. */
-static bool file_is_included(const char *path, char included[][64], int n_included) {
-    const char *slash = strrchr(path, '/');
-    const char *base = slash ? slash + 1 : path;
-    /* Extract bare basename — strip "source-" prefix and ".TEXT..." extension. */
-    char bare[64];
-    strncpy(bare, base, sizeof(bare) - 1);
-    bare[sizeof(bare) - 1] = '\0';
-    /* Skip "source-" prefix. */
-    char *b = bare;
-    if (strncasecmp(b, "source-", 7) == 0) b += 7;
-    /* Strip first '.' */
-    char *dot = strchr(b, '.');
-    if (dot) *dot = '\0';
-    /* Uppercase. */
-    for (char *c = b; *c; c++) *c = toupper((unsigned char)*c);
-    for (int i = 0; i < n_included; i++) {
-        if (strcmp(b, included[i]) == 0) return true;
-    }
-    return false;
 }
 
 /* ========================================================================
@@ -422,10 +313,10 @@ static bool order_units_by_uses(source_file_t *files, int num_files) {
  * to wrong overall record size and miscompiled sentinel stores. */
 static bool compile_pascal_file_impl(const char *path, linker_t *lk, bool types_only_pass);
 
-/* True while building a target with compile_target_t.apple_abi. */
-static bool g_apple_abi = false;
-/* The Apple-ABI target being built (segment layout), or NULL. */
-static const compile_target_t *g_apple_target = NULL;
+/* Where Apple's library entry tables are, or NULL. */
+static const char *g_apple_libraries_dir = NULL;
+/* The target being built. */
+static const compile_target_t *g_target = NULL;
 /* Apple ABI: bytes of unit-level variables allocated below A5 so far. */
 static int g_apple_global_top = 0;
 /* Apple ABI: unit ids, stable across the two compile passes. */
@@ -446,7 +337,7 @@ static int apple_unit_id(const char *path) {
 
 /* Intrinsic libraries a program can be linked against: the ones linked
  * so far in this build, and Apple's own (tables written by `lisaobj.py
- * entries` from the reference disk, found through LISAEMU_APPLE_LIBRARIES)
+ * entries` from the reference disk, in the folder given to toolchain_build)
  * for libraries we do not build yet. */
 #define MAX_KNOWN_LIBRARIES 16
 #define MAX_LIBRARY_UNITS 64
@@ -510,7 +401,7 @@ static bool remember_built_library(const compile_target_t *target, const linker_
  * number`, `E name hexaddress`). Returns 1 if loaded, 0 if there is no such
  * file, -1 if the file is malformed. */
 static int load_apple_library(const char *name) {
-    const char *dir = getenv("LISAEMU_APPLE_LIBRARIES");
+    const char *dir = g_apple_libraries_dir;
     if (!dir || !dir[0]) return 0;
     char path[512];
     snprintf(path, sizeof(path), "%s/%s.entries", dir, name);
@@ -592,10 +483,10 @@ static bool string_in_list_nocase(const char *const *list, const char *s) {
  * with Apple's binaries. */
 static void dump_module_code(const char *path, const uint8_t *code, uint32_t size) {
     const char *dir = getenv("LISAEMU_DUMP_MODULES");
-    if (!dir || !dir[0] || !g_apple_target) return;
+    if (!dir || !dir[0]) return;
     const char *slash = strrchr(path, '/');
     char out[768];
-    snprintf(out, sizeof(out), "%s/%s.%s.bin", dir, g_apple_target->name, slash ? slash + 1 : path);
+    snprintf(out, sizeof(out), "%s/%s.%s.bin", dir, g_target->name, slash ? slash + 1 : path);
     FILE *f = fopen(out, "wb");
     if (!f || fwrite(code, 1, size, f) != size) fprintf(stderr, "ERROR: cannot write %s\n", out);
     if (f) fclose(f);
@@ -657,9 +548,8 @@ static bool path_names_module(const char *path, const char *module) {
 
 /* True if `path` is one of the target's interface-only sources. */
 static bool is_interface_only(const char *path) {
-    if (!g_apple_target) return false;
     size_t plen = strlen(path);
-    for (const char *const *f = g_apple_target->interface_only; f && *f; f++) {
+    for (const char *const *f = g_target->interface_only; f && *f; f++) {
         size_t flen = strlen(*f);
         if (plen >= flen && strcmp(path + plen - flen, *f) == 0) return true;
     }
@@ -695,29 +585,25 @@ static bool compile_pascal_file_impl(const char *path, linker_t *lk, bool types_
     }
 
     bool apple_ok = true;
-    if (g_apple_abi) {
-        unit_deps_t *deps = calloc(1, sizeof(unit_deps_t));
-        if (!deps || !read_unit_deps(path, deps)) apple_ok = false;
-        else seed_symbols_from_used_units(&parser.lex, deps);
-        free(deps);
-        parser.lex.strict_symbols = true;
-    }
+    unit_deps_t *deps = calloc(1, sizeof(unit_deps_t));
+    if (!deps || !read_unit_deps(path, deps)) apple_ok = false;
+    else seed_symbols_from_used_units(&parser.lex, deps);
+    free(deps);
+    parser.lex.strict_symbols = true;
 
     ast_node_t *ast = parser_parse(&parser);
 
-    if (g_apple_abi) {
-        if (parser.lex.undefined_symbol[0]) {
-            fprintf(stderr, "%s: error: undefined compile-time symbol '%s'\n",
-                    path, parser.lex.undefined_symbol);
-            apple_ok = false;
-        }
-        if (parser.lex.include_failures > 0 || parser.num_errors > 0) {
-            fprintf(stderr, "%s: error: %d parse errors, %d missing include files\n",
-                    path, parser.num_errors, parser.lex.include_failures);
-            apple_ok = false;
-        }
-        if (ast && ast->name[0] && !record_unit_symbols(ast->name, &parser.lex)) apple_ok = false;
+    if (parser.lex.undefined_symbol[0]) {
+        fprintf(stderr, "%s: error: undefined compile-time symbol '%s'\n",
+                path, parser.lex.undefined_symbol);
+        apple_ok = false;
     }
+    if (parser.lex.include_failures > 0 || parser.num_errors > 0) {
+        fprintf(stderr, "%s: error: %d parse errors, %d missing include files\n",
+                path, parser.num_errors, parser.lex.include_failures);
+        apple_ok = false;
+    }
+    if (ast && ast->name[0] && !record_unit_symbols(ast->name, &parser.lex)) apple_ok = false;
 
     (void)is_startup;
     if (parser.num_errors > 0) {
@@ -736,17 +622,14 @@ static bool compile_pascal_file_impl(const char *path, linker_t *lk, bool types_
         return false;
     }
     codegen_init(cg);
-    if (g_apple_abi) {
-        codegen_set_apple_abi(cg);
-        cg->apple_global_top = &g_apple_global_top;
-        cg->apple_unit_id = apple_unit_id(path);
-        cg->apple_main_program = g_apple_target != NULL;
-        if (cg->apple_unit_id == 0) apple_ok = false;
-        if (g_apple_target && (g_apple_target->lib_segments || g_apple_target->link_libraries)) {
-            /* Code that runs in a user process: intrinsic unit data and a stack the OS grows. */
-            cg->apple_iu_number_of = intrinsic_unit_number;
-            cg->apple_stack_probe = true;
-        }
+    cg->apple_global_top = &g_apple_global_top;
+    cg->apple_unit_id = apple_unit_id(path);
+    cg->apple_main_program = true;
+    if (cg->apple_unit_id == 0) apple_ok = false;
+    if ((g_target->lib_segments || g_target->link_libraries)) {
+        /* Code that runs in a user process: intrinsic unit data and a stack the OS grows. */
+        cg->apple_iu_number_of = intrinsic_unit_number;
+        cg->apple_stack_probe = true;
     }
     strncpy(cg->current_file, path, sizeof(cg->current_file) - 1);
     cg->imported_globals = shared_globals;
@@ -901,7 +784,7 @@ skip_type_export:;
         }
     }
 
-    if (g_apple_abi && !types_only_pass) {
+    if (!types_only_pass) {
         /* Whatever no procedure extent covers (the main program body) is
          * the blank segment. */
         uint32_t covered = 0;
@@ -923,7 +806,7 @@ skip_type_export:;
             lk->modules[lk->num_modules - 1]->is_kernel = false;
         if (ok && lk->num_modules > 0 && ast && ast->type == AST_PROGRAM)
             lk->modules[lk->num_modules - 1]->is_program = true;
-        if (ok && target_is_segmented(g_apple_target)) {
+        if (ok && target_is_segmented(g_target)) {
             /* One piece per top-level routine, in its {$S} segment. */
             link_piece_t *pieces = calloc((size_t)cg->num_seg_extents + 1, sizeof(link_piece_t));
             if (!pieces) ok = false;
@@ -935,12 +818,12 @@ skip_type_export:;
             if (ok) ok = linker_set_module_pieces(lk, lk->num_modules - 1, pieces, cg->num_seg_extents);
             free(pieces);
         }
-        if (ok && g_apple_target && ast && ast->type == AST_PROGRAM)
+        if (ok && ast && ast->type == AST_PROGRAM)
             lk->modules[lk->num_modules - 1]->program_entry_off = cg->program_entry;
-        if (ok && g_apple_target && g_apple_target->lib_segments && ast && ast->type == AST_UNIT)
+        if (ok && g_target->lib_segments && ast && ast->type == AST_UNIT)
             export_interface_routines(lk, ast);
     }
-    if (g_apple_target && g_apple_target->lib_segments && !types_only_pass && ast && ast->type == AST_UNIT) {
+    if (g_target->lib_segments && !types_only_pass && ast && ast->type == AST_UNIT) {
         if (g_num_lib_units >= MAX_LIB_UNITS) {
             fprintf(stderr, "ERROR: more than %d units in a library\n", MAX_LIB_UNITS);
             apple_ok = false;
@@ -951,7 +834,7 @@ skip_type_export:;
             g_num_lib_units++;
         }
     }
-    if (g_apple_abi && (cg->num_errors > 0 || !apple_ok)) ok = false;
+    if ((cg->num_errors > 0 || !apple_ok)) ok = false;
 
     codegen_free(cg);
     free(cg);
@@ -968,7 +851,7 @@ static void note_pascaldefs_equates(const asm68k_t *as);
  * procedure that follows in the source. Only single-segment Apple-ABI
  * links model this. */
 static bool asm_symbol_in_empty_proc(const asm68k_t *as, const asm_symbol_t *s) {
-    if (!g_apple_target || target_is_segmented(g_apple_target) || s->external || !s->defined) return false;
+    if (target_is_segmented(g_target) || s->external || !s->defined) return false;
     int i = s->proc_index;
     if (i < 0 || i >= as->num_proc_starts) return false;
     uint32_t end = i + 1 < as->num_proc_starts ? as->proc_starts[i + 1] : as->output_size;
@@ -1042,7 +925,6 @@ static bool assemble_file(const char *path, linker_t *lk, const char *source_roo
     asm68k_t *as = calloc(1, sizeof(asm68k_t));
     if (!as) return false;
     asm68k_init(as);
-    as->pc_relative_refs = g_apple_abi;
 
     /* Set base dir for includes */
     char *slash = strrchr(path, '/');
@@ -1065,8 +947,8 @@ static bool assemble_file(const char *path, linker_t *lk, const char *source_roo
     }
 
     bool ok = asm68k_assemble_file(as, path);
-    if (ok && g_apple_target && g_apple_target->segment_order) note_pascaldefs_equates(as);
-    if (ok && g_apple_abi) {
+    if (ok && g_target->segment_order) note_pascaldefs_equates(as);
+    if (ok) {
         /* Code before the first .SEG is the blank segment. */
         uint32_t at = 0;
         const char *seg = "";
@@ -1143,12 +1025,12 @@ static bool assemble_file(const char *path, linker_t *lk, const char *source_roo
         dump_module_code(path, asm68k_get_output(as, NULL), as->output_size);
         if (lk->num_modules > 0 && !is_kernel_module(path))
             lk->modules[lk->num_modules - 1]->is_kernel = false;
-        if (g_apple_abi && !loaded) ok = false;
-        if (ok && target_is_segmented(g_apple_target)) {
+        if (!loaded) ok = false;
+        if (ok && target_is_segmented(g_target)) {
             /* The module's CHANGESEG segment up to the first .SEG, then
              * one piece per .SEG range. */
             const char *seg = "";
-            for (const char *const *m = g_apple_target->asm_segments; m && m[0]; m += 2)
+            for (const char *const *m = g_target->asm_segments; m && m[0]; m += 2)
                 if (path_names_module(path, m[0])) seg = m[1];
             link_piece_t *pieces = calloc((size_t)as->num_seg_marks + 1, sizeof(link_piece_t));
             if (!pieces) ok = false;
@@ -1168,11 +1050,11 @@ static bool assemble_file(const char *path, linker_t *lk, const char *source_roo
             if (ok) ok = linker_set_module_pieces(lk, lk->num_modules - 1, pieces, np);
             free(pieces);
         }
-        if (ok && g_apple_target && !target_is_segmented(g_apple_target))
+        if (ok && !target_is_segmented(g_target))
             ok = set_asm_proc_pieces(lk, lk->num_modules - 1, as) && load_empty_procs(lk, path, as);
         /* Every .PROC, .FUNC and .DEF name of a library's assembly is an entry. */
-        for (int i = 0; ok && g_apple_target && g_apple_target->lib_segments && i < nsyms; i++)
-            if (!syms[i].is_external && !string_in_list_nocase(g_apple_target->unexported, syms[i].name) &&
+        for (int i = 0; ok && g_target->lib_segments && i < nsyms; i++)
+            if (!syms[i].is_external && !string_in_list_nocase(g_target->unexported, syms[i].name) &&
                 !linker_export_symbol(lk, syms[i].name, false)) {
                 fprintf(stderr, "ERROR: %s: cannot export '%s'\n", path, syms[i].name);
                 ok = false;
@@ -1721,8 +1603,9 @@ static int gather_explicit_sources(const compile_target_t *target, const char *s
         bool supplied = string_in_list(target->supplied_files, *f);
         if (stat(path, &st) != 0) {
             if (supplied) {
-                fprintf(stderr, "TARGET '%s' NOT BUILT: %s is missing. Apple's release does not contain "
-                        "this source; see docs/SUBSTITUTION.md.\n", target->name, path);
+                fprintf(stderr, "ERROR: target %s: %s is missing. Apple's release does not contain this "
+                        "source; ours is in the project's gapfill folder, which must sit next to the "
+                        "source folder.\n", target->name, path);
                 return -2;
             }
             fprintf(stderr, "ERROR: target %s: source file %s not found\n", target->name, path);
@@ -1748,8 +1631,9 @@ static int gather_explicit_sources(const compile_target_t *target, const char *s
         struct stat st;
         snprintf(path, sizeof(path), "%s/%s", source_dir, ex->append ? ex->append : ex->file);
         if (ex->append && stat(path, &st) != 0) {
-            fprintf(stderr, "TARGET '%s' NOT BUILT: %s is missing. Apple's release does not contain "
-                    "this source; see docs/SUBSTITUTION.md.\n", target->name, path);
+            fprintf(stderr, "ERROR: target %s: %s is missing. Apple's release does not contain this "
+                    "source; ours is in the project's gapfill folder, which must sit next to the "
+                    "source folder.\n", target->name, path);
             return -2;
         }
         snprintf(path, sizeof(path), "%s/%s.TEXT", derived_dir, ex->module);
@@ -1780,36 +1664,24 @@ bool toolchain_validate_source(const char *source_dir) {
 
 build_result_t toolchain_build(const char *source_dir,
                                 const char *output_dir,
+                                const char *apple_libraries_dir,
                                 build_progress_fn progress) {
     build_result_t result;
     memset(&result, 0, sizeof(result));
+    g_apple_libraries_dir = apple_libraries_dir;
 
-    g_apple_abi = false;
-
-    /* Validate source directory */
     if (!toolchain_validate_source(source_dir)) {
         snprintf(result.error_message, sizeof(result.error_message),
                  "Invalid source directory: expected LISA_OS subdirectory");
         return result;
     }
 
-    /* Create output + bundle + rom directories up front so every subsequent
-     * write has a home. Layout produced by a build:
-     *   <output>/LisaOS.lisa/profile.image          (disk)
-     *   <output>/LisaOS.lisa/linked.bin             (raw linker output)
-     *   <output>/LisaOS.lisa/linked.map             (symbol map)
-     *   <output>/LisaOS.lisa/hle_addrs.txt          (HLE wiring for the app)
-     *   <output>/rom/lisa_boot.rom                  (shared boot ROM)
-     * The .lisa folder is declared a macOS package type so it shows up as
-     * one file in Finder and in the Open dialog. The ROM lives outside the
-     * bundle because it's shared across every bundle the user creates. */
-    char bundle_dir[512];
-    char rom_dir[512];
-    mkdir(output_dir, 0755);
-    snprintf(bundle_dir, sizeof(bundle_dir), "%s/LisaOS.lisa", output_dir);
-    snprintf(rom_dir, sizeof(rom_dir), "%s/rom", output_dir);
-    (void)mkdir(bundle_dir, 0755);
-    (void)mkdir(rom_dir, 0755);
+    /* Each target's files go to <output>/<target name>/. */
+    if (mkdir(output_dir, 0755) != 0 && errno != EEXIST) {
+        snprintf(result.error_message, sizeof(result.error_message),
+                 "Cannot create the output folder %s", output_dir);
+        return result;
+    }
 
     if (progress) progress("Finding source files...", 0, 100);
 
@@ -1820,83 +1692,44 @@ build_result_t toolchain_build(const char *source_dir,
         return result;
     }
 
-    /* Phase-2 Step 2: iterate every compile target in ALL_TARGETS.
-     *
-     * - Primary target (index 0, SYSTEM.OS) drives disk-image layout
-     *   and writes its outputs to both <bundle>/ (legacy paths for
-     *   main_sdl.c + the lisaOS app) and <bundle>/<target->name>/
-     *   (new per-target layout).
-     * - Subsequent targets (BT_PROFILE, later CD_PROFILE, libs, apps)
-     *   write only to <bundle>/<target->name>/. Placement on disk is
-     *   Phase 2 Step 3.
-     *
-     * shared_types / shared_globals / shared_proc_sigs are
-     * intentionally NOT reset between targets: later targets
-     * (e.g. LOADER, which $U-imports driverdefs / sysglobal /
-     * proc_prims / etc.) need the type definitions built up during
-     * the first target's compile to resolve their interface
-     * references.
-     *
-     * Per target we allocate a fresh linker_t so each target's
-     * linked blob is independent. The primary's linker_t is retained
-     * past the loop for disk-image assembly; non-primary linker_t's
-     * are freed at end-of-iteration. */
-    linker_t *primary_lk = NULL;
-    linker_t *bt_profile_lk = NULL;   /* saved across loop for boot-track + disk file */
-    linker_t *cd_profile_lk = NULL;   /* saved across loop for SYSTEM.CD_PROFILE disk file */
+    /* Each target is compiled on its own: only its own interface units
+     * define its types, constants and signatures. */
+    int targets_built = 0;
     const compile_target_t *const *all_targets = compile_targets_all();
     forget_libraries();
     for (int ti = 0; all_targets[ti]; ti++) {
     const compile_target_t *target = all_targets[ti];
-    bool is_primary = (ti == 0);
-    if (target->opt_in_env) {
-        const char *opt = getenv(target->opt_in_env);
-        if (!opt || strcmp(opt, "1") != 0) {
-            fprintf(stderr, "\n=== COMPILE TARGET %d: %s — skipped (set %s=1 to build it) ===\n",
-                    ti, target->name, target->opt_in_env);
-            continue;
-        }
-    }
     fprintf(stderr, "\n=== COMPILE TARGET %d: %s ===\n", ti, target->name);
 
-    if (g_apple_abi && !target->apple_abi) {
+    g_target = target;
+    g_listed_modules = target->modules;
+    g_apple_global_top = 0;
+    g_num_apple_units = 0;
+    memset(g_pascaldefs_seen, 0, sizeof(g_pascaldefs_seen));
+    num_shared_types = 0;
+    num_shared_globals = 0;
+    num_shared_proc_sigs = 0;
+    num_unit_symtabs = 0;
+    num_seg_totals = 0;
+    g_num_lib_units = 0;
+
+    char target_dir[512];
+    snprintf(target_dir, sizeof(target_dir), "%s/%s", output_dir, target->name);
+    if (mkdir(target_dir, 0755) != 0 && errno != EEXIST) {
         snprintf(result.error_message, sizeof(result.error_message),
-                 "target %s: legacy-ABI targets must precede Apple-ABI targets", target->name);
+                 "Cannot create the output folder %s", target_dir);
         free(files);
         return result;
     }
-    g_apple_abi = target->apple_abi;
-    g_apple_target = target->apple_abi ? target : NULL;
-    g_listed_modules = target->apple_abi ? target->modules : NULL;
-    if (g_apple_abi) {
-        g_apple_global_top = 0;
-        g_num_apple_units = 0;
-        memset(g_pascaldefs_seen, 0, sizeof(g_pascaldefs_seen));
-        /* Hermetic: only this target's own interface units may define its
-         * types, constants and signatures. Tables left by earlier targets
-         * hold legacy-ABI layouts. */
-        num_shared_types = 0;
-        num_shared_globals = 0;
-        num_shared_proc_sigs = 0;
-        num_unit_symtabs = 0;
-        num_seg_totals = 0;
-        g_num_lib_units = 0;
-    }
-
-    /* Per-target subdirectory under the .lisa bundle. Safe: even if
-     * SYSTEM.OS is still the only one fully wired end-to-end, the
-     * per-target subdir makes artifacts inspectable. */
-    char target_dir[512];
-    snprintf(target_dir, sizeof(target_dir), "%s/%s", bundle_dir, target->name);
-    (void)mkdir(target_dir, 0755);
 
     int num_files = 0;
     if (target->source_files) {
         num_files = gather_explicit_sources(target, source_dir, target_dir, files, MAX_SOURCE_FILES);
-        if (num_files == -2) continue;
         if (num_files < 0) {
             snprintf(result.error_message, sizeof(result.error_message),
-                     "target %s: cannot gather its sources", target->name);
+                     num_files == -2
+                         ? "target %s needs the project's gapfill folder next to the source folder"
+                         : "target %s: cannot gather its sources", target->name);
             free(files);
             return result;
         }
@@ -1911,19 +1744,10 @@ build_result_t toolchain_build(const char *source_dir,
                                        MAX_SOURCE_FILES - num_cand);
     }
 
-    /* Strict mode = compile only files matching target->modules[].
-     * Comes from either the compile_target_t's .strict field (set
-     * per target in compile_targets.c) or the env var
-     * LISAEMU_STRICT_MODULES=1 (global override for debugging). */
-    const char *strict_env = getenv("LISAEMU_STRICT_MODULES");
-    bool strict = target->strict || (strict_env && strict_env[0] == '1');
-
     int modules_requested = 0;
     while (target->modules[modules_requested]) modules_requested++;
 
-    if (target->source_files) {
-        /* The list is the file set. */
-    } else if (strict) {
+    if (!target->source_files) {
         /* Filter candidates through the module list. */
         for (int c = 0; c < num_cand; c++) {
             const char *slash = strrchr(candidates[c].path, '/');
@@ -1951,40 +1775,8 @@ build_result_t toolchain_build(const char *source_dir,
                 fprintf(stderr, "  [keep] %s (matches %s)\n", base, matched_mod);
             }
         }
-        fprintf(stderr, "COMPILE TARGET '%s' [STRICT]: %d modules, %d files matched (from %d candidates)\n",
+        fprintf(stderr, "COMPILE TARGET '%s': %d modules, %d files matched (from %d candidates)\n",
                 target->name, modules_requested, num_files, num_cand);
-    } else {
-        /* P60: skip files that are $I-included by other files on the
-         * list. Otherwise they'd be compiled twice (once standalone,
-         * once inline via $I-expansion in the parent), causing symbol
-         * duplication / placement drift. */
-        static char included_set[256][64];
-        int n_included = build_included_set(candidates, num_cand,
-                                             included_set, 256);
-        int skipped = 0, excluded = 0;
-        for (int c = 0; c < num_cand; c++) {
-            if (file_is_included(candidates[c].path, included_set, n_included)) {
-                skipped++;
-                continue;
-            }
-            if (target->exclude_modules) {
-                const char *base = strrchr(candidates[c].path, '/');
-                base = base ? base + 1 : candidates[c].path;
-                bool excl = false;
-                for (const char *const *ex = target->exclude_modules; *ex; ex++) {
-                    if (strcasestr(base, *ex) != NULL) {
-                        excl = true;
-                        excluded++;
-                        break;
-                    }
-                }
-                if (excl) continue;
-            }
-            if (num_files < MAX_SOURCE_FILES)
-                files[num_files++] = candidates[c];
-        }
-        fprintf(stderr, "COMPILE TARGET '%s' [LOOSE]: %d modules requested, %d source files (%d skipped as $I-included, %d excluded)\n",
-                target->name, modules_requested, num_files, skipped, excluded);
     }
     free(candidates);
 
@@ -2011,7 +1803,7 @@ build_result_t toolchain_build(const char *source_dir,
             }
         }
 
-    if (g_apple_abi && !order_units_by_uses(files, num_files)) {
+    if (!order_units_by_uses(files, num_files)) {
         snprintf(result.error_message, sizeof(result.error_message),
                  "target %s: cannot order units by their USES clauses", target->name);
         free(files);
@@ -2023,26 +1815,28 @@ build_result_t toolchain_build(const char *source_dir,
     /* Create linker */
     linker_t *lk = calloc(1, sizeof(linker_t));
     linker_init(lk);
-    lk->position_independent = g_apple_abi;
-    lk->segmented = g_apple_abi && target->segment_order;
+    lk->segmented = target->segment_order != NULL;
     lk->segment_order = target->segment_order;
     link_import_t *imports = NULL;
     {
         const char *missing = NULL;
         if (!gather_imports(target, &imports, &lk->num_imports, &missing)) {
-            fprintf(stderr, "TARGET '%s' NOT BUILT: it links against %s, which was not built and whose "
-                    "entry table is not in LISAEMU_APPLE_LIBRARIES (`make substituted-image` provides it).\n",
-                    target->name, missing);
+            snprintf(result.error_message, sizeof(result.error_message),
+                     "target %s links against %s, which was not built and whose entry table "
+                     "(%s.entries) is not in the Apple libraries folder; `make disk` provides it",
+                     target->name, missing, missing);
+            fprintf(stderr, "ERROR: %s\n", result.error_message);
             linker_free(lk);
             free(lk);
-            continue;
+            free(files);
+            return result;
         }
         lk->imports = imports;
         int max_unit = 0;
         if (target->link_libraries && library_unit_count(target, &max_unit) > 0)
             lk->jt_a5_extra = 4 * max_unit;
     }
-    lk->intrinsic_lib = g_apple_abi && target->lib_segments;
+    lk->intrinsic_lib = target->lib_segments != NULL;
     /* target_seg_t and link_lib_seg_t are the same {name, number} pair. */
     lk->lib_segments = (const link_lib_seg_t *)target->lib_segments;
     lk->segment_map = target->segment_map;
@@ -2099,201 +1893,9 @@ build_result_t toolchain_build(const char *source_dir,
         if (i == startup_idx) continue;
         compile_pascal_file_impl(files[i].path, lk, true);
     }
-    /* An assembly boot entry has no Pascal declarations to pre-scan; the
-     * legacy targets tolerate the parse errors, an Apple-ABI build must not. */
-    if (startup_idx >= 0 && !(g_apple_abi && files[startup_idx].is_assembly)) {
+    /* An assembly boot entry has no Pascal declarations to pre-scan. */
+    if (startup_idx >= 0 && !files[startup_idx].is_assembly) {
         compile_pascal_file_impl(files[startup_idx].path, lk, true);
-    }
-    /* P80b: after the pre-pass, all types are in shared_types but record
-     * field sizes may be wrong — types compiled early couldn't resolve
-     * types defined later (e.g., MMRB's semaphore fields defaulted to
-     * size 2 because the semaphore type wasn't defined yet).
-     * Fix: re-resolve field types by name and recompute record layouts.
-     * Iterate until stable — transitive dependencies may require multiple
-     * passes (e.g., record A has field of type record B, which itself
-     * had unresolved fields). */
-    /* Apple-ABI targets lay records out in the codegen (apple_layout_record)
-     * and compile their interface units in dependency order; this legacy
-     * re-layout would overwrite those offsets. */
-    if (!g_apple_abi) {
-        int total_fixups = 0;
-        for (int pass = 0; pass < 5; pass++) {  /* max 5 iterations */
-            int fixups = 0;
-            for (int ti = 0; ti < num_shared_types; ti++) {
-                type_desc_t *t = &shared_types[ti];
-                if (t->kind != TK_RECORD || t->num_fields == 0) continue;
-                /* Phase 1: re-resolve any NULL field types */
-                for (int fi = 0; fi < t->num_fields; fi++) {
-                    if (!t->fields[fi].type && t->fields[fi].type_name[0]) {
-                        /* Look up type by name (8-char significant) */
-                        for (int si = 0; si < num_shared_types; si++) {
-                            const char *a = shared_types[si].name;
-                            const char *b = t->fields[fi].type_name;
-                            int n = 0;
-                            while (*a && *b) {
-                                if (toupper((unsigned char)*a) != toupper((unsigned char)*b)) break;
-                                a++; b++; if (++n >= 8) break;
-                            }
-                            if (n >= 8 || *a == *b) {
-                                t->fields[fi].type = &shared_types[si];
-                                break;
-                            }
-                        }
-                    }
-                }
-                /* Phase 2: recompute field offsets (even if no NULL types were
-                 * found — a field's type may have changed size since last pass).
-                 * P82: variant-aware. variant_arm==0 is fixed; 1..N are variant
-                 * arms that overlap at variant_start. Without this, variant
-                 * records like codesdb (memchain + variants) get laid out
-                 * linearly, bloating total size and shifting later field
-                 * offsets (freechain was landing at the wrong offset so
-                 * FIND_FREE returned garbage pointers). */
-                int offset = 0;
-                int variant_start = -1;
-                int variant_max_end = 0;
-                int prev_arm = 0;
-                /* P87d: bit cursor parallel to offset; only consulted for
-                 * packed records. See the matching block in
-                 * pascal_codegen.c AST_TYPE_RECORD for the algorithm. */
-                int bit_cursor = 0;
-                /* P87d: only bit-pack packed records that contain at least
-                 * one Tnibble — see resolver comment for rationale. */
-                bool record_has_nibble = false;
-                /* P90: see pascal_codegen.c resolver — packed variant records
-                 * must pack booleans to 1 byte so variant arms overlap cleanly
-                 * (c_ne in PMEM). A field's variant_arm != 0 marks variant
-                 * membership; any such field signals the record has a variant
-                 * part. */
-                bool record_has_variant = false;
-                if (t->is_packed) {
-                    for (int fi2 = 0; fi2 < t->num_fields; fi2++) {
-                        type_desc_t *ft2 = t->fields[fi2].type;
-                        if (ft2 && ft2->kind == TK_SUBRANGE &&
-                            ft2->range_low == 0 && ft2->range_high == 15) {
-                            record_has_nibble = true;
-                        }
-                        if (t->fields[fi2].variant_arm != 0) {
-                            record_has_variant = true;
-                        }
-                    }
-                }
-                for (int fi = 0; fi < t->num_fields; fi++) {
-                    int arm = t->fields[fi].variant_arm;
-                    if (arm != 0 && prev_arm == 0) {
-                        /* Entering the variant region at this field */
-                        if (offset % 2) offset++;
-                        variant_start = offset;
-                        variant_max_end = offset;
-                        bit_cursor = offset * 8;
-                    } else if (arm != 0 && arm != prev_arm) {
-                        /* Crossed an arm boundary — reset to variant_start */
-                        if (offset > variant_max_end) variant_max_end = offset;
-                        offset = variant_start;
-                        bit_cursor = offset * 8;
-                    } else if (arm == 0 && prev_arm != 0) {
-                        /* Exited the variant region (unusual — fixed after variant) */
-                        if (offset > variant_max_end) variant_max_end = offset;
-                        offset = variant_max_end;
-                        bit_cursor = offset * 8;
-                        variant_start = -1;
-                    }
-                    prev_arm = arm;
-                    int fs = t->fields[fi].type ? t->fields[fi].type->size : 2;
-                    /* P87c: packed records with nibble-packed fields pack
-                     * booleans to 1 byte (then bit-packed below). Gated on
-                     * record_has_nibble to keep boolean-only packed
-                     * records (segstates etc.) at the pre-P87c 2-byte
-                     * layout that matches hand-coded asm pins. */
-                    if ((record_has_nibble || record_has_variant) && t->fields[fi].type &&
-                        t->fields[fi].type->kind == TK_BOOLEAN && fs == 2)
-                        fs = 1;
-                    if (t->fields[fi].type && t->fields[fi].type->kind == TK_STRING && (fs % 2)) fs++;
-                    /* P87d: packed bit-field placement — booleans (1 bit)
-                     * and Tnibble-sized subranges (0..15, 4 bits). Mirrors
-                     * the resolver in pascal_codegen.c. Gated on
-                     * record_has_nibble to leave boolean-only packed
-                     * records untouched (segstates etc.). */
-                    int packed_bits = 0;
-                    if (record_has_nibble && t->fields[fi].type) {
-                        type_desc_t *ft = t->fields[fi].type;
-                        if (ft->kind == TK_BOOLEAN) {
-                            packed_bits = 1;
-                        } else if (ft->kind == TK_SUBRANGE &&
-                                   ft->range_low == 0 && ft->range_high == 15) {
-                            packed_bits = 4;
-                        }
-                    }
-                    /* P82c/P85c: TK_BYTE/TK_CHAR keep pair-pack; only INLINE
-                     * byte-subranges widen at even offsets. A field is inline
-                     * iff its type_name is empty (no named type reference). */
-                    int widen_sub = 0;
-                    /* P85c: narrowed to PCB (see pascal_codegen.c comment). */
-                    int is_inline_sub = (t->fields[fi].type_name[0] == '\0') &&
-                                        (strcasecmp(t->name, "PCB") == 0);
-                    if (packed_bits == 0 && fs == 1 && t->fields[fi].type &&
-                        (t->fields[fi].type->kind == TK_BYTE || t->fields[fi].type->kind == TK_CHAR ||
-                         (t->fields[fi].type->kind == TK_SUBRANGE && is_inline_sub))) {
-                        int should_widen = 1;
-                        if (!is_inline_sub) {
-                            int next_is_byte = 0;
-                            if (fi + 1 < t->num_fields && t->fields[fi + 1].type) {
-                                type_desc_t *nft = t->fields[fi + 1].type;
-                                if (nft->size == 1 &&
-                                    (nft->kind == TK_BYTE || nft->kind == TK_CHAR ||
-                                     nft->kind == TK_SUBRANGE || nft->kind == TK_ENUM))
-                                    next_is_byte = 1;
-                            }
-                            if (next_is_byte) should_widen = 0;
-                        }
-                        if (should_widen && (offset % 2) == 0) {
-                            fs = 2;
-                            if (is_inline_sub) widen_sub = 1;
-                        }
-                    }
-                    if (fs >= 2 && (offset % 2) && !t->is_packed) offset++;
-                    if (packed_bits > 0) {
-                        int byte_idx = bit_cursor / 8;
-                        int bit_in_byte = bit_cursor % 8;
-                        if (bit_in_byte + packed_bits > 8) {
-                            byte_idx++;
-                            bit_in_byte = 0;
-                            bit_cursor = byte_idx * 8;
-                        }
-                        t->fields[fi].offset = byte_idx;
-                        t->fields[fi].bit_offset = (unsigned char)(8 - bit_in_byte - packed_bits);
-                        t->fields[fi].bit_width = (unsigned char)packed_bits;
-                        bit_cursor += packed_bits;
-                        if (byte_idx + 1 > offset) offset = byte_idx + 1;
-                    } else {
-                        if (t->is_packed && (bit_cursor % 8)) {
-                            bit_cursor = (bit_cursor + 7) & ~7;
-                            if (bit_cursor / 8 > offset) offset = bit_cursor / 8;
-                        }
-                        t->fields[fi].offset = offset + (widen_sub ? 1 : 0);
-                        t->fields[fi].bit_offset = 0;
-                        t->fields[fi].bit_width = 0;
-                        offset += fs;
-                        if (t->is_packed) bit_cursor = offset * 8;
-                    }
-                }
-                /* If we were in a variant region at end, finalize it */
-                if (prev_arm != 0) {
-                    if (offset > variant_max_end) variant_max_end = offset;
-                    offset = variant_max_end;
-                }
-                if (offset % 2) offset++;
-                if (offset != t->size) {
-                    fixups++;
-                    t->size = offset;
-                }
-            }
-            total_fixups += fixups;
-            if (fixups == 0) break;  /* stable — no more changes */
-            fprintf(stderr, "Pre-pass fixup round %d: recomputed %d record layouts\n", pass + 1, fixups);
-        }
-        if (total_fixups > 0)
-            fprintf(stderr, "Pre-pass fixup total: %d records corrected\n", total_fixups);
     }
     fprintf(stderr, "Types-only pre-pass complete: %d shared types, %d shared globals (constants)\n",
             num_shared_types, num_shared_globals);
@@ -2355,7 +1957,7 @@ build_result_t toolchain_build(const char *source_dir,
     }
 
     fprintf(stderr, "Pascal: %d/%d succeeded, %d failed\n", pascal_ok, pascal_count, pascal_fail);
-    result.files_compiled = pascal_ok;
+    result.files_compiled += pascal_ok;
 
     /* Phase 2: Assemble assembly files. If the target's boot-entry is
      * an asm module, skip it here and compile it last below. */
@@ -2399,17 +2001,17 @@ build_result_t toolchain_build(const char *source_dir,
         }
     }
     fprintf(stderr, "Assembly: %d/%d succeeded\n", asm_ok, asm_count);
-    result.files_assembled = asm_ok;
+    result.files_assembled += asm_ok;
 
     if (progress) progress("Linking...", 60, 100);
 
     /* Phase 3: Link */
     bool link_ok = linker_link(lk);
     if (link_ok) {
-        result.files_linked = lk->num_modules;
+        result.files_linked += lk->num_modules;
     }
 
-    if (g_apple_abi && num_seg_totals > 1) {
+    if (num_seg_totals > 1) {
         uint32_t total = 0;
         fprintf(stderr, "=== CODE BY SEGMENT (%s; before dead-module removal) ===\n", target->name);
         for (int i = 0; i < num_seg_totals; i++) {
@@ -2420,506 +2022,83 @@ build_result_t toolchain_build(const char *source_dir,
         fprintf(stderr, "  %-12s %7u bytes\n=== END CODE BY SEGMENT ===\n", "total", total);
     }
 
-    if (g_apple_abi) {
-        /* No partial output: a driver with a miscompiled or missing piece
-         * must never reach a disk. */
-        uint32_t code_size = 0;
-        uint32_t obj_size = 0;
-        uint8_t *obj = NULL;
-        bool sources_ok = pascal_fail == 0 && asm_ok == asm_count;
-        if (target->lib_segments) {
-            if (link_ok && sources_ok) {
-                char map_path[512];
-                snprintf(map_path, sizeof(map_path), "%s/segments.map", target_dir);
-                if (!linker_write_segment_map(lk, map_path)) link_ok = false;
-                for (int i = 0; i < lk->num_out_segs; i++) code_size += lk->out_segs[i].size;
-                obj = build_library_file(target, lk, &obj_size);
-                if (obj && !remember_built_library(target, lk)) { free(obj); obj = NULL; }
-            }
-        } else if (target->segment_order) {
-            /* PASCALDEFS describes the kernel's globals; a user program has none of them. */
-            int layout_errors = sources_ok && !target->link_libraries ? check_pascaldefs_layout() : 0;
-            if (link_ok && sources_ok && layout_errors == 0) {
-                /* The map comes first: it is what explains a segment that is too big. */
-                char map_path[512];
-                snprintf(map_path, sizeof(map_path), "%s/segments.map", target_dir);
-                if (!linker_write_segment_map(lk, map_path)) link_ok = false;
-                const char *dump = getenv("LISAEMU_DUMP_SEGMENTS");
-                for (int i = 0; dump && dump[0] == '1' && i < lk->num_out_segs; i++) {
-                    char seg_path[512];
-                    snprintf(seg_path, sizeof(seg_path), "%s/seg%02d.bin", target_dir, i + 1);
-                    FILE *sf = fopen(seg_path, "wb");
-                    if (!sf || fwrite(lk->out_segs[i].code, 1, lk->out_segs[i].size, sf) != lk->out_segs[i].size)
-                        fprintf(stderr, "ERROR: cannot write %s\n", seg_path);
-                    if (sf) fclose(sf);
-                }
-            }
-            if (link_ok && sources_ok && layout_errors == 0) {
-                for (int i = 0; i < lk->num_out_segs; i++) code_size += lk->out_segs[i].size;
-                obj = build_kernel_object(lk, ((uint32_t)g_apple_global_top + 1) & ~1u, target, &obj_size);
-                fprintf(stderr, "TARGET '%s': %d bytes of unit-level variables, %d jump-table entries\n",
-                        target->name, g_apple_global_top, lk->num_jt);
-            }
-        } else {
-            const uint8_t *code = link_ok ? linker_get_output(lk, &code_size) : NULL;
-            if (code && sources_ok) {
-                uint32_t data_size = ((uint32_t)g_apple_global_top + 1) & ~1u;
-                obj = build_driver_object(code, code_size, lk->program_entry, data_size, target, &obj_size);
-                fprintf(stderr, "TARGET '%s': %u bytes of variables, main program at code offset $%X\n",
-                        target->name, data_size, lk->program_entry);
+    /* No partial output: a driver with a miscompiled or missing piece
+     * must never reach a disk. */
+    uint32_t code_size = 0;
+    uint32_t obj_size = 0;
+    uint8_t *obj = NULL;
+    bool sources_ok = pascal_fail == 0 && asm_ok == asm_count;
+    if (target->lib_segments) {
+        if (link_ok && sources_ok) {
+            char map_path[512];
+            snprintf(map_path, sizeof(map_path), "%s/segments.map", target_dir);
+            if (!linker_write_segment_map(lk, map_path)) link_ok = false;
+            for (int i = 0; i < lk->num_out_segs; i++) code_size += lk->out_segs[i].size;
+            obj = build_library_file(target, lk, &obj_size);
+            if (obj && !remember_built_library(target, lk)) { free(obj); obj = NULL; }
+        }
+    } else if (target->segment_order) {
+        /* PASCALDEFS describes the kernel's globals; a user program has none of them. */
+        int layout_errors = sources_ok && !target->link_libraries ? check_pascaldefs_layout() : 0;
+        if (link_ok && sources_ok && layout_errors == 0) {
+            /* The map comes first: it is what explains a segment that is too big. */
+            char map_path[512];
+            snprintf(map_path, sizeof(map_path), "%s/segments.map", target_dir);
+            if (!linker_write_segment_map(lk, map_path)) link_ok = false;
+            const char *dump = getenv("LISAEMU_DUMP_SEGMENTS");
+            for (int i = 0; dump && dump[0] == '1' && i < lk->num_out_segs; i++) {
+                char seg_path[512];
+                snprintf(seg_path, sizeof(seg_path), "%s/seg%02d.bin", target_dir, i + 1);
+                FILE *sf = fopen(seg_path, "wb");
+                if (!sf || fwrite(lk->out_segs[i].code, 1, lk->out_segs[i].size, sf) != lk->out_segs[i].size)
+                    fprintf(stderr, "ERROR: cannot write %s\n", seg_path);
+                if (sf) fclose(sf);
             }
         }
-        char obj_path[512];
-        snprintf(obj_path, sizeof(obj_path), "%s/%s", target_dir, target->out_path);
-        FILE *of = obj ? fopen(obj_path, "wb") : NULL;
-        bool written = of && fwrite(obj, 1, obj_size, of) == obj_size;
-        if (of && fclose(of) != 0) written = false;
-        free(obj);
-        if (!written) {
-            snprintf(result.error_message, sizeof(result.error_message),
-                     "target %s failed (pascal failures %d, asm %d/%d, link %s)",
-                     target->name, pascal_fail, asm_ok, asm_count, link_ok ? "ok" : "FAILED");
-            fprintf(stderr, "ERROR: %s\n", result.error_message);
-            free(files);
-            return result;
+        if (link_ok && sources_ok && layout_errors == 0) {
+            for (int i = 0; i < lk->num_out_segs; i++) code_size += lk->out_segs[i].size;
+            obj = build_kernel_object(lk, ((uint32_t)g_apple_global_top + 1) & ~1u, target, &obj_size);
+            fprintf(stderr, "TARGET '%s': %d bytes of unit-level variables, %d jump-table entries\n",
+                    target->name, g_apple_global_top, lk->num_jt);
         }
-        fprintf(stderr, "TARGET '%s': wrote %s (%u bytes; %u bytes of code)\n",
-                target->name, obj_path, obj_size, code_size);
-    }
-
-    /* Export HLE addresses from linker symbol table (even if link had warnings) */
-    {
-        struct { const char *name; const char *label; } hle_syms[] = {
-            {"CALLDRIVER", "CALLDRIVER"},
-            {"CALL_HDIS", "CALL_HDISK"},     /* 8-char truncated */
-            {"HDISKIO",   "HDISKIO"},
-            {"PRODRIVE",  "PRODRIVER"},       /* 8-char truncated */
-            {"SYSTEM_E",  "SYSTEM_ERROR"},   /* 8-char truncated */
-            {"BADCALL",   "BADCALL"},
-            {"PARALLEL",  "PARALLEL"},
-            {"USE_HDIS",  "USE_HDISK"},      /* 8-char truncated */
-            {NULL, NULL}
-        };
-        /* Write per-target hle_addrs.txt into <bundle>/<target->name>/.
-         * For the primary target (SYSTEM.OS) also mirror to <bundle>/
-         * so main_sdl.c + the lisaOS app (which still load from the
-         * bundle root) keep working. Mirroring happens via a second
-         * fopen below after the per-target file closes. */
-        char hle_path[512];
-        snprintf(hle_path, sizeof(hle_path), "%s/hle_addrs.txt", target_dir);
-        FILE *hle_f = fopen(hle_path, "w");
-        if (hle_f) {
-            for (int h = 0; hle_syms[h].name; h++) {
-                int idx = -1;
-                size_t match_len = strlen(hle_syms[h].name);
-                if (match_len > 8) match_len = 8;
-                for (int s = 0; s < lk->num_symbols; s++) {
-                    if (lk->symbols[s].type == LSYM_ENTRY &&
-                        lk->symbols[s].resolved &&
-                        strncasecmp(lk->symbols[s].name, hle_syms[h].name, match_len) == 0) {
-                        idx = s;
-                        break;
-                    }
-                }
-                if (idx >= 0) {
-                    fprintf(hle_f, "%s 0x%X\n", hle_syms[h].label, lk->symbols[idx].value);
-                    fprintf(stderr, "HLE: %s = $%X\n", hle_syms[h].label, lk->symbols[idx].value);
-                    /* Store in globals for direct use by lisa.c — but
-                     * only for the primary target (SYSTEM.OS). Later
-                     * targets like SYSTEM.CD_PROFILE re-define these
-                     * symbols at low addresses in their own linked
-                     * blob, and overwriting the globals from those
-                     * would point the HLE at stubs that don't exist
-                     * in the OS's runtime memory. */
-                    if (is_primary) {
-                        if (strcmp(hle_syms[h].label, "CALLDRIVER") == 0)
-                            hle_addr_calldriver = lk->symbols[idx].value;
-                        else if (strcmp(hle_syms[h].label, "SYSTEM_ERROR") == 0)
-                            hle_addr_system_error = lk->symbols[idx].value;
-                    }
-                } else {
-                    fprintf(stderr, "HLE: %s NOT FOUND\n", hle_syms[h].name);
-                }
-            }
-            fclose(hle_f);
-            /* Primary-target backward-compat mirror. */
-            if (is_primary) {
-                char mirror_path[512];
-                snprintf(mirror_path, sizeof(mirror_path), "%s/hle_addrs.txt", bundle_dir);
-                FILE *mf = fopen(mirror_path, "w");
-                if (mf) {
-                    FILE *src = fopen(hle_path, "r");
-                    if (src) {
-                        char buf[4096]; size_t n;
-                        while ((n = fread(buf, 1, sizeof(buf), src)) > 0) fwrite(buf, 1, n, mf);
-                        fclose(src);
-                    }
-                    fclose(mf);
-                }
-            }
-        }
-    }
-
-    /* Write per-target linked.bin + linked.map under <bundle>/<target->name>/.
-     * Inspectable artifacts for every target regardless of whether
-     * it's the one we boot. Primary mirror lives outside the loop
-     * (in the disk-assembly block below). */
-    {
-        uint32_t lsz = 0;
-        const uint8_t *ldata = linker_get_output(lk, &lsz);
-        if (ldata && lsz > 0) {
-            char p[512];
-            snprintf(p, sizeof(p), "%s/linked.bin", target_dir);
-            FILE *f = fopen(p, "wb");
-            if (f) { fwrite(ldata, 1, lsz, f); fclose(f); }
-            snprintf(p, sizeof(p), "%s/linked.map", target_dir);
-            FILE *mf = fopen(p, "w");
-            if (mf) {
-                int *order = (int*)malloc(sizeof(int) * lk->num_symbols);
-                int n = 0;
-                for (int i = 0; i < lk->num_symbols; i++)
-                    if (lk->symbols[i].type == LSYM_ENTRY) order[n++] = i;
-                for (int i = 1; i < n; i++) {
-                    int key = order[i];
-                    int32_t kv = lk->symbols[key].value;
-                    int j = i - 1;
-                    while (j >= 0 && lk->symbols[order[j]].value > kv) {
-                        order[j+1] = order[j]; j--;
-                    }
-                    order[j+1] = key;
-                }
-                for (int i = 0; i < n; i++)
-                    fprintf(mf, "$%06X  %s\n",
-                            lk->symbols[order[i]].value, lk->symbols[order[i]].name);
-                fclose(mf);
-                free(order);
-            }
-            fprintf(stderr, "TARGET '%s' artifacts: %s/linked.bin (%u bytes) + linked.map + hle_addrs.txt\n",
-                    target->name, target_dir, lsz);
-        }
-    }
-
-    /* End-of-target: retain linkers that feed the disk-image phase;
-     * free ones that don't. */
-    if (is_primary) {
-        primary_lk = lk;
-    } else if (strcasecmp(target->name, "SYSTEM.BT_PROFILE") == 0) {
-        /* Keep BT_PROFILE's linker alive — its linked blob feeds the
-         * boot track (block 0 = LDPROF entry + tag 0xAAAA) and gets
-         * placed on disk as the system.bt_Profile file below. */
-        bt_profile_lk = lk;
-    } else if (strcasecmp(target->name, "SYSTEM.CD_PROFILE") == 0) {
-        /* Keep CD_PROFILE's linker alive — LOADEM opens this file
-         * during INIT_BOOT_CDS and LOADCD parses its codeblock/
-         * endblock frames, so we need to wrap + place it on disk
-         * after the ALL_TARGETS loop. */
-        cd_profile_lk = lk;
     } else {
-        fprintf(stderr, "TARGET '%s' linker retained per-target dir; not yet on disk.\n",
-                target->name);
-        linker_free(lk);
-        free(lk);
+        const uint8_t *code = link_ok ? linker_get_output(lk, &code_size) : NULL;
+        if (code && sources_ok) {
+            uint32_t data_size = ((uint32_t)g_apple_global_top + 1) & ~1u;
+            obj = build_driver_object(code, code_size, lk->program_entry, data_size, target, &obj_size);
+            fprintf(stderr, "TARGET '%s': %u bytes of variables, main program at code offset $%X\n",
+                    target->name, data_size, lk->program_entry);
+        }
     }
-    free(imports);
-    } /* end for ti (per-target compile loop) */
-
-    /* From here on, `lk` refers to the primary target's linker
-     * (SYSTEM.OS) — disk-image layout is still driven entirely by
-     * the primary target. */
-    linker_t *lk = primary_lk;
-    if (!lk) {
+    char obj_path[512];
+    snprintf(obj_path, sizeof(obj_path), "%s/%s", target_dir, target->out_path);
+    FILE *of = obj ? fopen(obj_path, "wb") : NULL;
+    bool written = of && fwrite(obj, 1, obj_size, of) == obj_size;
+    if (of && fclose(of) != 0) written = false;
+    free(obj);
+    if (!written) {
         snprintf(result.error_message, sizeof(result.error_message),
-                 "Primary target (SYSTEM.OS) failed to build");
+                 "target %s failed (pascal failures %d, asm %d/%d, link %s)",
+                 target->name, pascal_fail, asm_ok, asm_count, link_ok ? "ok" : "FAILED");
+        fprintf(stderr, "ERROR: %s\n", result.error_message);
         free(files);
         return result;
     }
+    fprintf(stderr, "TARGET '%s': wrote %s (%u bytes; %u bytes of code)\n",
+            target->name, obj_path, obj_size, code_size);
 
-    if (progress) progress("Building disk image...", 80, 100);
-
-    /* Phase 4: Build disk image */
-    disk_builder_t *db = calloc(1, sizeof(disk_builder_t));
-    disk_init(db, PROFILE_5MB_BLOCKS);
-    disk_set_volume_name(db, "LisaOS");
-
-    /* Phase-2 Step 3c: BOOT TRACK now carries SYSTEM.BT_PROFILE's
-     * linked blob (not SYSTEM.OS). SYSTEM.BT_PROFILE is the real
-     * boot-track binary — LDPROF at offset $400 of its linked.bin
-     * will end up at block 0 with tag 0xAAAA. If BT_PROFILE didn't
-     * build (older bundles / some error), fall back to writing
-     * SYSTEM.OS there (preserves legacy pre-Phase-2 behavior so
-     * HLE'd boot paths keep working). */
-    if (bt_profile_lk) {
-        uint32_t bt_size = 0;
-        const uint8_t *bt_raw = linker_get_output(bt_profile_lk, &bt_size);
-        if (bt_raw && bt_size > 0x400) {
-            /* Skip the zero-filled vector area ($0..$3FF) so the first
-             * byte the ROM reads from block 0 is LDPROF's entry. */
-            const uint8_t *bt_code = bt_raw + 0x400;
-            uint32_t bt_code_size = bt_size - 0x400;
-            disk_write_boot_track(db, bt_code, bt_code_size);
-            fprintf(stderr, "Boot track: SYSTEM.BT_PROFILE code at +$400 (%u bytes, %u blocks)\n",
-                    bt_code_size, (bt_code_size + PROFILE_DATA_SIZE - 1) / PROFILE_DATA_SIZE);
-            /* Also place the full BT_PROFILE blob on disk as a named
-             * file — matches Apple's disk layout (ALEX-MAKE-DISK1.TEXT
-             * places system.bt_Profile alongside system.os on disk). */
-            disk_add_file(db, "system.bt_Profile", FTYPE_CODE, bt_raw, bt_size);
-        } else {
-            fprintf(stderr, "WARN: SYSTEM.BT_PROFILE linker output empty; no boot track written\n");
-        }
-    }
-
-    /* SYSTEM.CD_PROFILE: place on disk as a named file so LOADEM's
-     * `LD_OPENINPUT('SYSTEM.CD_PROFILE')` succeeds and LOADCD can
-     * parse it. LOADCD (source-STARTUP.TEXT:1207) expects the file
-     * to be a sequence of codeblock/endblock records:
-     *
-     *   byte    $85 (codeblock = -123 signed)
-     *   byte    $00 (counter)
-     *   word BE blocksize (including 4-byte header + 4-byte reloffset
-     *                      + code bytes)
-     *   long BE reloffset
-     *   bytes   code (blocksize - 8 bytes)
-     *   ... (more codeblocks) ...
-     *   byte    $81 (endblock = -127)
-     *   byte    $00 (counter)
-     *   word BE 4 (endblock size)
-     *
-     * Our linker produces raw linked.bin. Wrap it as ONE codeblock
-     * followed by ONE endblock. reloffset=0 (driver loader applies
-     * its own relocation via the dispatch table). The 2-byte
-     * blocksize is a Pascal int16 which LOADCD returns via
-     * LD_GETWORD (signed) — so the wrapped code must be at most
-     * 32767 - 8 = 32759 bytes. SYSTEM.CD_PROFILE is a single
-     * driver (a few KB), well within that. */
-    if (cd_profile_lk) {
-        uint32_t cd_size = 0;
-        const uint8_t *cd_raw = linker_get_output(cd_profile_lk, &cd_size);
-        if (cd_raw && cd_size > 0x400) {
-            /* Skip the zero-filled $0..$3FF (vector-area padding)
-             * so the code-proper starts at offset 0 of the wrapped
-             * payload — matches how BT_PROFILE is trimmed for the
-             * boot track. */
-            const uint8_t *cd_code = cd_raw + 0x400;
-            uint32_t cd_code_size = cd_size - 0x400;
-            if (cd_code_size + 8 > 32759) {
-                fprintf(stderr,
-                        "WARN: SYSTEM.CD_PROFILE code %u bytes > 32759 — "
-                        "truncating to fit Pascal int16 blocksize\n",
-                        cd_code_size);
-                cd_code_size = 32759 - 8;
-            }
-            /* code_block_size = TOTAL bytes of the codeblock, which INCLUDES
-             * the 4-byte codeblock header (type, counter, blocksize word) AND
-             * the 4-byte reloffset AND the payload. LOADCD advances
-             * search_ptr by the value in the blocksize field. So the
-             * endblock MUST start at obj + code_block_size, not
-             * obj + 4 + code_block_size. P96 fix: was off by 4, so LOADCD
-             * seeked to byte 13510 (correct endblock offset) but the
-             * endblock bytes had been written at 13514 instead. Reading
-             * zeros there made the endblock test fail; LOADCD looped,
-             * fillbuf'd more empty space, returned false, and LOADEM
-             * raised SYSTEM_ERROR(stup_load_boot = 10739). */
-            uint32_t code_block_size = 8 + cd_code_size;
-            uint32_t obj_size = code_block_size + 4;  /* codeblock (includes its header) + endblock hdr */
-            uint8_t *obj = (uint8_t *)calloc(1, obj_size);
-            if (obj) {
-                /* codeblock header */
-                obj[0] = 0x85;                              /* codeblock = -123 */
-                obj[1] = 0x00;                              /* counter */
-                obj[2] = (uint8_t)((code_block_size >> 8) & 0xFF);
-                obj[3] = (uint8_t)(code_block_size & 0xFF);
-                /* reloffset = 0 */
-                obj[4] = obj[5] = obj[6] = obj[7] = 0;
-                /* code payload */
-                memcpy(obj + 8, cd_code, cd_code_size);
-                /* endblock header — must start at obj + code_block_size */
-                uint8_t *end = obj + code_block_size;
-                end[0] = 0x81;                              /* endblock = -127 */
-                end[1] = 0x00;                              /* counter */
-                end[2] = 0x00;                              /* size = 4 */
-                end[3] = 0x04;
-
-                disk_add_file(db, "system.cd_profile", FTYPE_OBJ, obj, obj_size);
-                fprintf(stderr,
-                        "Disk: system.cd_profile (OBJ-wrapped, %u code + 12 hdr = %u bytes)\n",
-                        cd_code_size, obj_size);
-                free(obj);
-            }
-        } else {
-            fprintf(stderr, "WARN: SYSTEM.CD_PROFILE linker output empty\n");
-        }
-    }
-
-    /* INTRINSIC.LIB: minimal OBJ-format intrinsic unit directory.
-     * Allows Setup_IUInfo to create the IU directory data segment,
-     * which Open_IUDirectory needs during Make_Process. */
-    {
-        uint32_t ilib_size = 0;
-        uint8_t *ilib_data = build_intrinsic_lib(&ilib_size);
-        if (ilib_data && ilib_size > 0) {
-            disk_add_file(db, "intrinsic.lib", FTYPE_OBJ, ilib_data, ilib_size);
-            fprintf(stderr, "Disk: intrinsic.lib (%u bytes)\n", ilib_size);
-            free(ilib_data);
-        }
-    }
-
-    /* SYSTEM.SHELL: minimal program OBJ that Make_Process can parse.
-     * Contains a halt-loop code segment so the Shell process can be
-     * created without System_Error(10102). */
-    {
-        uint32_t shell_size = 0;
-        uint8_t *shell_data = build_program_obj(&shell_size);
-        if (shell_data && shell_size > 0) {
-            disk_add_file(db, "system.shell", FTYPE_OBJ, shell_data, shell_size);
-            fprintf(stderr, "Disk: system.shell (%u bytes)\n", shell_size);
-            free(shell_data);
-        }
-    }
-
-    /* SYSTEM.OS: placed on disk as a named file (the real LOADER will
-     * find it by name via MDDF + catalog �� Step 3d). Currently also
-     * serves as boot-track content fallback if BT_PROFILE is missing,
-     * to keep HLE'd boot working during the transition. */
-    uint32_t link_size;
-    const uint8_t *link_data = linker_get_output(lk, &link_size);
-    if (link_data && link_size > 0) {
-        if (!bt_profile_lk) disk_write_boot_track(db, link_data, link_size);
-        disk_add_file(db, "system.os", FTYPE_CODE, link_data, link_size);
-
-        /* Save raw linked output for offline disassembly */
-        {
-            char raw_path[512];
-            snprintf(raw_path, sizeof(raw_path), "%s/linked.bin", bundle_dir);
-            FILE *rf = fopen(raw_path, "wb");
-            if (rf) {
-                fwrite(link_data, 1, link_size, rf);
-                fclose(rf);
-                fprintf(stderr, "Linked raw: %s (%u bytes)\n", raw_path, link_size);
-            }
-
-            /* Sorted symbol map alongside the raw binary */
-            char map_path[512];
-            snprintf(map_path, sizeof(map_path), "%s/linked.map", bundle_dir);
-            FILE *mf = fopen(map_path, "w");
-            if (mf) {
-                int *order = (int*)malloc(sizeof(int) * lk->num_symbols);
-                int n = 0;
-                for (int i = 0; i < lk->num_symbols; i++)
-                    if (lk->symbols[i].type == LSYM_ENTRY) order[n++] = i;
-                for (int i = 1; i < n; i++) {
-                    int key = order[i];
-                    int32_t kv = lk->symbols[key].value;
-                    int j = i - 1;
-                    while (j >= 0 && lk->symbols[order[j]].value > kv) {
-                        order[j+1] = order[j]; j--;
-                    }
-                    order[j+1] = key;
-                }
-                for (int i = 0; i < n; i++)
-                    fprintf(mf, "$%06X  %s\n",
-                            lk->symbols[order[i]].value,
-                            lk->symbols[order[i]].name);
-                fclose(mf);
-                free(order);
-                fprintf(stderr, "Symbol map: %s (%d entries)\n", map_path, n);
-            }
-        }
-
-        /* Dump bytes around $B14 (where compiled code crashes with Illegal) */
-        if (link_size > 0xB40) {
-            fprintf(stderr, "=== LINK OUTPUT BYTES AT $B00-$B40 ===\n");
-            fprintf(stderr, "  ");
-            for (uint32_t a = 0xB00; a <= 0xB40; a += 2)
-                fprintf(stderr, "%04X:%02X%02X ", a, link_data[a], link_data[a+1]);
-            fprintf(stderr, "\n");
-
-            for (int m = 0; m < lk->num_modules; m++) {
-                link_module_t *mod = lk->modules[m];
-                if (!mod->is_kernel) continue;
-                if (0xB14 >= mod->base_addr &&
-                    0xB14 < mod->base_addr + mod->code_size) {
-                    fprintf(stderr, "  $B14 is in module '%s' (base=$%X, size=%u, offset=%u)\n",
-                            mod->name, mod->base_addr, mod->code_size,
-                            0xB14 - mod->base_addr);
-                }
-            }
-            fprintf(stderr, "=== END ===\n");
-        }
-    }
-
-    /* Add font files if present */
-    char font_dir[512];
-    snprintf(font_dir, sizeof(font_dir), "%s/LISA_OS/FONTS", source_dir);
-    DIR *fd = opendir(font_dir);
-    if (fd) {
-        struct dirent *fe;
-        while ((fe = readdir(fd)) != NULL) {
-            if (fe->d_name[0] == '.') continue;
-            char font_path[512];
-            snprintf(font_path, sizeof(font_path), "%s/%s", font_dir, fe->d_name);
-            disk_add_file_from_path(db, fe->d_name, FTYPE_FONT, font_path);
-        }
-        closedir(fd);
-    }
-
-    disk_finalize(db);
-
-    /* Write disk image into the bundle (output dirs already exist). */
-    char image_path[512];
-    snprintf(image_path, sizeof(image_path), "%s/profile.image", bundle_dir);
-    disk_write_image(db, image_path);
-    strncpy(result.output_path, image_path, sizeof(result.output_path) - 1);
-
-    /* Phase 5: Generate boot ROM.
-     * Written to "<output>/rom/lisa_boot.rom" — the ROM is a long-lived
-     * artifact that's reused across any disk image the user opens, so it
-     * gets its own dedicated subfolder distinct from the disk images. */
-    if (progress) progress("Generating boot ROM...", 90, 100);
-    uint8_t *rom = bootrom_generate();
-    if (rom) {
-        char rom_path[512];
-        snprintf(rom_path, sizeof(rom_path), "%s/lisa_boot.rom", rom_dir);
-        FILE *rf = fopen(rom_path, "wb");
-        if (rf) {
-            fwrite(rom, 1, ROM_SIZE, rf);
-            fclose(rf);
-            fprintf(stderr, "Boot ROM: %s (%d bytes)\n", rom_path, ROM_SIZE);
-        }
-        free(rom);
-    }
-
-    disk_free(db);
-    free(db);
+    targets_built++;
     linker_free(lk);
     free(lk);
-    if (bt_profile_lk) {
-        linker_free(bt_profile_lk);
-        free(bt_profile_lk);
-    }
-    if (cd_profile_lk) {
-        linker_free(cd_profile_lk);
-        free(cd_profile_lk);
-    }
-    free(files);
+    free(imports);
+    } /* per-target loop */
 
-    result.success = (result.files_compiled > 0);
-    result.errors = 0;
+    free(files);
+    result.success = targets_built > 0;
+    if (!result.success)
+        snprintf(result.error_message, sizeof(result.error_message), "No target could be built");
 
     if (progress) progress("Build complete!", 100, 100);
 
     return result;
-}
-
-const char *toolchain_get_artifact(const char *output_dir, const char *artifact) {
-    static char path[512];
-    if (strcmp(artifact, "profile") == 0) {
-        snprintf(path, sizeof(path), "%s/LisaOS.lisa/profile.image", output_dir);
-    } else if (strcmp(artifact, "rom") == 0) {
-        snprintf(path, sizeof(path), "%s/rom/lisa_boot.rom", output_dir);
-    } else if (strcmp(artifact, "floppy") == 0) {
-        snprintf(path, sizeof(path), "%s/LisaOS.lisa/floppy.image", output_dir);
-    } else {
-        path[0] = '\0';
-    }
-    return path;
 }

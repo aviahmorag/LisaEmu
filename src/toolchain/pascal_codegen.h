@@ -29,12 +29,9 @@
 #define CODEGEN_MAX_STRINGS  1024
 #define CODEGEN_MAX_LOCALS   256
 #define CODEGEN_MAX_SCOPE    32
-/* Record fields kept per type. The legacy ABI stops at 64 (its layouts
- * depend on that); Apple-ABI builds use the full table. */
 #define CODEGEN_MAX_FIELDS   128
 #define CODEGEN_MAX_STR_CONST 79
 #define CODEGEN_MAX_SEG_EXTENTS 2048
-#define CODEGEN_LEGACY_MAX_FIELDS 64
 #define CODEGEN_MAX_PROC_LABELS 32
 #define CODEGEN_MAX_LOCAL_FIXUPS 512
 #define CODEGEN_MAX_VARIANT_DEPTH 4
@@ -331,12 +328,6 @@ typedef struct {
      * priorities 128..255). */
     int in_packed;
 
-    /* Compile to Apple's Lisa Pascal ABI instead of this compiler's legacy
-     * internal one, so the code can run inside (and call into) Apple-built
-     * binaries: Apple record layout, arguments pushed left to right, callee
-     * pops them, function results in a caller-reserved stack slot, and
-     * PC-relative calls. Set with codegen_set_apple_abi() before generating. */
-    bool apple_abi;
     /* Apple ABI, current procedure: bytes of arguments the epilogue pops. */
     int apple_arg_bytes;
     /* Apple ABI: code ranges by the {$S segment} in force where each
@@ -464,7 +455,6 @@ void codegen_free(codegen_t *cg);
 bool codegen_generate(codegen_t *cg, ast_node_t *ast);
 
 /* Get the generated code */
-void codegen_set_apple_abi(codegen_t *cg);
 const uint8_t *codegen_get_code(codegen_t *cg, uint32_t *size);
 
 /* Write output as Lisa object file */

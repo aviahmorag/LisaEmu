@@ -24,6 +24,9 @@
 #define LISA_ROM_BASE       0xFE0000
 #define LISA_SCREEN_WIDTH   720
 #define LISA_SCREEN_HEIGHT  364
+/* The two screen pages Lisa OS uses, at the top of 2 MB. */
+#define LISA_MAIN_SCREEN     0x1F8000
+#define LISA_ALT_SCREEN      0x1F0000
 #define LISA_SCREEN_BYTES   (LISA_SCREEN_WIDTH / 8 * LISA_SCREEN_HEIGHT)  /* 32,760 bytes */
 
 /* I/O register offsets from LISA_IO_BASE */
@@ -45,7 +48,7 @@ typedef struct {
 } mmu_segment_t;
 
 #define MMU_NUM_SEGMENTS  128
-#define MMU_NUM_CONTEXTS  5   /* 4 normal + 1 start mode (context 0) */
+#define MMU_NUM_CONTEXTS  5   /* Register sets 1-4; index 0 is unused */
 
 /* SLR type values (bits 11:8) */
 #define SLR_RO_STK      0x400
@@ -70,32 +73,26 @@ typedef struct {
 
     /* MMU */
     mmu_segment_t segments[MMU_NUM_CONTEXTS][MMU_NUM_SEGMENTS];
-    int current_context;    /* Active context (0=start, 1-4=normal) */
+    int current_context;    /* Register set translating the current access (1-4) */
     bool mmu_enabled;
     bool setup_mode;        /* When true, ROM is mapped to low memory */
     int segment1;           /* Context selector bit 0 (0 or 1) */
     int segment2;           /* Context selector bit 1 (0 or 2) */
-    bool supervisor;        /* CPU S bit; faithful_hw translates supervisor accesses through context 1 */
+    bool supervisor;        /* CPU S bit; supervisor accesses translate through context 1 */
 
     /* Video */
     uint32_t video_addr;    /* Base address of video RAM */
-    bool     video_alt;     /* Using alternate video page */
-    bool     faithful_hw;   /* Mirror of lisa_t.faithful_hw; see lisa_set_faithful_hw */
     uint8_t  contrast;      /* Display contrast 0-255 */
 
     /* Vertical retrace */
     bool     vretrace_irq;
     bool     vretrace_enabled;
-    int      vretrace_counter;
-
-    /* Status register */
-    uint8_t  status_reg;
 
     /* I/O read/write callbacks */
     uint8_t  (*io_read)(uint32_t addr);
     void     (*io_write)(uint32_t addr, uint8_t val);
 
-    /* faithful_hw only: an access the segment's limit/access bits forbid.
+    /* An access the segment's limit/access bits forbid.
      * Does not return when the CPU aborts the instruction; when it does
      * return, the access was a debugger-style peek and goes ahead. */
     void     (*bus_fault)(uint32_t addr, bool write);
@@ -122,33 +119,5 @@ void lisa_mem_set_supervisor(lisa_mem_t *mem, bool supervisor);
 
 /* Get pointer to video RAM for display rendering */
 const uint8_t *lisa_mem_get_video(lisa_mem_t *mem);
-
-/* Register the active memory struct so diagnostics can inspect MMU state
- * without plumbing a pointer through the CPU callback layer. */
-void lisa_mmu_register(lisa_mem_t *mem);
-
-/* Diagnostic: dump all configured segments for the current context to stderr. */
-void lisa_mmu_dump_segments(void);
-
-/* Diagnostic: translate a logical address to physical using the currently
- * active MMU context, and optionally return the seg index / SOR / SLR /
- * changed flags so callers can reason about aliasing. Any out-ptr may be
- * NULL. Returns the physical address (24-bit, unwrapped — caller applies
- * % LISA_RAM_SIZE or similar if needed). */
-uint32_t lisa_mmu_xlate_info(uint32_t logical,
-                             int *out_seg, uint16_t *out_sor,
-                             uint16_t *out_slr, uint8_t *out_changed);
-
-/* Diagnostic: direct physical-RAM read, bypassing MMU. Returns 0 if
- * phys is out of range or no active mem is registered. */
-uint8_t  lisa_mem_read_phys8 (uint32_t phys);
-uint16_t lisa_mem_read_phys16(uint32_t phys);
-uint32_t lisa_mem_read_phys32(uint32_t phys);
-
-/* Diagnostic: peek at an MMU segment descriptor in a specific context.
- * Returns true if populated (out_* valid), false otherwise. */
-bool     lisa_mmu_seg_info(int ctx, int seg,
-                           uint16_t *out_sor, uint16_t *out_slr,
-                           uint8_t *out_changed);
 
 #endif /* LISA_MMU_H */

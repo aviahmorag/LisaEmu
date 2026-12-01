@@ -142,11 +142,6 @@ typedef struct {
     uint32_t output_size;
     uint32_t output_capacity;
 
-    /* Encode JSR/JMP/LEA/PEA references to code symbols as d16(PC), the
-     * way Apple's assembler does for relocatable code. Set before
-     * assembling; needed for code that is loaded at an arbitrary address. */
-    bool pc_relative_refs;
-
     /* Short-branch relaxation. A `.S` branch whose target turns out to be
      * out of 8-bit range (or is the next instruction, which the 68000
      * cannot encode short) is recorded here by its ordinal and the file is
@@ -155,7 +150,7 @@ typedef struct {
     uint8_t *long_branch;        /* long_branch[ordinal] != 0: use word form */
     int long_branch_capacity;
     int short_branch_seq;        /* ordinal of the next `.S` branch in this pass */
-    /* pc_relative_refs: data operands that name a label defined further
+    /* Data operands that name a label defined further
      * down. Pass 1 cannot size them, so pass 2 records the ones that turned
      * out to be labels and the assembly restarts (like `.S` branches). */
     /* Code ranges by .SEG name (pass 2), for per-segment accounting. */
@@ -166,7 +161,7 @@ typedef struct {
      * that references it. */
     uint32_t proc_starts[2048];
     int num_proc_starts;
-    /* pc_relative_refs: Apple's assembler writes `0(An)` as `(An)` and
+    /* Apple's assembler writes `0(An)` as `(An)` and
      * `MOVE #0,<ea>` as `CLR <ea>` when the zero is known on first sight.
      * Pass 1 decides per candidate (in order) and pass 2 repeats it, so
      * both passes size the instruction alike. */
@@ -174,7 +169,7 @@ typedef struct {
     int zero_fold_capacity;
     int zero_fold_seq;
     int expr_unknown;            /* lookups of not-yet-defined symbols so far */
-    /* pc_relative_refs: PC-relative references the assembler resolved
+    /* PC-relative references the assembler resolved
      * itself (pass 2). One that crosses a .SEG boundary cannot work: the
      * two segments are placed apart by the linker. */
     struct { uint32_t site, target; int line; } *local_refs;
@@ -214,9 +209,6 @@ int asm68k_get_error_count(asm68k_t *as);
 
 /* Get error message by index */
 const char *asm68k_get_error(asm68k_t *as, int index);
-
-/* Write output to Lisa object file format */
-bool asm68k_write_obj(asm68k_t *as, const char *filename);
 
 /* Debug: print symbol table */
 void asm68k_dump_symbols(asm68k_t *as);

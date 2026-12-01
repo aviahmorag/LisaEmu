@@ -711,7 +711,7 @@ typedef struct {
 
 /* Parse `[tag :] type OF arm; arm; ...` after CASE. At depth 0 the tag is
  * added to the record `n`; a nested CASE's tag is a field of the enclosing
- * arm, marked int_val = 1 (the legacy layout never had it and skips it). */
+ * arm, marked int_val = 1. */
 static void parse_variant_part(parser_t *p, ast_node_t *n, variant_parse_t *vp, int depth) {
     if (CURTYPE(p) == TOK_IDENT) {
         /* Tagged form is `IDENT COLON TYPE OF`, untagged `TYPE OF`. */
@@ -847,8 +847,8 @@ static ast_node_t *parse_type(parser_t *p) {
 
             /* Sentinels mark the variant region and its arms so the type
              * builder can overlap them. The list is flat: a nested CASE's
-             * arms follow their enclosing arm (the legacy layout depends on
-             * exactly that); each field's own nesting is in its str_val. */
+             * arms follow their enclosing arm; each field's own nesting is in
+             * its str_val. */
             ast_node_t *vbeg = ast_new(AST_FIELD, p->lex.line);
             strncpy(vbeg->name, "__variant_begin__", sizeof(vbeg->name) - 1);
             ast_add_child(n, vbeg);

@@ -92,11 +92,10 @@ typedef struct {
     void     (*write16)(uint32_t addr, uint16_t val);
     void     (*write32)(uint32_t addr, uint32_t val);
 
-    /* HLE callback — if set, called before each instruction.
-     * Returns true if the instruction was handled (skip normal execution).
-     * Both args are void* to avoid circular header dependency. */
-    bool     (*hle_check)(void *hle_ctx, void *cpu);
-    void     *hle_ctx;
+    /* Called before each instruction; returns true when the machine handled
+     * the PC itself (a boot ROM service that has no source to run). */
+    bool     (*rom_call)(void *rom_ctx, void *cpu);
+    void     *rom_ctx;
 } m68k_t;
 
 /* Public API */
@@ -117,28 +116,9 @@ uint32_t m68k_get_pc(m68k_t *cpu);
 uint32_t m68k_get_reg(m68k_t *cpu, int reg);
 uint16_t m68k_get_sr(m68k_t *cpu);
 
-/* Exception vector histogram — visible for diag dumps. Reset by consumer. */
-extern int m68k_exception_histogram[256];
-/* TRAP #5 selector histogram (D7 & 0xFF at entry). Reset by consumer. */
-extern int m68k_trap5_selector_histogram[256];
-
-/* Generation counter — bumped on every lisa_init() so that function-local
- * static debug variables (print budgets, one-shot flags, etc.) can detect
- * a power cycle and reset themselves.  Use the DBGSTATIC macro. */
-extern int g_emu_generation;
-
 /* Developer tracing, off unless set: called before each instruction and
  * on each exception (after the first-fire log). Observers only. */
 extern void (*m68k_trace_insn_hook)(m68k_t *cpu);
 extern void (*m68k_trace_exception_hook)(m68k_t *cpu, int vector);
-
-/* Declare a debug static that auto-resets on power cycle.
- * Usage:  DBGSTATIC(int, my_counter, 0);
- * Expands to a static variable + a static generation tracker; when the
- * generation changes, the variable is reset to its initial value. */
-#define DBGSTATIC(type, name, init) \
-    static type name = (init); \
-    static int name##_gen = 0; \
-    if (name##_gen != g_emu_generation) { name = (init); name##_gen = g_emu_generation; }
 
 #endif /* M68K_H */

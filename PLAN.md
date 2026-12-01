@@ -22,7 +22,7 @@ emulated hardware.
 - [ ] Run at real Lisa speed
 - [ ] Floppy disk images
 - [ ] Support common Lisa image formats (DC42 and others)
-- [ ] Automated boot test that compares a screenshot
+- [x] Automated boot test that compares the screen (`make check`)
 - [ ] Exercise the desktop: menus, windows, Workshop, applications
 
 ## Stage 3: Build it from source — current focus
@@ -40,13 +40,14 @@ compiled ones, a few at a time, booting to the desktop after each step.
 - [x] Boot blocks and loader
 - [x] Low-level drivers and the other device drivers
 - [x] LisaBug (no source released): left out; the system boots without it
-- [ ] Shared ("intrinsic") libraries
-- [ ] Shell
+- [x] First shared ("intrinsic") library (the Pascal runtime) and the start-up shell
+- [x] One emulator, one compiler mode, one disk: the old shortcut-based boot path is retired
+- [ ] The other shared libraries (QuickDraw and the rest of `Sys1Lib`, `Sys2Lib`)
 - [ ] System libraries, print system
 - [ ] Office System desktop and applications
 - [ ] Fonts and data files: find the source or generator for each, or
       make our own
 - [ ] Build the final disk from scratch instead of from a copy
 
-Known issue: our compiled code is about 1.7 times the size of Apple's, and
-some size limits are close (the boot loader fits with 128 bytes to spare).
+Known issue: our compiled code is about 1.5 times the size of Apple's, and
+some size limits are close (the boot loader fits with 264 bytes to spare).

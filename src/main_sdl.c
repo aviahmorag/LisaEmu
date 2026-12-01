@@ -1,28 +1,24 @@
 /*
- * LisaEm - Standalone SDL2 frontend
- * For testing outside Xcode
+ * LisaEm - command-line front end (SDL2 window or headless).
  *
- * Usage: lisaemu [rom_path] [profile_image] [floppy_image]
+ *   lisaemu --image <disk image>                      boot in a window
+ *   lisaemu --headless --image <disk image> [frames]  boot without a window
+ *   lisaemu --build <Lisa_Source> <output folder> [Apple libraries folder]
+ *                                                     build the system files
  */
 
 #include "lisa.h"
-#include "boot_progress.h"
 #include "toolchain/toolchain_bridge.h"
-#include "toolchain/bootrom.h"
 #include <SDL.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <sys/stat.h>
 
 #define WINDOW_SCALE 2
 
 static lisa_t lisa;
 
-/* Map SDL scancodes to Lisa keycodes */
-/* Lisa physical keycodes from Lisa_Source/LISA_OS/LIBS/LIBHW/LIBHW-LEGENDS.TEXT
- * (Final US layout, Primary section, keycodes $20-$7F). */
 /* ---- Developer trace for a kernel we linked ourselves -------------------
  * LISA_KMAP=<segments.map> names the code; LISA_KTRACE=<file> then saves
  * the last routine entries and exceptions of the run. Observation only:
@@ -221,6 +217,7 @@ static bool kt_save(const char *path) {
     return fclose(f) == 0;
 }
 
+/* Lisa physical keycodes from LIBHW-LEGENDS.TEXT (final US layout). */
 static int sdl_to_lisa_key(SDL_Scancode sc) {
     switch (sc) {
         case SDL_SCANCODE_A: return 0x70;
@@ -296,111 +293,59 @@ static int sdl_to_lisa_key(SDL_Scancode sc) {
     }
 }
 
-int main(int argc, char *argv[]) {
-    printf("LisaEm - Apple Lisa Emulator\n");
-    printf("720x364 monochrome display, Motorola 68000 @ 5MHz\n\n");
+static int usage(const char *prog) {
+    fprintf(stderr,
+            "Usage:\n"
+            "  %s --image <disk image>                      boot a disk image in a window\n"
+            "  %s --headless --image <disk image> [frames]  boot it without a window (default 600 frames)\n"
+            "  %s --build <Lisa_Source> <output folder> [Apple libraries folder]\n"
+            "       build the system files from source; `make disk` runs this and writes the disk\n",
+            prog, prog, prog);
+    return 2;
+}
 
-    lisa_init(&lisa);
-
-    if (argc < 2) {
-        printf("Usage: %s <Lisa_Source_dir>    (build from source)\n", argv[0]);
-        printf("       %s --image <profile_image>  (boot pre-built disk image)\n", argv[0]);
-        printf("       %s --headless --image <profile_image> [frames]  (no SDL)\n", argv[0]);
-        printf("       %s <rom_file> [profile_image] [floppy_image]\n", argv[0]);
+static int build_from_source(const char *source_dir, const char *output_dir, const char *apple_libraries_dir) {
+    if (!toolchain_validate_source(source_dir)) {
+        fprintf(stderr, "%s is not a Lisa OS source folder\n", source_dir);
         return 1;
+    }
+    build_result_t br = toolchain_build(source_dir, output_dir, apple_libraries_dir, NULL);
+    if (!br.success) {
+        fprintf(stderr, "Build failed: %s\n", br.error_message);
+        return 1;
+    }
+    printf("Build OK: %d compiled, %d assembled, %d linked\n",
+           br.files_compiled, br.files_assembled, br.files_linked);
+    return 0;
+}
+
+int main(int argc, char *argv[]) {
+    const char *prog = argv[0];
+    if (argc >= 2 && strcmp(argv[1], "--build") == 0) {
+        if (argc != 4 && argc != 5) return usage(prog);
+        return build_from_source(argv[2], argv[3], argc == 5 ? argv[4] : NULL);
     }
 
     int headless = 0;
     int headless_frames = 600;
-    if (strcmp(argv[1], "--headless") == 0) {
+    if (argc >= 2 && strcmp(argv[1], "--headless") == 0) {
         headless = 1;
         argv++; argc--;
-        /* Optional trailing frame count. Post-shift, form is:
-         *   [--image <image> <frames>]  → argc==4, frames at argv[3]
-         *   [<Lisa_Source> <frames>]    → argc==3, frames at argv[2] */
-        if (argc >= 4 && strcmp(argv[1], "--image") == 0) {
-            headless_frames = atoi(argv[3]); argc = 3;
-        } else if (argc >= 3 && strcmp(argv[1], "--image") != 0) {
-            int n = atoi(argv[2]);
-            if (n > 0) { headless_frames = n; argc = 2; }
+    }
+    if (argc < 3 || strcmp(argv[1], "--image") != 0 || argc > (headless ? 4 : 3))
+        return usage(prog);
+    if (argc == 4) {
+        char *end;
+        long n = strtol(argv[3], &end, 10);
+        if (*end != '\0' || n <= 0 || n > 100000000) {
+            fprintf(stderr, "Bad frame count '%s'\n", argv[3]);
+            return usage(prog);
         }
+        headless_frames = (int)n;
     }
 
-    /* Check for --image flag: boot directly from a pre-built ProFile image */
-    if (argc >= 3 && strcmp(argv[1], "--image") == 0) {
-        printf("Booting from pre-built disk image: %s\n", argv[2]);
-
-        /* Generate boot ROM in memory and load it directly */
-        {
-            uint8_t *rom = bootrom_generate();
-            if (rom) {
-                lisa_mem_load_rom(&lisa.mem, rom, ROM_SIZE);
-                free(rom);
-                printf("Boot ROM generated (%d bytes)\n", ROM_SIZE);
-            } else {
-                fprintf(stderr, "Failed to generate boot ROM\n");
-                return 1;
-            }
-        }
-
-        /* Mount the pre-built disk image */
-        lisa_mount_profile(&lisa, argv[2]);
-
-        /* No HLE addresses — the pre-built OS has unknown symbol locations.
-         * We'll detect SYSTEM_ERROR by exception vector pattern later. */
-        fprintf(stderr, "HLE: disabled for pre-built image (no symbol table)\n");
-        lisa_set_faithful_hw(&lisa, true);
-    } else if (toolchain_validate_source(argv[1])) {
-        /* Build from source */
-        printf("Building from source: %s\n", argv[1]);
-        build_result_t br = toolchain_build(argv[1], "build", NULL);
-        if (!br.success || br.files_compiled == 0) {
-            fprintf(stderr, "Toolchain build failed: %s\n", br.error_message);
-            return 1;
-        }
-        printf("Build OK: %d compiled, %d assembled, %d linked\n",
-               br.files_compiled, br.files_assembled, br.files_linked);
-
-        /* Load generated ROM. Toolchain writes the fresh ROM to
-         * build/rom/lisa_boot.rom; fall back to the legacy flat path. */
-        if (!lisa_load_rom(&lisa, "build/rom/lisa_boot.rom") &&
-            !lisa_load_rom(&lisa, "build/lisa_boot.rom")) {
-            fprintf(stderr, "Failed to load generated ROM\n");
-            return 1;
-        }
-        /* Mount generated disk image (bundle path first, then legacy). */
-        if (!lisa_mount_profile(&lisa, "build/LisaOS.lisa/profile.image"))
-            lisa_mount_profile(&lisa, "build/lisa_profile.image");
-
-        /* Load HLE addresses from toolchain globals (set during linking) */
-        if (hle_addr_calldriver || hle_addr_system_error) {
-            lisa_hle_set_addresses(&lisa, hle_addr_calldriver, 0,
-                                   0, 0,
-                                   hle_addr_system_error, 0, 0, 0);
-            fprintf(stderr, "HLE: CALLDRIVER=$%X SYSTEM_ERROR=$%X\n",
-                    hle_addr_calldriver, hle_addr_system_error);
-        } else {
-            fprintf(stderr, "HLE: no addresses found, HLE disabled\n");
-        }
-    } else {
-        /* Legacy: treat as ROM file */
-        if (!lisa_load_rom(&lisa, argv[1])) {
-            fprintf(stderr, "Failed to load ROM: %s\n", argv[1]);
-            return 1;
-        }
-        if (argc > 2) lisa_mount_profile(&lisa, argv[2]);
-        if (argc > 3) lisa_mount_floppy(&lisa, argv[3]);
-    }
-
-    /* Load boot-progress symbol map. The toolchain writes the fresh map
-     * to build/LisaOS.lisa/linked.map; fall back to the legacy path
-     * build/lisa_linked.map if the bundle path doesn't exist (e.g. --image
-     * mode with no build). */
-    /* Our symbol map describes our own build; applying it to a foreign
-     * image would fire address-keyed probes and HLEs on unrelated code. */
-    if (!lisa.faithful_hw &&
-        !boot_progress_init("build/LisaOS.lisa/linked.map"))
-        boot_progress_init("build/lisa_linked.map");
+    lisa_init(&lisa);
+    if (!lisa_mount_profile(&lisa, argv[2])) return 1;
 
     const char *kmap_path = getenv("LISA_KMAP");
     const char *ktrace_path = getenv("LISA_KTRACE");
@@ -424,7 +369,7 @@ int main(int argc, char *argv[]) {
     }
 
     if (headless) {
-        lisa_reset(&lisa);
+        if (!lisa_reset(&lisa)) return 1;
         /* LISA_KEYS="<frame>:<lisa keycode hex>,..." presses each key at
          * its frame and releases it three frames later. */
         enum { MAX_SCRIPT_KEYS = 64, KEY_HOLD_FRAMES = 3 };
@@ -543,7 +488,6 @@ int main(int argc, char *argv[]) {
         printf("\n       ");
         for (int i = 0; i < 8; i++) printf(" A%d=%08X", i, lisa.cpu.a[i]);
         printf("\n");
-        boot_progress_report(stderr);
         return 0;
     }
 
@@ -586,8 +530,7 @@ int main(int argc, char *argv[]) {
     /* Set logical size to maintain aspect ratio */
     SDL_RenderSetLogicalSize(renderer, LISA_SCREEN_WIDTH, LISA_SCREEN_HEIGHT);
 
-    /* Reset and start */
-    lisa_reset(&lisa);
+    if (!lisa_reset(&lisa)) return 1;
 
     bool running = true;
     bool mouse_captured = false;

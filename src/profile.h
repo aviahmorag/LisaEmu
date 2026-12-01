@@ -82,10 +82,6 @@ typedef struct {
     uint8_t in_buf[PROFILE_SECTOR_SIZE];
     int in_index;
 
-    /* Legacy scaffold (P120): set when a block transfer finishes. The real
-     * drive signals only through BSY; lisa.c consumes this outside
-     * faithful-hardware mode. */
-    bool completion_pending;
 } profile_t;
 
 void profile_init(profile_t *p);
@@ -109,8 +105,6 @@ void profile_tick(profile_t *p, int cpu_cycles);
 
 /* True while the drive asserts BSY (the wire is low). */
 bool profile_bsy(const profile_t *p);
-
-bool profile_check_irq(profile_t *p);
 
 /* Diagnostic observer: called with each block number the host reads. */
 extern void (*profile_read_hook)(uint32_t block);

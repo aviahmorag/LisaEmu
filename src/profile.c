@@ -95,7 +95,6 @@ static void profile_do_write(profile_t *p) {
     if (profile_block_in_range(p, p->block_num)) {
         memcpy(p->data + (size_t)p->block_num * PROFILE_SECTOR_SIZE,
                p->in_buf, PROFILE_SECTOR_SIZE);
-        p->completion_pending = true;
     } else {
         protocol_error(p, "write of block beyond end of disk", p->block_num & 0xFF);
         fprintf(stderr, "ProFile: block $%06X, disk has $%06X\n",
@@ -256,8 +255,6 @@ uint8_t profile_strobe_read(profile_t *p) {
         return val;
     }
     p->out_index++;
-    if (p->out_index == p->out_len && p->out_len > PROFILE_STATUS_SIZE)
-        p->completion_pending = true;
     return val;
 }
 
@@ -272,12 +269,4 @@ void profile_tick(profile_t *p, int cpu_cycles) {
 
 bool profile_bsy(const profile_t *p) {
     return p->busy;
-}
-
-bool profile_check_irq(profile_t *p) {
-    if (p->completion_pending) {
-        p->completion_pending = false;
-        return true;
-    }
-    return false;
 }

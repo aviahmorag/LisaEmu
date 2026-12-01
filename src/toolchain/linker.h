@@ -146,14 +146,13 @@ typedef struct {
     /* Global data area */
     uint32_t global_data_size;
 
-    /* Link one position-independent code segment the way Apple's linker
-     * builds a driver: based at 0, only modules reachable from module 0,
-     * every reference PC-relative. Absolute references are link errors. */
-    bool position_independent;
-    /* Position-independent link: offset of the main program's entry. */
+    /* Every link is position-independent, the way Apple's linker builds a
+     * driver: based at 0, only modules reachable from module 0, every
+     * reference PC-relative. Absolute references are link errors. */
+    /* Offset of the main program's entry. */
     uint32_t program_entry;
 
-    /* Segmented link (needs position_independent): place code by segment
+    /* Segmented link: place code by segment
      * name, join segments through a jump table addressed off A5, the way
      * Apple's linker builds system.os. `segment_order` is a NULL-terminated
      * list of segment names in output order; a name not on it is an error. */
@@ -173,7 +172,7 @@ typedef struct {
     struct { int seg; uint32_t offset; } *jt;
     int num_jt;
 
-    /* Intrinsic library link (needs position_independent): every segment
+    /* Intrinsic library link: every segment
      * starts with a jump table of `JMP d16(PC)` to its exported entries,
      * ordered as Apple's linker orders them; a reference to another
      * segment becomes an intrinsic call word with the absolute address of
@@ -204,9 +203,6 @@ typedef struct {
 /* Public API */
 void linker_init(linker_t *lk);
 void linker_free(linker_t *lk);
-
-/* Load an OBJ file into the linker */
-bool linker_load_obj(linker_t *lk, const char *filename);
 
 /* Load from codegen output directly (in-memory) */
 bool linker_load_codegen(linker_t *lk, const char *name,
@@ -244,9 +240,6 @@ bool linker_link(linker_t *lk);
 
 /* Write output to a binary file */
 bool linker_write_binary(linker_t *lk, const char *filename);
-
-/* Write output as a Lisa intrinsic library (.lib) */
-bool linker_write_lib(linker_t *lk, const char *filename);
 
 /* Get linked output */
 const uint8_t *linker_get_output(linker_t *lk, uint32_t *size);

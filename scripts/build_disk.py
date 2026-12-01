@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
-"""Write a copy of an Apple-built Lisa OS disk with every file we build from source put in.
+"""Build the Lisa OS disk: an Apple-built disk with every file we build from source put in.
 
 Usage:
-  make_substituted_image.py <reference-image> <build-dir> <out-image>
+  build_disk.py libraries <reference-image> <out-dir>
+      Extract Apple's libraries that our programs are still linked against, and their
+      entry tables, into <out-dir> (the toolchain reads them from there).
+  build_disk.py image <reference-image> <system-dir> <out-image>
+      Write <out-image>: the reference disk with our files in place of Apple's and
+      without LisaBug (no source was released for it; the system runs without it).
 
-<build-dir> is the toolchain's output (build/LisaOS.lisa): each target's object file is at
-<build-dir>/<target>/<file name>. Prints which files on the disk are ours and which are
-still Apple's. A target that was not built is an error, not a skip.
+<system-dir> is the toolchain's output (build/system): each target's object file is at
+<system-dir>/<target>/<file name>. Prints which files on the disk are ours and which are
+still Apple's. A target that was not built is an error, not a skip. The reference image
+is never modified.
 """
 import os
 import sys
@@ -18,24 +24,24 @@ import lisaobj  # noqa: E402
 
 # (file on the disk, build target). The boot blocks are written from BOOT_TARGET's file.
 SUBSTITUTIONS = [
-    ("system.os", "SYSTEM.OS.REAL"),
-    ("system.lld", "SYSTEM.LLD.REAL"),
-    ("system.bt_Profile", "SYSTEM.BT_PROFILE.REAL"),
-    ("system.bt_Sony", "SYSTEM.BT_SONY.REAL"),
-    ("system.bt_Priam Disk", "SYSTEM.BT_PRIAM.REAL"),
-    ("system.cd_Profile", "SYSTEM.CD_PROFILE.REAL"),
-    ("system.cd_Console", "SYSTEM.CD_CONSOLE.REAL"),
-    ("system.cd_Sony", "SYSTEM.CD_SONY.REAL"),
-    ("system.cd_2 Port Card", "SYSTEM.CD_2PORT.REAL"),
-    ("system.cd_Archive Tape", "SYSTEM.CD_ARCHIVE.REAL"),
-    ("system.cd_Modem A", "SYSTEM.CD_MODEMA.REAL"),
-    ("system.cd_Parallel Cable", "SYSTEM.CD_PARALLEL.REAL"),
-    ("system.cd_Priam Card", "SYSTEM.CD_PRIAMCARD.REAL"),
-    ("system.cd_Priam Disk", "SYSTEM.CD_PRIAMDISK.REAL"),
-    ("system.cd_Serial Cable", "SYSTEM.CD_SERIAL.REAL"),
-    ("system.shell", "SYSTEM.SHELL.REAL"),
+    ("system.os", "SYSTEM.OS"),
+    ("system.lld", "SYSTEM.LLD"),
+    ("system.bt_Profile", "SYSTEM.BT_PROFILE"),
+    ("system.bt_Sony", "SYSTEM.BT_SONY"),
+    ("system.bt_Priam Disk", "SYSTEM.BT_PRIAM"),
+    ("system.cd_Profile", "SYSTEM.CD_PROFILE"),
+    ("system.cd_Console", "SYSTEM.CD_CONSOLE"),
+    ("system.cd_Sony", "SYSTEM.CD_SONY"),
+    ("system.cd_2 Port Card", "SYSTEM.CD_2PORT"),
+    ("system.cd_Archive Tape", "SYSTEM.CD_ARCHIVE"),
+    ("system.cd_Modem A", "SYSTEM.CD_MODEMA"),
+    ("system.cd_Parallel Cable", "SYSTEM.CD_PARALLEL"),
+    ("system.cd_Priam Card", "SYSTEM.CD_PRIAMCARD"),
+    ("system.cd_Priam Disk", "SYSTEM.CD_PRIAMDISK"),
+    ("system.cd_Serial Cable", "SYSTEM.CD_SERIAL"),
+    ("system.shell", "SYSTEM.SHELL"),
 ]
-BOOT_TARGET = ("system.bt_Profile", "SYSTEM.BT_PROFILE.REAL")
+BOOT_TARGET = ("system.bt_Profile", "SYSTEM.BT_PROFILE")
 
 # (file on the disk, build target, the library's name in the Intrinsic.Lib directory).
 # After a library is replaced, its segment locations and sizes and its units' data sizes
@@ -44,6 +50,15 @@ LIBRARIES = [
     ("iospaslib.obj", "IOSPASLIB", "IOSPASLIB.OBJ"),
 ]
 DIRECTORY = "Intrinsic.Lib"
+
+# Files left off the disk: LisaBug, for which Apple released no source.
+LEFT_OUT = ["system.debug", "system.debug2"]
+
+# (file on the disk, library name): Apple's libraries our programs are linked against
+# until we build them ourselves. The toolchain needs each one's entry table.
+APPLE_LIBRARIES = [
+    ("Sys1Lib.Obj", "SYS1LIB"),
+]
 
 
 def built_path(build_dir: str, name: str, target: str) -> str:
@@ -67,12 +82,40 @@ def check_entries_kept(name: str, old: bytes, new: bytes) -> None:
                                  f"or at another address in the new one: {' '.join(moved[:8])}")
 
 
+def extract_libraries(image: bytes, out_dir: str, libraries=None) -> list:
+    """Write each library and its entry table (<name>.entries) to out_dir; return the paths."""
+    libraries = APPLE_LIBRARIES if libraries is None else libraries
+    volume = lisafs.Volume(image)
+    os.makedirs(out_dir, exist_ok=True)
+    written = []
+    for file_name, library in libraries:
+        contents = volume.read_file(volume.find(file_name))
+        try:
+            table = lisaobj.link_table(lisaobj.parse(contents))
+        except lisaobj.LisaObjError as err:
+            raise lisafs.LisaFSError(f"{file_name}: {err}") from err
+        obj_path = os.path.join(out_dir, file_name)
+        table_path = os.path.join(out_dir, library + ".entries")
+        with open(obj_path, "wb") as f:
+            f.write(contents)
+        with open(table_path, "w") as f:
+            f.write(table)
+        written += [obj_path, table_path]
+    return written
+
+
 def substitute(image: bytes, build_dir: str, substitutions=None, boot_target=BOOT_TARGET,
-               libraries=None, directory=DIRECTORY):
+               libraries=None, directory=DIRECTORY, left_out=None):
     """Return (new image bytes, report rows). A row is (name, owner, old size, new size)."""
     substitutions = SUBSTITUTIONS if substitutions is None else substitutions
     libraries = LIBRARIES if libraries is None else libraries
+    left_out = LEFT_OUT if left_out is None else left_out
     volume = lisafs.Volume(image)
+    removed = []
+    for name in left_out:
+        entry = volume.find(name)
+        volume.delete_file(entry)
+        removed.append((entry.name, "left out", entry.size, 0))
     ours = {}
     updated = {}
     for name, target, directory_name in libraries:
@@ -117,40 +160,55 @@ def substitute(image: bytes, build_dir: str, substitutions=None, boot_target=BOO
             rows.append((entry.name, "updated", updated[entry.fileid][0], updated[entry.fileid][1]))
         else:
             rows.append((entry.name, "Apple's", entry.size, entry.size))
-    return bytes(volume.image), rows
+    return bytes(volume.image), rows + removed
 
 
 def format_report(rows) -> str:
     lines = []
-    for owner in ("ours", "updated", "Apple's"):
+    for owner in ("ours", "updated", "left out", "Apple's"):
         group = [r for r in rows if r[1] == owner]
+        if owner == "left out" and not group:
+            continue
         files = [r for r in group if r[2] is not None]   # the boot blocks are not a file
-        lines.append(f"{owner}: {len(files)} files, {sum(r[3] for r in files)} bytes"
+        size = sum(r[2] if owner == "left out" else r[3] for r in files)
+        lines.append(f"{owner}: {len(files)} files, {size} bytes"
                      + (" (plus the boot blocks)" if len(files) != len(group) else ""))
-        if owner != "Apple's":
+        if owner == "left out":
+            lines += [f"  {old:8d}  {name}" for name, _owner, old, _new in group]
+        elif owner != "Apple's":
             for name, _owner, old, new in group:
                 was = "" if old is None else f" (Apple's was {old})"
                 lines.append(f"  {new:8d}  {name}{was}")
     return "\n".join(lines)
 
 
-def main(argv: list) -> int:
-    if len(argv) != 4:
-        print(__doc__, file=sys.stderr)
-        return 2
-    reference, build_dir, out_path = argv[1:]
-    try:
-        if os.path.exists(out_path) and os.path.samefile(reference, out_path):
-            raise lisafs.LisaFSError("refusing to overwrite the reference image")
-        with open(reference, "rb") as f:
-            image, rows = substitute(f.read(), build_dir)
-        with open(out_path, "wb") as f:
-            f.write(image)
-    except (lisafs.LisaFSError, OSError) as err:
-        print(f"make_substituted_image: error: {err}", file=sys.stderr)
-        return 1
+def cmd_libraries(reference: str, out_dir: str) -> None:
+    with open(reference, "rb") as f:
+        for path in extract_libraries(f.read(), out_dir):
+            print(f"wrote {path}")
+
+
+def cmd_image(reference: str, build_dir: str, out_path: str) -> None:
+    if os.path.exists(out_path) and os.path.samefile(reference, out_path):
+        raise lisafs.LisaFSError("refusing to overwrite the reference image")
+    with open(reference, "rb") as f:
+        image, rows = substitute(f.read(), build_dir)
+    with open(out_path, "wb") as f:
+        f.write(image)
     print(format_report(rows))
     print(f"wrote {out_path}")
+
+
+def main(argv: list) -> int:
+    commands = {"libraries": (cmd_libraries, 2), "image": (cmd_image, 3)}
+    if len(argv) < 2 or argv[1] not in commands or len(argv) - 2 != commands[argv[1]][1]:
+        print(__doc__, file=sys.stderr)
+        return 2
+    try:
+        commands[argv[1]][0](*argv[2:])
+    except (lisafs.LisaFSError, OSError) as err:
+        print(f"build_disk: error: {err}", file=sys.stderr)
+        return 1
     return 0
 
 

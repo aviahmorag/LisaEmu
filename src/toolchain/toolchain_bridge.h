@@ -1,8 +1,7 @@
 /*
  * LisaEm Toolchain — C Bridge API for Swift
  *
- * Provides a simple C API that Swift can call through the bridging header
- * to compile Lisa source, link objects, and build disk images.
+ * The build entry point, callable from Swift through the bridging header.
  */
 
 #ifndef TOOLCHAIN_BRIDGE_H
@@ -22,41 +21,31 @@ typedef void (*build_progress_fn)(const char *message, int current, int total);
 typedef struct {
     bool success;
     char error_message[512];
-    char output_path[512];    /* Path to the built disk image */
     int files_compiled;
     int files_assembled;
     int files_linked;
-    int errors;
 } build_result_t;
 
 /*
- * Build a bootable Lisa disk image from source.
+ * Build every system file we have a target for from Apple's source.
  *
- * source_dir: path to the Lisa_Source directory
- * output_dir: path to write build artifacts
+ * source_dir: the Lisa_Source folder
+ * output_dir: each target's object file is written to
+ *             <output_dir>/<target name>/<file name on the disk>
+ * apple_libraries_dir: folder holding the entry tables (<NAME>.entries,
+ *             written by scripts/build_disk.py) of Apple's libraries that
+ *             our programs are still linked against; NULL if there is none
  * progress:   callback for progress updates (may be NULL)
  *
- * Returns: build result with success/failure and output path
+ * A target that fails to compile, assemble or link stops the build.
  */
 build_result_t toolchain_build(const char *source_dir,
                                 const char *output_dir,
+                                const char *apple_libraries_dir,
                                 build_progress_fn progress);
 
-/* HLE addresses exported by toolchain_build (valid after successful build) */
-extern uint32_t hle_addr_calldriver;
-extern uint32_t hle_addr_system_error;
-
-/*
- * Quick check if a directory looks like a valid Lisa_Source tree.
- * Returns true if expected subdirectories exist.
- */
+/* True if the folder looks like Apple's Lisa OS source release. */
 bool toolchain_validate_source(const char *source_dir);
-
-/*
- * Get the path to a specific built artifact.
- * artifact: "profile" for ProFile image, "rom" for ROM, "floppy" for floppy
- */
-const char *toolchain_get_artifact(const char *output_dir, const char *artifact);
 
 #ifdef __cplusplus
 }

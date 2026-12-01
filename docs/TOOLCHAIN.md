@@ -1,10 +1,27 @@
-# Toolchain — Compiling Lisa OS 3.1 from Source
+# Toolchain: compiling Lisa OS from source
 
-## The Challenge
+`Lisa_Source` holds Apple's Pascal and assembly source, build scripts and
+linkmaps, but the tools that built it ran on the Lisa itself. Ours are in
+`src/toolchain/`: a 68000 assembler (`asm68k.c`), a Lisa Pascal compiler
+(`pascal_lexer.c`, `pascal_parser.c`, `pascal_codegen.c`) and a linker
+(`linker.c`) that writes Apple's object file format. `compile_targets.c`
+lists what is built, one target per file of the Lisa system, and
+`toolchain_bridge.c` runs the build.
 
-Lisa_Source contains everything needed to build Lisa OS: Pascal source, assembly source, build scripts, linkmaps, font files, and a handful of pre-compiled objects. But the original build tools (Lisa Pascal compiler, assembler, linker) ran on the Lisa Workshop — they don't exist for modern systems.
+There is one compiler mode: Apple's own conventions (record layout, calling
+convention, position-independent code, Apple's object files), so that every
+file we build runs inside a system that still has Apple's files next to it.
 
-To go from source to a running Lisa, we need to build (or find) cross-compilation tools that produce Lisa-compatible binaries.
+```bash
+make disk                 # build every target, write build/LisaOS.image
+./build/lisaemu --build Lisa_Source build/system build/apple_libraries    # the toolchain step alone
+make test                 # src/toolchain/test_toolchain.c runs compiled code on the 68000 core
+make audit                # parser, code generator and assembler over the whole source tree
+```
+
+Each target's object file is written to `build/system/<TARGET>/<file name>`,
+with its link map (`segments.map`) for segmented targets.
+`docs/SUBSTITUTION.md` is the scoreboard of what is built.
 
 ## What the Original Build Used
 
@@ -19,52 +36,7 @@ From analysis of BUILD-*.TEXT scripts in `LISA_OS/BUILD/` and `LISA_OS/OS exec f
 | IUManager | `IUManager` | Manages intrinsic.lib (runtime library container) |
 | ChangeSeg | `changeseg` | Reassigns segment names in objects |
 
-## What We Need to Build
-
-### 1. Motorola 68000 Cross-Assembler
-
-**Status**: Largely solved. Several options exist:
-- **vasm** (open source, mature) — supports Motorola syntax
-- **Easy68K** — educational 68000 assembler
-- Custom assembler matching Lisa syntax (`.func`, `.proc`, `.ref`, `equ` directives)
-
-**Complications**: Lisa assembly uses some custom directives and the `.INCLUDE` mechanism references Lisa filesystem paths (`SOURCE/PASCALDEFS.TEXT`).
-
-### 2. Lisa Pascal Cross-Compiler
-
-**Status**: This is the hard part. Lisa Pascal is a custom Apple dialect with:
-- `UNIT` / `INTERFACE` / `IMPLEMENTATION` structure
-- Compiler directives: `{$U path}` (use unit), `{$IFC}` (conditional), `{$R-}` (range check off), `{$X-}` (stack expansion off)
-- `STRING[n]` types
-- `PACKED ARRAY` and `PACKED RECORD`
-- `SET OF` with large ranges
-- 68000-specific calling conventions
-- Segment management directives
-- The `USES` clause with object file paths
-
-**Options**:
-1. **Write a Lisa Pascal → C transpiler** — Parse Lisa Pascal, generate equivalent C, compile with a 68000 C cross-compiler
-2. **Write a Lisa Pascal cross-compiler** — Full compiler targeting 68000 object format
-3. **Use the Lisa Workshop itself** — Run the Lisa Workshop in the emulator to compile (chicken-and-egg, but possible with a bootstrap ROM)
-4. **Adapt an existing Pascal compiler** — Free Pascal or GNU Pascal as a base, add Lisa extensions
-
-### 3. Linker
-
-**Status**: Needs to be written.
-- Must understand Lisa object file format (segment tables, module lists, entry points)
-- Must handle the intrinsic library format (`.lib` files)
-- Must produce the Lisa executable format
-- Linkmaps in the source show exactly what the output should look like
-
-### 4. Disk Image Builder
-
-**Status**: Needs to be written.
-- Must create a bootable disk image (ProFile or Sony format)
-- Must write boot tracks (`system.bt_Profile`, `system.bt_Sony`, etc.)
-- Must lay out the file system (Lisa FS format)
-- Must install all system files, libraries, applications, fonts, and device configs
-
-## Build Order (from source scripts)
+## Apple's build order (from the source's build scripts)
 
 ```
 Phase 1: Libraries
@@ -90,22 +62,6 @@ Phase 4: Packaging
   14. Build APIN installer diskettes (optional)
 ```
 
-## Pragmatic Bootstrap Strategy
-
-Since building the full toolchain is a major project, here's a phased approach:
-
-### Phase A: Emulator with External Binaries
-Use pre-existing Lisa ROM dumps and disk images (from preservation communities) to verify the emulator works. This proves the hardware emulation is correct.
-
-### Phase B: 68000 Assembler Integration
-Integrate an existing 68000 cross-assembler (vasm) to compile the assembly source files. This covers ~40% of the codebase (all hardware drivers, startup code, performance-critical routines).
-
-### Phase C: Lisa Pascal Compiler
-Build a Lisa Pascal cross-compiler. Start with a subset that can compile the simpler units, then expand. The linkmaps provide exact expected output to validate against.
-
-### Phase D: Full Self-Hosted Build
-Once the toolchain can compile all source files, build Lisa OS entirely from `Lisa_Source/` and boot it in the emulator. No external binaries needed.
-
 ## Object File Format
 
 From linkmap analysis, Lisa object files contain:
@@ -126,11 +82,10 @@ References:    2891
 Global data:   $0006D2 bytes
 ```
 
-## Apple ABI Mode
+## What the compiler and linker produce
 
-Code that must run inside an Apple-built system (first case: `system.cd_Profile`
-on a stock Lisa OS 3.0 disk) is built by a compile target with
-`apple_abi = true` (`src/toolchain/compile_targets.c`). In this mode:
+Our code must run inside an Apple-built system (first case: `system.cd_Profile`
+on a stock Lisa OS 3.0 disk), so every target follows Apple's conventions:
 
 - **Hermetic compile.** Only the target's own interface units define types,
   constants and signatures.
@@ -147,18 +102,15 @@ on a stock Lisa OS 3.0 disk) is built by a compile target with
   and rejects absolute or unresolved references.
 - **Output** is an Apple executable object file (VersionCtrl, Executable,
   ModuleName, CodeBlock, EndBlock, EOFMark blocks), written to
-  `build/LisaOS.lisa/<target>/<out_path>`.
+  `build/system/<target>/<out_path>`.
 
-Targets without the flag (the from-source kernel and its drivers) still use
-this compiler's legacy internal ABI.
-
-`src/toolchain/test_apple_abi.c` runs code built this way on the 68000 core.
+`src/toolchain/test_toolchain.c` runs code built this way on the 68000 core.
 
 ### Conventions taken from Apple's binaries
 
 Each of these was read out of Apple's compiled `system.os` (extract it with
 `scripts/lisafs.py`) or out of Apple's assembly sources, and is what the
-Apple-ABI code generator emits:
+code generator emits:
 
 - **Nested procedures.** The static link is the last argument pushed, so the
   callee finds it at `8(A6)` with its declared parameters above it. A parent
@@ -214,10 +166,9 @@ Apple-ABI code generator emits:
   `left_sort_ptr`).
 - **Assembler.** A label belongs to its `.PROC`/`.FUNC`: a name defined in
   several (OSINTPASLIB's `I.LOOP`) resolves inside the referencing one.
-  `ANDI/ORI/EORI #n,SR` and `,CCR` are encoded as such. (Both only for
-  Apple-ABI targets; the legacy targets keep their old output.)
+  `ANDI/ORI/EORI #n,SR` and `,CCR` are encoded as such.
 
-Anything the code generator cannot express in this mode is a compile error.
+Anything the code generator cannot express is a compile error.
 
 ### Segmented programs (`segment_order` targets)
 
@@ -285,12 +236,12 @@ ALEX-LINK-LIBHW):
   runtime calls are intrinsic call words; the file carries the UnitTable
   and SegmentTable; its segment is at $240000). The program is never
   executed.
-- **A target names its sources.** A module on an Apple-ABI target's list
+- **A target names its sources.** A module on a target's list
   is compiled even when the general file filter calls it a utility
   (DRVRMAIN).
 
-`make substituted-image` builds everything and writes
-`build/substituted.image`; `docs/SUBSTITUTION.md` is the scoreboard.
+`make disk` builds everything and writes `build/LisaOS.image`;
+`docs/SUBSTITUTION.md` is the scoreboard.
 
 ### Intrinsic libraries (`lib_segments` targets) and programs that use them
 
@@ -353,7 +304,8 @@ trip every object file on the disk byte for byte.
   modules do not define against the libraries' entries (IUJSR etc.), and
   its object file carries the libraries' UnitTable and SegmentTable. A
   library is one linked earlier in the build, or Apple's own through an
-  entry table (`lisaobj.py entries`, `LISAEMU_APPLE_LIBRARIES`). Units
+  entry table (`scripts/build_disk.py libraries` writes it into the folder
+  given to the build). Units
   whose code is in a library are compiled for their INTERFACE only
   (`interface_only`: the source is cut after IMPLEMENTATION). A user
   program's segments are MMU segments 1 up (`system.shell`: $20000,
@@ -406,8 +358,7 @@ trip every object file on the disk byte for byte.
 
 ### Apple's assembler, as observed
 
-All of these apply to Apple-ABI targets only; the legacy targets keep their
-old output. With them our LIBHW DRIVERS (9,454 bytes) equals the code in
+With these rules our LIBHW DRIVERS (9,454 bytes) equals the code in
 Apple's `system.lld` byte for byte.
 
 - Expressions are evaluated left to right with no precedence; `|`, `&`
@@ -427,15 +378,11 @@ Apple's `system.lld` byte for byte.
   TAIL macro nests them).
 - `BLO.S` gets the word form (one observation, KEYBD's `BLO.S @3`).
 
-### Kernel in Apple ABI (`SYSTEM.OS.REAL`)
+### The kernel (`SYSTEM.OS`)
 
 ```bash
-./build/lisaemu --headless Lisa_Source 1
-python3 scripts/lisafs.py replace prebuilt/los_compilation_base.image system.os \
-    build/LisaOS.lisa/SYSTEM.OS.REAL/system.os .claude-tmp/kwork.image
-LISA_KMAP=build/LisaOS.lisa/SYSTEM.OS.REAL/segments.map LISA_KTRACE=.claude-tmp/kw.trace \
-LISA_KEYS="300:6A,320:48,800:6A,820:48" LISA_DUMP_RAM=.claude-tmp/kw.ram \
-    ./build/lisaemu --headless --image .claude-tmp/kwork.image 3000
+make disk
+scripts/trace_kernel.sh build/LisaOS.image build/check/kernel     # boot with a trace of kernel routines
 ```
 
 The target is part of the default build. It links (24 segments, same names
@@ -457,23 +404,24 @@ Debugging aids (developer-only, observers; `src/main_sdl.c`):
 - `LISA_LDRTRACE=1` logs every call a kernel makes back into the boot
   loader, with file names. The loader is the same binary under Apple's
   kernel and ours, so the two logs can be diffed without symbols.
-- `LISAEMU_DUMP_SEGMENTS=1` (build) writes each segment's code next to
-  `segments.map` for disassembly.
+- `LISAEMU_DUMP_SEGMENTS=1 make disk` writes each segment's code next to
+  `segments.map` for disassembly; `LISAEMU_DUMP_MODULES=<dir>` writes each
+  compiled module's code.
 - `LISA_DISKTRACE=<file>` lists the ProFile blocks the guest read;
   `python3 scripts/lisafs.py usage <image> <file>` says which files those
   were. This is how "the boot uses this file" is established.
 
 - `LISA_KARGS` records, for each named routine, the 16 bytes above the
   return address and what each of those four longs points at (hex and text).
-- `.claude-tmp/tools/kdis.py NAME` disassembles one routine of our kernel
-  with call targets named; `.claude-tmp/tools/asmdiff.py` finds every
+- `scripts/compare/kdis.py NAME` disassembles one routine of our kernel
+  with call targets named; `scripts/compare/asmdiff.py` finds every
   routine of ours whose opening instructions also occur in Apple's
   `system.os` and reports the first instruction that differs (equivalent
   encodings ignored). Assembly routines should match to their end, so this
   catches assembler bugs without booting: it found the `a7_field(sp)` and
   `MOVEM.L (SP)+,A0` errors below.
 
-Miscompiles found by booting (each has a test in `test_apple_abi.c`):
+Miscompiles found by booting (each has a test in `test_toolchain.c`):
 
 - A one-character literal is a CHAR (`c <> '-'` compared string addresses;
   Gobble never saw a delimiter: SYSTEM ERROR 10100). It is a string only
@@ -496,7 +444,7 @@ Miscompiles found by booting (each has a test in `test_apple_abi.c`):
   the type's limit.
 - An enum constant hides a different meaning of its name imported from a
   USED unit; a clash inside one unit is an error.
-- Assembler (Apple-ABI targets only): `CMP/ADD/SUB/AND/OR #imm,<memory>`
+- Assembler: `CMP/ADD/SUB/AND/OR #imm,<memory>`
   is the immediate form (UNPACKCODE's `CMP.L #1,24(A6)` was an EOR that
   destroyed its argument, so every packed code segment failed to load);
   only a whole operand made of register names is a register (`a7_field(sp)`
@@ -522,16 +470,10 @@ branch lands between a literal load and the instruction that uses it; no
 construct of the code generator does that today, and the boot and the
 execution tests pass with them, but it is an assumption, not a proof.
 
-Known defects (not fixed): the legacy assembler path still takes a nested
-`.ELSE` in a skipped region as live, sends `B<cc> *+n` to the wrong place
-and has no `|` or `<...>` in expressions (the fixes are Apple-ABI only so
-the legacy output does not change). An absolute reference to a `.DEF`'d
+Known defects (not fixed): an absolute reference to a `.DEF`'d
 code label in a destination operand is assembled as a plain absolute
 address with no relocation; no driver source does this. A FOR loop whose variable is a global, a byte
 or a variable of an enclosing procedure takes the general path, which is
 correct at the type's limit but larger. Two enum constants of one name and
 the same ordinal in one unit are accepted. A by-value aggregate is copied
-even when the callee never writes it (Apple does the same). The legacy
-targets still assemble `ANDI/ORI #n,SR` as an operation on D0, resolve
-duplicate labels by proximity rather than by `.PROC`, turn `CMP #imm,<mem>`
-into the register form and read `a7_field(sp)` as A7.
+even when the callee never writes it (Apple does the same).

@@ -1,29 +1,7 @@
 import SwiftUI
-import UniformTypeIdentifiers
 
 struct ContentView: View {
-    @State private var viewModel = EmulatorViewModel()
-    @State private var showingFilePicker = false
-    @State private var pickerMode: PickerMode = .image
-    @State private var pendingSourceURL: URL?
-
-    enum PickerMode {
-        case source       // picking Lisa_Source folder
-        case output       // picking output folder (after source is chosen)
-        case image        // picking a .lisa system bundle
-        case diskImage    // picking an Apple-built ProFile disk image
-    }
-
-    // ".lisa" system bundle type — exported by the app via Info.plist
-    // (see UTExportedTypeDeclarations, identifier com.aviahmorag.lisaOS.system,
-    // conforming to com.apple.package). At runtime we prefer the declared
-    // identifier; fall back to a filename-extension lookup if for some
-    // reason LaunchServices hasn't finished registering it yet.
-    static let lisaBundleType: UTType = {
-        UTType("com.aviahmorag.lisaOS.system")
-            ?? UTType(filenameExtension: "lisa", conformingTo: .package)
-            ?? .package
-    }()
+    @Bindable var viewModel: EmulatorViewModel
 
     var body: some View {
         VStack(spacing: 0) {
@@ -91,23 +69,18 @@ struct ContentView: View {
         .toolbar {
             ToolbarItem(placement: .automatic) {
                 Button {
-                    pickerMode = .diskImage
-                    showingFilePicker = true
+                    viewModel.chooseDiskImage()
                 } label: {
                     Label("Open Disk Image", systemImage: "externaldrive")
                         .labelStyle(.titleAndIcon)
                 }
                 .help("Choose a Lisa hard disk image to start from")
-                .disabled(viewModel.isRunning)
+                .disabled(viewModel.isRunning || viewModel.isBuilding)
             }
 
             ToolbarItem(placement: .automatic) {
                 Button {
-                    if viewModel.isRunning {
-                        viewModel.stopEmulation()
-                    } else {
-                        viewModel.startEmulation()
-                    }
+                    viewModel.togglePower()
                 } label: {
                     Label(
                         viewModel.isRunning ? "Power Off" : "Power On",
@@ -115,17 +88,15 @@ struct ContentView: View {
                     )
                     .labelStyle(.titleAndIcon)
                 }
-                .disabled(!viewModel.isRunning && !viewModel.buildComplete)
+                .disabled(!viewModel.isRunning && !viewModel.hasDisk)
                 .help(viewModel.isRunning
                       ? "Turn the Lisa off"
-                      : (viewModel.buildComplete
-                         ? "Turn the Lisa on"
-                         : "Open a disk image first"))
+                      : (viewModel.hasDisk ? "Turn the Lisa on" : "Open a disk image first"))
             }
 
             ToolbarItem(placement: .automatic) {
                 Button {
-                    viewModel.reset()
+                    viewModel.restart()
                 } label: {
                     Label("Restart", systemImage: "arrow.counterclockwise")
                         .labelStyle(.titleAndIcon)
@@ -137,17 +108,12 @@ struct ContentView: View {
             ToolbarItem(placement: .automatic) {
                 Menu {
                     Button("Build from Source…") {
-                        pickerMode = .source
-                        showingFilePicker = true
+                        viewModel.chooseAndBuildFromSource()
                     }
                     .disabled(viewModel.isBuilding || viewModel.isRunning)
-                    Button("Open Built System…") {
-                        pickerMode = .image
-                        showingFilePicker = true
-                    }
-                    .disabled(viewModel.isRunning)
                     Divider()
                     Button("CPU Debugger") {
+                        viewModel.updateCPUState()
                         viewModel.showDebugger.toggle()
                     }
                     Button(viewModel.showLogs ? "Hide Logs" : "Show Logs") {
@@ -157,61 +123,25 @@ struct ContentView: View {
                     Label("Developer", systemImage: "wrench.and.screwdriver")
                         .labelStyle(.titleAndIcon)
                 }
-                .help("Build Lisa OS from source, and debugging tools")
+                .help("Build the Lisa OS disk from source, and debugging tools")
             }
         }
-        .fileImporter(
-            isPresented: $showingFilePicker,
-            allowedContentTypes: {
-                switch pickerMode {
-                case .source, .output: return [.folder]
-                case .image:           return [Self.lisaBundleType]
-                case .diskImage:       return [.data]
-                }
-            }(),
-            allowsMultipleSelection: false
-        ) { result in
-            switch result {
-            case .success(let urls):
-                guard let url = urls.first else { return }
-                switch pickerMode {
-                case .source:
-                    viewModel.log("Selected source folder: \(url.path)")
-                    if viewModel.validateSource(url: url) {
-                        // Hold the source URL and prompt for output folder next.
-                        pendingSourceURL = url
-                        pickerMode = .output
-                        // Re-open the picker asynchronously so SwiftUI
-                        // processes the sheet dismissal before we raise it again.
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                            showingFilePicker = true
-                        }
-                    } else {
-                        let msg = "Not a valid Lisa_Source folder (expected LISA_OS subdirectory)"
-                        viewModel.statusMessage = msg
-                        viewModel.log(msg)
-                        pendingSourceURL = nil
-                    }
-                case .output:
-                    guard let srcURL = pendingSourceURL else {
-                        viewModel.log("No source folder pending — click Build from Source first")
-                        return
-                    }
-                    pendingSourceURL = nil
-                    viewModel.log("Selected output folder: \(url.path)")
-                    viewModel.buildFromSource(sourceURL: srcURL, outputURL: url)
-                case .image:
-                    viewModel.log("Opening disk image: \(url.path)")
-                    viewModel.openDiskImage(url: url)
-                case .diskImage:
-                    viewModel.openRealDiskImage(url: url)
-                }
-            case .failure(let error):
-                let msg = "Error: \(error.localizedDescription)"
-                viewModel.statusMessage = msg
-                viewModel.log(msg)
-                pendingSourceURL = nil
-            }
+        .alert("The disk is ready", isPresented: Binding(
+            get: { viewModel.builtDiskURL != nil },
+            set: { if !$0 { viewModel.finishBuild(startNow: false) } }
+        )) {
+            Button("Start the Lisa") { viewModel.finishBuild(startNow: true) }
+            Button("Not Now", role: .cancel) { viewModel.finishBuild(startNow: false) }
+        } message: {
+            Text("\(viewModel.builtDiskURL?.lastPathComponent ?? "The disk") was built from source. Start the Lisa from it now?")
+        }
+        .alert("Something went wrong", isPresented: Binding(
+            get: { viewModel.alertMessage != nil },
+            set: { if !$0 { viewModel.alertMessage = nil } }
+        )) {
+            Button("OK", role: .cancel) { viewModel.alertMessage = nil }
+        } message: {
+            Text(viewModel.alertMessage ?? "")
         }
         .sheet(isPresented: $viewModel.showDebugger) {
             DebuggerView(viewModel: viewModel)
@@ -269,5 +199,5 @@ struct DebuggerView: View {
 }
 
 #Preview {
-    ContentView()
+    ContentView(viewModel: EmulatorViewModel())
 }

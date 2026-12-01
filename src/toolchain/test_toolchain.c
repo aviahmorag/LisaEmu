@@ -1,6 +1,6 @@
-/* Regression tests for the Apple-ABI toolchain mode: Pascal compiled with
- * codegen_set_apple_abi(), assembled with pc_relative_refs, linked
- * position-independent, then RUN on the 68000 core at two load addresses.
+/* Regression tests for the toolchain: Pascal compiled, assembly assembled
+ * and both linked position-independent, then RUN on the 68000 core at two
+ * load addresses.
  * Expected values are the conventions and record offsets observed in
  * Apple's own compiled ProFile driver. Also covers the assembler fixes the
  * driver exposed: LABEL(Dn) table lookups and out-of-range `.S` branches. */
@@ -13,24 +13,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-
-/* Emulator-core symbols m68k.c's boot diagnostics link against. */
-int g_slr_enforce;
-uint32_t g_hle_smt_base, hle_addr_system_error;
-bool lisa_hle_enter_loader(m68k_t *c) { (void)c; return false; }
-bool lisa_hle_p115_fixup_pending(void) { return false; }
-void lisa_hle_p115_clear(void) {}
-void lisa_hle_prog_mmu(uint32_t d, uint32_t i, uint32_t n, uint32_t b) { (void)d; (void)i; (void)n; (void)b; }
-uint8_t lisa_mem_read_phys8(uint32_t a) { (void)a; return 0; }
-uint16_t lisa_mem_read_phys16(uint32_t a) { (void)a; return 0; }
-uint32_t lisa_mem_read_phys32(uint32_t a) { (void)a; return 0; }
-bool lisa_mmu_seg_info(int c, int s, uint16_t *o, uint16_t *l, uint8_t *ch) {
-    (void)c; (void)s; (void)o; (void)l; (void)ch; return false;
-}
-uint32_t lisa_mmu_xlate_info(uint32_t a, int *s, uint16_t *o, uint16_t *l, uint8_t *ch) {
-    (void)s; (void)o; (void)l; (void)ch; return a;
-}
-extern bool g_faithful_hw;
 
 static int failures = 0;
 
@@ -66,7 +48,6 @@ static bool run_at(const uint8_t *code, uint32_t size, uint32_t base) {
     cpu.read8 = r8; cpu.read16 = r16; cpu.read32 = r32;
     cpu.write8 = w8; cpu.write16 = w16; cpu.write32 = w32;
     m68k_reset(&cpu);
-    g_faithful_hw = true;
     for (int i = 0; i < 20000; i++) {
         uint32_t pc = cpu.pc;
         m68k_execute(&cpu, 1);
@@ -77,10 +58,9 @@ static bool run_at(const uint8_t *code, uint32_t size, uint32_t base) {
 
 /* ---- build helpers ---------------------------------------------------- */
 
-static bool load_asm(linker_t *lk, const char *name, const char *src, bool pc_relative) {
+static bool load_asm(linker_t *lk, const char *name, const char *src) {
     asm68k_t *as = calloc(1, sizeof(asm68k_t));
     asm68k_init(as);
-    as->pc_relative_refs = pc_relative;
     bool ok = asm68k_assemble_string(as, src, name);
     CHECK(ok, "%s did not assemble (%d errors)", name, asm68k_get_error_count(as));
     if (ok) {
@@ -138,7 +118,6 @@ static bool load_pascal(linker_t *lk, const char *name, const char *src) {
     }
     codegen_t *cg = calloc(1, sizeof(codegen_t));
     codegen_init(cg);
-    codegen_set_apple_abi(cg);
     int global_top = 0;
     cg->apple_global_top = &global_top;
     cg->apple_unit_id = 1;
@@ -226,9 +205,8 @@ static const char *RUNTIME_ASM =
 static linker_t *build(const char *harness, const char *pascal) {
     linker_t *lk = calloc(1, sizeof(linker_t));
     linker_init(lk);
-    lk->position_independent = true;
-    if (!load_asm(lk, "harness", harness, true) || !load_pascal(lk, "unit", pascal) ||
-        !load_asm(lk, "runtime", RUNTIME_ASM, true) || !linker_link(lk)) {
+    if (!load_asm(lk, "harness", harness) || !load_pascal(lk, "unit", pascal) ||
+        !load_asm(lk, "runtime", RUNTIME_ASM) || !linker_link(lk)) {
         CHECK(false, "build failed (%d link errors)", linker_get_error_count(lk));
         linker_free(lk);
         free(lk);
@@ -532,10 +510,9 @@ static void test_records_and_expressions(void) {
 
 /* ---- assembler ---------------------------------------------------------- */
 
-static asm68k_t *assemble(const char *src, bool pc_relative) {
+static asm68k_t *assemble(const char *src) {
     asm68k_t *as = calloc(1, sizeof(asm68k_t));
     asm68k_init(as);
-    as->pc_relative_refs = pc_relative;
     bool ok = asm68k_assemble_string(as, src, "asm");
     CHECK(ok, "did not assemble (%d errors)", asm68k_get_error_count(as));
     return as;
@@ -553,7 +530,7 @@ static void test_asm_label_indexed_by_data_register(void) {
         "        JSR     TABLE(D0)\n"        /* 4: 4EBB 0002 */
         "TABLE   .WORD   4\n"                /* 8 */
         "        .WORD   6\n"
-        "        .END\n", false);
+        "        .END\n");
     CHECK(word_at(as, 0) == 0x303B && word_at(as, 2) == 0x0006,
           "MOVE TABLE(D0),D0 = %04X %04X, want 303B 0006 (d8(PC,D0.W))", word_at(as, 0), word_at(as, 2));
     CHECK(word_at(as, 4) == 0x4EBB && word_at(as, 6) == 0x0002,
@@ -573,7 +550,7 @@ static void test_asm_short_branch_out_of_range(void) {
         "NEXT    BSR.S   NEAR\n";            /* 10: stays short: 61F4 */
     for (int i = 0; i < 80; i++) strcat(src, "        NOP\n");
     strcat(src, "FAR     RTS\n        .END\n");
-    asm68k_t *as = assemble(src, false);
+    asm68k_t *as = assemble(src);
     uint32_t far_off = 12 + 80 * 2;
     CHECK(word_at(as, 2) == 0x6100 && word_at(as, 4) == (uint16_t)(far_off - 4),
           "out-of-range BSR.S = %04X %04X, want 6100 %04X (word form reaching FAR)",
@@ -597,7 +574,7 @@ static void test_asm_pc_relative_references(void) {
         "        MOVE.L  ABSVEC,A0\n"        /* 8: 2078 0210, constants stay absolute */
         "LOCAL   RTS\n"                      /* 12 */
         "        .END\n";
-    asm68k_t *as = assemble(src, true);
+    asm68k_t *as = assemble(src);
     CHECK(word_at(as, 0) == 0x4EBA, "JSR external = %04X, want 4EBA (d16(PC))", word_at(as, 0));
     CHECK(as->num_relocs == 1 && as->relocs[0].offset == 2 && as->relocs[0].size == 2 &&
           as->relocs[0].pc_relative, "JSR external needs one 16-bit PC-relative relocation at 2");
@@ -607,18 +584,12 @@ static void test_asm_pc_relative_references(void) {
           "MOVE.L of an EQU address must stay absolute, short form (%04X %04X)", word_at(as, 8), word_at(as, 10));
     asm68k_free(as);
     free(as);
-
-    as = assemble(src, false);
-    CHECK(word_at(as, 0) == 0x4EB9 && as->num_relocs >= 1 && !as->relocs[0].pc_relative,
-          "without pc_relative_refs the legacy absolute JSR must be unchanged");
-    asm68k_free(as);
-    free(as);
 }
 
 /* ---- linker -------------------------------------------------------------- */
 
-static void test_pic_link_drops_unreferenced_and_rejects_absolute(void) {
-    printf("test_pic_link_drops_unreferenced_and_rejects_absolute\n");
+static void test_pic_link_drops_unreferenced_and_rejects_unresolved(void) {
+    printf("test_pic_link_drops_unreferenced_and_rejects_unresolved\n");
     const char *entry =
         "        .PROC   ENTRY\n"
         "        .REF    USED\n"
@@ -631,9 +602,8 @@ static void test_pic_link_drops_unreferenced_and_rejects_absolute(void) {
 
     linker_t *lk = calloc(1, sizeof(linker_t));
     linker_init(lk);
-    lk->position_independent = true;
-    bool ok = load_asm(lk, "entry", entry, true) && load_asm(lk, "unused", unused, true) &&
-              load_asm(lk, "used", used, true) && load_pascal(lk, "main", prog) && linker_link(lk);
+    bool ok = load_asm(lk, "entry", entry) && load_asm(lk, "unused", unused) &&
+              load_asm(lk, "used", used) && load_pascal(lk, "main", prog) && linker_link(lk);
     CHECK(ok, "position-independent link failed");
     if (ok) {
         uint32_t size = 0;
@@ -652,23 +622,10 @@ static void test_pic_link_drops_unreferenced_and_rejects_absolute(void) {
     linker_free(lk);
     free(lk);
 
-    /* Same sources assembled with absolute references must be refused. */
-    lk = calloc(1, sizeof(linker_t));
-    linker_init(lk);
-    lk->position_independent = true;
-    ok = load_asm(lk, "entry", entry, false) && load_asm(lk, "used", used, false) &&
-         load_pascal(lk, "main", prog);
-    CHECK(ok, "loading modules failed");
-    CHECK(!linker_link(lk) && linker_get_error_count(lk) > 0,
-          "an absolute reference must fail a position-independent link");
-    linker_free(lk);
-    free(lk);
-
     /* A reference nobody defines is an error, never a silent stub. */
     lk = calloc(1, sizeof(linker_t));
     linker_init(lk);
-    lk->position_independent = true;
-    ok = load_asm(lk, "entry", entry, true) && load_pascal(lk, "main", prog);
+    ok = load_asm(lk, "entry", entry) && load_pascal(lk, "main", prog);
     CHECK(ok, "loading modules failed");
     CHECK(!linker_link(lk) && linker_get_error_count(lk) > 0,
           "an unresolved external must fail a position-independent link");
@@ -849,6 +806,72 @@ static void test_nested_procedures(void) {
     if (lk) run_both(lk, check_nested);
 }
 
+/* Nested procedures that share a name (the kernel's many `Recover`s): each
+ * call must reach the one nested in its own parent, also when the parent's
+ * name is 8 characters or longer and when one of them takes no parameters. */
+static const char *RECOVER_PASCAL =
+    "unit t; interface\n"
+    "procedure Get_Resources(var errnum: integer);\n"
+    "procedure Get_ProgInfo(var errnum: integer);\n"
+    "procedure Make_SProcess(var errnum: integer);\n"
+    "procedure DS_OPEN(var errnum: integer);\n"
+    "implementation\n"
+    "procedure Get_Resources;\n"
+    "  procedure Recover(error: integer);\n"
+    "  begin errnum := error; exit(Get_Resources) end;\n"
+    "begin Recover(5); errnum := 99 end;\n"
+    "procedure Get_ProgInfo;\n"
+    "  procedure Recover(error: integer);\n"
+    "  begin errnum := error + 100; exit(Get_ProgInfo) end;\n"
+    "begin Recover(6); errnum := 98 end;\n"
+    "procedure Make_SProcess;\n"
+    "  procedure Recover;\n"
+    "  begin errnum := 7 end;\n"
+    "begin if errnum <> 0 then Recover end;\n"
+    "procedure DS_OPEN;\n"
+    "  procedure RECOVER(error: integer);\n"
+    "  begin errnum := error end;\n"
+    "begin RECOVER(1) end;\n"
+    "end.\n";
+
+static const char *RECOVER_HARNESS =
+    "        .PROC   HARNESS\n"
+    "        .REF    GET_RESOURCES,GET_PROGINFO,MAKE_SPROCESS,DS_OPEN\n"
+    "        .DEF    %_GOTO,%_LSTSG\n"
+    "        PEA     $7000\n"
+    "        JSR     GET_RESOURCES\n"
+    "        PEA     $7002\n"
+    "        JSR     GET_PROGINFO\n"
+    "        MOVE.W  #1,$7004\n"
+    "        PEA     $7004\n"
+    "        JSR     MAKE_SPROCESS\n"
+    "        PEA     $7006\n"
+    "        JSR     DS_OPEN\n"
+    "        MOVE.L  SP,$7008\n"
+    "DONE    BRA.S   DONE\n"
+    /* What EXIT out of a nested procedure calls in the Pascal runtime. */
+    "%_LSTSG CLR.L   4(SP)\n"
+    "        RTS\n"
+    "%_GOTO  MOVE.L  (SP)+,A0\n"
+    "        ADDQ.L  #4,SP\n"
+    "        JMP     (A0)\n"
+    "        .END\n";
+
+static void check_recover(uint32_t base) {
+    (void)base;
+    CHECK(r16(OUT) == 5, "Get_Resources: its own Recover(5) then EXIT left %u, want 5", r16(OUT));
+    CHECK(r16(OUT + 2) == 106, "Get_ProgInfo: its own Recover(6) left %u, want 106", r16(OUT + 2));
+    CHECK(r16(OUT + 4) == 7, "Make_SProcess: its parameterless Recover left %u, want 7", r16(OUT + 4));
+    CHECK(r16(OUT + 6) == 1, "DS_OPEN: RECOVER(1) left %u, want 1", r16(OUT + 6));
+    CHECK(r32(OUT + 8) == STACK, "stack not unwound after the Recover calls (SP=$%X)", r32(OUT + 8));
+}
+
+static void test_same_named_nested_procedures(void) {
+    printf("test_same_named_nested_procedures\n");
+    linker_t *lk = build(RECOVER_HARNESS, RECOVER_PASCAL);
+    if (lk) run_both(lk, check_recover);
+}
+
 /* Exact encodings of the sequences Apple's compiler emits. */
 static bool code_has(const codegen_t *cg, const uint8_t *seq, size_t n) {
     for (uint32_t i = 0; i + n <= cg->code_size; i += 2)
@@ -864,7 +887,6 @@ static codegen_t *compile_only(const char *src, parser_t *p) {
     ast_node_t *ast = parser_parse(p);
     codegen_t *cg = calloc(1, sizeof(codegen_t));
     codegen_init(cg);
-    codegen_set_apple_abi(cg);
     static int global_top;
     global_top = 0;
     cg->apple_global_top = &global_top;
@@ -1355,7 +1377,6 @@ static linker_t *segmented_fixture(uint16_t far_opcode, const char *far_segment)
     static const char *const order[] = { "", "two", NULL };
     linker_t *lk = calloc(1, sizeof(linker_t));
     linker_init(lk);
-    lk->position_independent = true;
     lk->segmented = true;
     lk->segment_order = order;
     uint8_t main_code[20] = { 0x4E, 0xBA, 0, 0,                 /* 0: JSR FAR */
@@ -1442,7 +1463,7 @@ static void test_asm_apple_mode_fixes(void) {
         "LOOP    SUBQ.W  #1,D1\n"            /* 16 */
         "        BNE.S   LOOP\n"             /* 18: 66FC */
         "        RTS\n"
-        "        .END\n", true);
+        "        .END\n");
     CHECK(word_at(as, 0) == 0x027C && word_at(as, 2) == 0xDFFF, "ANDI #$DFFF,SR = %04X %04X, want 027C DFFF",
           word_at(as, 0), word_at(as, 2));
     CHECK(word_at(as, 4) == 0x007C && word_at(as, 6) == 0x0700, "ORI #$0700,SR = %04X %04X, want 007C 0700",
@@ -1454,7 +1475,6 @@ static void test_asm_apple_mode_fixes(void) {
 
     as = calloc(1, sizeof(asm68k_t));
     asm68k_init(as);
-    as->pc_relative_refs = true;
     bool ok = asm68k_assemble_string(as,
         "        .SEG    'one'\n"
         "        .PROC   A\n"
@@ -1602,7 +1622,7 @@ static void test_asm_boot_fixes(void) {
         "        MOVEM.L (SP)+,A0\n"         /* 12: 4CDF 0100 */
         "        ADD.W   #400,(A0)\n"        /* 16: 0650 0190 */
         "        RTS\n"
-        "        .END\n", true);
+        "        .END\n");
     CHECK(word_at(as, 0) == 0x0CAE && word_at(as, 4) == 0x0001 && word_at(as, 6) == 0x0018,
           "CMP.L #1,24(A6) = %04X .. %04X %04X, want CMPI.L (UNPACKCODE's version check)",
           word_at(as, 0), word_at(as, 4), word_at(as, 6));
@@ -1618,7 +1638,6 @@ static void test_asm_boot_fixes(void) {
 
     as = calloc(1, sizeof(asm68k_t));
     asm68k_init(as);
-    as->pc_relative_refs = true;
     bool ok = asm68k_assemble_string(as,
         "        .PROC   A\n"
         "        CMP.W   (A0),(A1)\n"
@@ -1645,7 +1664,7 @@ static void test_asm_zero_folds(void) {
         "        MOVE.L  #0,A1\n"           /* 22: 227C 0000 0000 */
         "        RTS\n"                     /* 28 */
         "LATER   .EQU    0\n"
-        "        .END\n", true);
+        "        .END\n");
     CHECK(word_at(as, 0) == 0x14BC && word_at(as, 2) == 0x0009,
           "MOVE.B #9,0(A2) = %04X %04X, want 14BC 0009", word_at(as, 0), word_at(as, 2));
     CHECK(word_at(as, 4) == 0x422B && word_at(as, 6) == 0x0019,
@@ -1659,15 +1678,6 @@ static void test_asm_zero_folds(void) {
           "TST.B LATER(A1) = %04X, a zero defined further down keeps d16(An)", word_at(as, 18));
     CHECK(word_at(as, 22) == 0x227C, "MOVE.L #0,A1 = %04X, want MOVEA (CLR has no An form)", word_at(as, 22));
     CHECK(word_at(as, 28) == 0x4E75, "RTS at 28, got %04X: the two passes disagreed on sizes", word_at(as, 28));
-    asm68k_free(as);
-    free(as);
-
-    /* The legacy targets keep their old encodings. */
-    as = assemble(
-        "        .PROC   A\n"
-        "        MOVE.B  #0,0(A2)\n"
-        "        .END\n", false);
-    CHECK(word_at(as, 0) == 0x157C, "legacy MOVE.B #0,0(A2) = %04X, want 157C unchanged", word_at(as, 0));
     asm68k_free(as);
     free(as);
 }
@@ -1707,7 +1717,7 @@ static void test_asm_apple_assembler_rules(void) {
         "        TAIL    0\n"               /* 28: 4E75 only */
         "TABLE   .WORD   7\n"               /* 30 */
         "        BLO.S   TABLE\n"           /* 32: 6500 FFFC */
-        "        .END\n", true);
+        "        .END\n");
     CHECK(word_at(as, 0) == 0x52B9 && word_at(as, 2) == 0x00CC && word_at(as, 4) == 0x0016,
           "ADD.L #1,AFTER = %04X %04X %04X, want ADDQ.L to $CC0016 (left-to-right, | and <>)",
           word_at(as, 0), word_at(as, 2), word_at(as, 4));
@@ -1756,8 +1766,7 @@ static void test_pic_link_drops_unreferenced_procedures(void) {
     const char *prog = "program main;\nbegin\nend.\n";
     linker_t *lk = calloc(1, sizeof(linker_t));
     linker_init(lk);
-    lk->position_independent = true;
-    bool ok = load_asm(lk, "entry", entry, true) && load_asm(lk, "lib", lib, true) &&
+    bool ok = load_asm(lk, "entry", entry) && load_asm(lk, "lib", lib) &&
               load_pascal(lk, "main", prog);
     link_piece_t pieces[3] = { { .start = 0, .end = 6 }, { .start = 6, .end = 10 }, { .start = 10, .end = 16 } };
     ok = ok && linker_set_module_pieces(lk, 1, pieces, 3) && linker_link(lk);
@@ -1783,14 +1792,13 @@ static void test_pic_link_drops_unreferenced_procedures(void) {
      * the last code before it, not in the module that follows. */
     lk = calloc(1, sizeof(linker_t));
     linker_init(lk);
-    lk->position_independent = true;
     cg_symbol_t term;
     memset(&term, 0, sizeof(term));
     strcpy(term.name, "USED");
     term.is_global = true;
     const char *follower = "        .PROC   FOLLOWER\n        NOP\n        NOP\n        RTS\n        .END\n";
-    ok = load_asm(lk, "entry", entry, true) && linker_load_codegen(lk, "lib#USED", NULL, 0, &term, 1, NULL, 0) &&
-         load_asm(lk, "follower", follower, true) && load_pascal(lk, "main", prog) && linker_link(lk);
+    ok = load_asm(lk, "entry", entry) && linker_load_codegen(lk, "lib#USED", NULL, 0, &term, 1, NULL, 0) &&
+         load_asm(lk, "follower", follower) && load_pascal(lk, "main", prog) && linker_link(lk);
     CHECK(ok, "link with an empty module failed (%d errors)", linker_get_error_count(lk));
     if (ok) {
         uint32_t size = 0;
@@ -1809,8 +1817,7 @@ static void test_pic_link_drops_unreferenced_procedures(void) {
     /* Without the split the module is one piece and DEAD's reference counts. */
     lk = calloc(1, sizeof(linker_t));
     linker_init(lk);
-    lk->position_independent = true;
-    ok = load_asm(lk, "entry", entry, true) && load_asm(lk, "lib", lib, true) &&
+    ok = load_asm(lk, "entry", entry) && load_asm(lk, "lib", lib) &&
          load_pascal(lk, "main", prog);
     CHECK(ok, "loading modules failed");
     CHECK(!linker_link(lk) && linker_get_error_count(lk) > 0,
@@ -2371,7 +2378,6 @@ static void test_iospaslib_units(void) {
             symbols[nsymbols++] = parsers[u]->lex.symbols[i];
         codegen_t *cg = units[u];
         codegen_init(cg);
-        codegen_set_apple_abi(cg);
         cg->apple_global_top = &a5_top;
         cg->apple_unit_id = u + 1;
         cg->apple_iu_number_of = test_iu_table;
@@ -2642,7 +2648,6 @@ static codegen_t *compile_main_pass(parser_t *p, int *global_top, codegen_t *fir
     ast_node_t *ast = parser_parse(p);
     codegen_t *cg = calloc(1, sizeof(codegen_t));
     codegen_init(cg);
-    codegen_set_apple_abi(cg);
     cg->apple_global_top = global_top;
     cg->apple_unit_id = 1;
     cg->apple_main_program = true;
@@ -2704,16 +2709,15 @@ static void test_shell_constructs(void) {
     if (c2->num_errors == 0 && c2->program_entry >= 0) {
         lk = calloc(1, sizeof(linker_t));
         linker_init(lk);
-        lk->position_independent = true;
         cg_symbol_t *syms = calloc((size_t)c2->num_globals + 1, sizeof(cg_symbol_t));
         memcpy(syms, c2->globals, (size_t)c2->num_globals * sizeof(cg_symbol_t));
         strcpy(syms[c2->num_globals].name, "MAINENTR");
         syms[c2->num_globals].offset = c2->program_entry;
-        bool ok = load_asm(lk, "harness", MAIN_HARNESS, true) &&
+        bool ok = load_asm(lk, "harness", MAIN_HARNESS) &&
                   linker_load_codegen(lk, "prog", c2->code, c2->code_size, syms, c2->num_globals + 1,
                                       c2->relocs, c2->num_relocs);
         if (ok) lk->modules[lk->num_modules - 1]->is_program = true;
-        ok = ok && load_asm(lk, "runtime", RUNTIME_ASM, true) && linker_link(lk);
+        ok = ok && load_asm(lk, "runtime", RUNTIME_ASM) && linker_link(lk);
         CHECK(ok, "main program did not link (%d errors)", linker_get_error_count(lk));
         free(syms);
         if (ok) run_both(lk, check_main);
@@ -2740,10 +2744,9 @@ static char *read_text(const char *path) {
 static linker_t *link_asm(const char *a_name, const char *a, const char *b_name, const char *b) {
     linker_t *lk = calloc(1, sizeof(linker_t));
     linker_init(lk);
-    lk->position_independent = true;
-    bool ok = load_asm(lk, a_name, a, true);
+    bool ok = load_asm(lk, a_name, a);
     if (ok) lk->modules[0]->is_program = true;
-    if (!ok || (b && !load_asm(lk, b_name, b, true)) || !linker_link(lk)) {
+    if (!ok || (b && !load_asm(lk, b_name, b)) || !linker_link(lk)) {
         CHECK(false, "%s: build failed (%d link errors)", a_name, linker_get_error_count(lk));
         linker_free(lk);
         free(lk);
@@ -2866,6 +2869,7 @@ int main(void) {
     test_calling_convention();
     test_records_and_expressions();
     test_nested_procedures();
+    test_same_named_nested_procedures();
     test_nested_encodings();
     test_nested_errors();
     test_sets_bits_with_for();
@@ -2873,7 +2877,7 @@ int main(void) {
     test_asm_label_indexed_by_data_register();
     test_asm_short_branch_out_of_range();
     test_asm_pc_relative_references();
-    test_pic_link_drops_unreferenced_and_rejects_absolute();
+    test_pic_link_drops_unreferenced_and_rejects_unresolved();
     test_kernel_codegen_semantics();
     test_operand_encodings();
     test_unit_variable_layout();
@@ -2888,6 +2892,6 @@ int main(void) {
         printf("%d failure(s)\n", failures);
         return 1;
     }
-    printf("Apple ABI toolchain tests passed\n");
+    printf("Toolchain tests passed\n");
     return 0;
 }

@@ -10,7 +10,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import lisafs  # noqa: E402
 import lisaobj  # noqa: E402
-import make_substituted_image as msi  # noqa: E402
+import build_disk as msi  # noqa: E402
 from test_lisafs import BOOT_CODE, DATA_B, SCRATCH, add_boot_block, build_image, make_object  # noqa: E402
 from test_lisaobj import LIB_FILE, make_directory, make_library  # noqa: E402
 
@@ -24,17 +24,17 @@ class SubstituteTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.build = os.path.join(self.tmp.name, "build")
         self.image = bytes(add_boot_block(build_image(interleaved=True)))
-        self.put("ALPHA.REAL", "alpha.bin", NEW_ALPHA)
-        self.put("BOOT.REAL", "system.bt_Test", make_object(BOOT_CODE))
+        self.put("ALPHA", "alpha.bin", NEW_ALPHA)
+        self.put("BOOT", "system.bt_Test", make_object(BOOT_CODE))
 
     def put(self, target, name, contents):
         os.makedirs(os.path.join(self.build, target), exist_ok=True)
         with open(os.path.join(self.build, target, name), "wb") as f:
             f.write(contents)
 
-    def substitute(self, substitutions=(("alpha.bin", "ALPHA.REAL"),), libraries=()):
-        return msi.substitute(self.image, self.build, list(substitutions), ("system.bt_Test", "BOOT.REAL"),
-                              libraries=libraries)
+    def substitute(self, substitutions=(("alpha.bin", "ALPHA"),), libraries=(), left_out=()):
+        return msi.substitute(self.image, self.build, list(substitutions), ("system.bt_Test", "BOOT"),
+                              libraries=libraries, left_out=left_out)
 
     def test_files_and_boot_blocks_are_replaced(self):
         image, rows = self.substitute()
@@ -53,16 +53,16 @@ class SubstituteTests(unittest.TestCase):
         self.assertIn("alpha.bin (Apple's was 700)", report)
 
     def test_target_that_was_not_built_is_an_error(self):
-        with self.assertRaisesRegex(lisafs.LisaFSError, "MISSING.REAL was not built"):
-            self.substitute([("alpha.bin", "MISSING.REAL")])
-        os.remove(os.path.join(self.build, "BOOT.REAL", "system.bt_Test"))
-        with self.assertRaisesRegex(lisafs.LisaFSError, "BOOT.REAL was not built"):
+        with self.assertRaisesRegex(lisafs.LisaFSError, "MISSING was not built"):
+            self.substitute([("alpha.bin", "MISSING")])
+        os.remove(os.path.join(self.build, "BOOT", "system.bt_Test"))
+        with self.assertRaisesRegex(lisafs.LisaFSError, "BOOT was not built"):
             self.substitute()
 
     def test_file_not_on_the_disk_is_an_error(self):
-        self.put("GHOST.REAL", "ghost.bin", b"x")
+        self.put("GHOST", "ghost.bin", b"x")
         with self.assertRaisesRegex(lisafs.LisaFSError, "no file named"):
-            self.substitute([("ghost.bin", "GHOST.REAL")])
+            self.substitute([("ghost.bin", "GHOST")])
 
     def with_directory(self):
         """The test volume with Beta.Text holding a stale intrinsic directory."""
@@ -73,10 +73,10 @@ class SubstituteTests(unittest.TestCase):
     def test_library_is_installed_in_the_directory(self):
         self.with_directory()
         library = make_library()
-        self.put("LIB.REAL", "alpha.bin", library.emit())
-        image, rows = msi.substitute(self.image, self.build, [], ("system.bt_Test", "BOOT.REAL"),
-                                     libraries=[("alpha.bin", "LIB.REAL", "TESTLIB.OBJ")],
-                                     directory="Beta.Text")
+        self.put("LIB", "alpha.bin", library.emit())
+        image, rows = msi.substitute(self.image, self.build, [], ("system.bt_Test", "BOOT"),
+                                     libraries=[("alpha.bin", "LIB", "TESTLIB.OBJ")],
+                                     directory="Beta.Text", left_out=[])
         volume = lisafs.Volume(image)
         self.assertEqual(volume.read_file(volume.find("alpha.bin")), library.emit())
         directory = lisaobj.parse(volume.read_file(volume.find("Beta.Text")))
@@ -97,21 +97,64 @@ class SubstituteTests(unittest.TestCase):
 
     def test_library_the_directory_does_not_list_is_an_error(self):
         self.with_directory()
-        self.put("LIB.REAL", "alpha.bin", make_library().emit())
+        self.put("LIB", "alpha.bin", make_library().emit())
         with self.assertRaisesRegex(lisafs.LisaFSError, "cannot install alpha.bin in Beta.Text"):
-            msi.substitute(self.image, self.build, [], ("system.bt_Test", "BOOT.REAL"),
-                           libraries=[("alpha.bin", "LIB.REAL", "NOSUCH.OBJ")], directory="Beta.Text")
-        with self.assertRaisesRegex(lisafs.LisaFSError, "GONE.REAL was not built"):
-            msi.substitute(self.image, self.build, [], ("system.bt_Test", "BOOT.REAL"),
-                           libraries=[("alpha.bin", "GONE.REAL", "TESTLIB.OBJ")], directory="Beta.Text")
+            msi.substitute(self.image, self.build, [], ("system.bt_Test", "BOOT"),
+                           libraries=[("alpha.bin", "LIB", "NOSUCH.OBJ")], directory="Beta.Text", left_out=[])
+        with self.assertRaisesRegex(lisafs.LisaFSError, "GONE was not built"):
+            msi.substitute(self.image, self.build, [], ("system.bt_Test", "BOOT"),
+                           libraries=[("alpha.bin", "GONE", "TESTLIB.OBJ")], directory="Beta.Text", left_out=[])
+
+    def test_left_out_files_are_deleted_and_reported(self):
+        image, rows = self.substitute(left_out=["Beta.Text"])
+        volume = lisafs.Volume(image)
+        with self.assertRaisesRegex(lisafs.LisaFSError, "no file named"):
+            volume.find("Beta.Text")
+        self.assertEqual(volume.read_file(volume.find("alpha.bin")), NEW_ALPHA)
+        self.assertEqual(rows[-1], ("Beta.Text", "left out", 1024, 0))
+        report = msi.format_report(rows)
+        self.assertIn("left out: 1 files, 1024 bytes", report)
+        self.assertIn("Apple's: 0 files, 0 bytes", report)
+
+    def test_file_to_leave_out_must_be_on_the_disk(self):
+        with self.assertRaisesRegex(lisafs.LisaFSError, "no file named"):
+            self.substitute(left_out=["system.debug"])
+
+    def test_report_omits_left_out_when_nothing_was(self):
+        self.assertNotIn("left out", msi.format_report(self.substitute()[1]))
+
+    def test_libraries_are_extracted_with_their_entry_tables(self):
+        volume = lisafs.Volume(self.image)
+        library = lisaobj.ObjFile([
+            lisaobj.VersionCtrl(),
+            lisaobj.SegLocation([("SegOne", 17, 0, 0, 1, 3, 0x100, 0, 20)]),
+            lisaobj.UnitTable(9, [("UNITA", 5, 1), ("OTHER", 9, 1)]),
+            lisaobj.UnitBlock("UNITA", 0, 0, 0, 0x4E, lisaobj.UNIT_INTRINSIC, b""),
+            lisaobj.EntryPoint("%_NEW", "%_NEW", 0x220008),
+        ]).emit()
+        volume.replace_file(volume.find("alpha.bin"), library)
+        out = os.path.join(self.tmp.name, "libs")
+        written = msi.extract_libraries(bytes(volume.image), out, [("alpha.bin", "TESTLIB")])
+        self.assertEqual(written, [os.path.join(out, "alpha.bin"), os.path.join(out, "TESTLIB.entries")])
+        with open(written[0], "rb") as f:
+            self.assertEqual(f.read(), library)
+        with open(written[1]) as f:
+            self.assertEqual(f.read(), "U UNITA 5 1 78\nS SegOne 17\nE %_NEW 220008\n")
+
+    def test_library_that_is_not_an_object_file_is_an_error(self):
+        with self.assertRaisesRegex(lisafs.LisaFSError, "Beta.Text"):
+            msi.extract_libraries(self.image, os.path.join(self.tmp.name, "libs"), [("Beta.Text", "X")])
+        with self.assertRaisesRegex(lisafs.LisaFSError, "no file named"):
+            msi.extract_libraries(self.image, os.path.join(self.tmp.name, "libs"), [("nosuch.obj", "X")])
 
     def test_cli_refuses_to_overwrite_the_reference(self):
         ref = os.path.join(self.tmp.name, "ref.image")
         with open(ref, "wb") as f:
             f.write(self.image)
         with redirect_stderr(io.StringIO()) as err:
-            self.assertEqual(msi.main(["x", ref, self.build, ref]), 1)
-            self.assertEqual(msi.main(["x", ref]), 2)
+            self.assertEqual(msi.main(["x", "image", ref, self.build, ref]), 1)
+            self.assertEqual(msi.main(["x", "image", ref]), 2)
+            self.assertEqual(msi.main(["x", ref, self.build, ref]), 2)
         self.assertIn("refusing to overwrite", err.getvalue())
         with open(ref, "rb") as f:
             self.assertEqual(f.read(), self.image)

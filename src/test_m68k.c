@@ -5,26 +5,6 @@
 #include "lisa_mmu.h"
 #include <stdio.h>
 #include <string.h>
-#include <unistd.h>
-
-/* Emulator-core symbols m68k.c's boot diagnostics link against. */
-int g_slr_enforce;
-uint32_t g_hle_smt_base, hle_addr_system_error;
-bool lisa_hle_enter_loader(m68k_t *c) { (void)c; return false; }
-bool lisa_hle_p115_fixup_pending(void) { return false; }
-void lisa_hle_p115_clear(void) {}
-void lisa_hle_prog_mmu(uint32_t d, uint32_t i, uint32_t n, uint32_t b) { (void)d; (void)i; (void)n; (void)b; }
-uint8_t lisa_mem_read_phys8(uint32_t a) { (void)a; return 0; }
-uint16_t lisa_mem_read_phys16(uint32_t a) { (void)a; return 0; }
-uint32_t lisa_mem_read_phys32(uint32_t a) { (void)a; return 0; }
-bool lisa_mmu_seg_info(int c, int s, uint16_t *o, uint16_t *l, uint8_t *ch) {
-    (void)c; (void)s; (void)o; (void)l; (void)ch; return false;
-}
-uint32_t lisa_mmu_xlate_info(uint32_t a, int *s, uint16_t *o, uint16_t *l, uint8_t *ch) {
-    (void)s; (void)o; (void)l; (void)ch; return a;
-}
-
-extern bool g_faithful_hw;
 
 #define MEM_SIZE    0x100000
 #define ABSENT_LO   0x40000     /* stands in for a segment the MMU refuses */
@@ -74,7 +54,6 @@ static void start(bool user, const uint16_t *code, int words) {
     for (int i = 0; i < words; i++) poke16(CODE + 2 * i, code[i]);
     absent = false;
     m68k_reset(&cpu);
-    g_faithful_hw = true;
     absent = true;
     if (user) {
         cpu.ssp = cpu.a[7];
@@ -254,17 +233,6 @@ static void test_double_fault_halts(void) {
     CHECK(cpu.pc == pc, "a halted CPU must not execute");
 }
 
-static void test_legacy_cpu_has_no_group0(void) {
-    static const uint16_t code[] = { 0x3010, 0x4A6F, 0xFE00 };
-    start(true, code, 3);
-    g_faithful_hw = false;
-    cpu.a[0] = 0x3001;
-    step();
-    CHECK(cpu.pc == CODE + 2, "legacy mode must not raise address errors");
-    step();
-    CHECK(cpu.pc == CODE + 6 && !(cpu.sr & SR_SUPERVISOR), "legacy mode must not raise bus errors");
-}
-
 /* Lisa Pascal stores a packed-array element with AND.B Dn,(An) / OR.B Dn,(An);
  * these share their top bits with ABCD/SBCD, which exist only for Dn and -(An). */
 static void test_byte_logic_to_memory_is_not_bcd(void) {
@@ -334,24 +302,20 @@ static void test_bcd_still_decodes(void) {
 
 #define FLAGS (SR_EXTEND | SR_NEGATIVE | SR_ZERO | SR_OVERFLOW | SR_CARRY)
 
-static const char *mode_name;
-
 /* Supervisor at CODE with SR=$2700 plus the given condition codes. */
-static void begin(bool faithful, uint16_t ccr, const uint16_t *code, int words) {
+static void begin(uint16_t ccr, const uint16_t *code, int words) {
     start(false, code, words);
-    g_faithful_hw = faithful;
-    mode_name = faithful ? "faithful" : "legacy";
     cpu.sr = (uint16_t)(0x2700 | ccr);
 }
 
 #define RUN1(ccr, ...) do { \
     static const uint16_t code_[] = { __VA_ARGS__ }; \
-    begin(faithful, (ccr), code_, (int)(sizeof(code_) / sizeof(code_[0]))); \
+    begin((ccr), code_, (int)(sizeof(code_) / sizeof(code_[0]))); \
 } while (0)
 
-#define EXPECT(cond, what) CHECK(cond, "%s (%s; SR=$%04X D0=$%08X)", what, mode_name, cpu.sr, cpu.d[0])
+#define EXPECT(cond, what) CHECK(cond, "%s (SR=$%04X D0=$%08X)", what, cpu.sr, cpu.d[0])
 
-static void test_byte_logic_to_memory(bool faithful) {
+static void test_byte_logic_to_memory(void) {
     RUN1(FLAGS, 0xC910);  /* AND.B D4,(A0): shares its opmode with ABCD */
     cpu.a[0] = 0x3000; cpu.d[4] = 0x1234560F; ram[0x3000] = 0xF3;
     step();
@@ -365,7 +329,7 @@ static void test_byte_logic_to_memory(bool faithful) {
     EXPECT((cpu.sr & FLAGS) == SR_NEGATIVE, "OR.B Dn,d16(An) flags");
 }
 
-static void test_tas(bool faithful) {
+static void test_tas(void) {
     RUN1(FLAGS, 0x4AD0);  /* TAS (A0) */
     cpu.a[0] = 0x3000; ram[0x3000] = 0x35;
     step();
@@ -382,7 +346,7 @@ static void test_tas(bool faithful) {
     EXPECT(cpu.pc == 0x600 && peek32(SUPER_SP - 4) == CODE, "$4AFC must take the illegal-instruction vector");
 }
 
-static void test_addx_subx_negx(bool faithful) {
+static void test_addx_subx_negx(void) {
     RUN1(SR_ZERO, 0xD101);  /* ADDX.B D1,D0 */
     cpu.d[0] = 0x0000FF10; cpu.d[1] = 0x0000FF20;
     step();
@@ -429,14 +393,14 @@ static void test_addx_subx_negx(bool faithful) {
     EXPECT(cpu.d[0] == 0 && (cpu.sr & FLAGS) == 0, "NEGX must leave Z clear on a zero result");
 }
 
-static void test_cmpm_a7(bool faithful) {
+static void test_cmpm_a7(void) {
     RUN1(0, 0xB30F);  /* CMPM.B (A7)+,(A1)+ */
     cpu.a[1] = 0x3000;
     step();
     EXPECT(cpu.a[1] == 0x3001 && cpu.a[7] == SUPER_SP + 2, "CMPM.B (A7)+,(A1)+: only A7 steps by 2");
 }
 
-static void test_sr_unimplemented_bits(bool faithful) {
+static void test_sr_unimplemented_bits(void) {
     RUN1(0, 0x44FC, 0xFFFF);  /* MOVE #$FFFF,CCR */
     step();
     EXPECT(cpu.sr == 0x271F, "MOVE to CCR must not set unimplemented bits");
@@ -468,7 +432,7 @@ static void test_sr_unimplemented_bits(bool faithful) {
     EXPECT(cpu.sr == 0x271F && cpu.pc == 0x3000, "RTR restores only the five condition codes");
 }
 
-static void test_trace_sampled_at_instruction_start(bool faithful) {
+static void test_trace_sampled_at_instruction_start(void) {
     RUN1(0, 0x46FC, 0xA700, 0x4E71, 0x4E71);  /* MOVE #$A700,SR; NOP; NOP */
     poke32(VEC_TRACE * 4, 0x700);
     poke16(0x700, 0x4E73);  /* RTE */
@@ -489,20 +453,20 @@ static void test_trace_sampled_at_instruction_start(bool faithful) {
     EXPECT(cpu.pc == 0x700 && peek16(SUPER_SP - 6) == 0x2700, "an instruction that clears T is still traced");
 }
 
-static void test_link_a7(bool faithful) {
+static void test_link_a7(void) {
     RUN1(0, 0x4E57, 0xFFF8);  /* LINK A7,#-8 */
     step();
     EXPECT(peek32(SUPER_SP - 4) == SUPER_SP - 4 && cpu.a[7] == SUPER_SP - 12, "LINK A7 stacks the decremented A7");
 }
 
-static void test_movem_predec_base_in_list(bool faithful) {
+static void test_movem_predec_base_in_list(void) {
     RUN1(0, 0x48E0, 0x0080);  /* MOVEM.L A0,-(A0) */
     cpu.a[0] = 0x3008;
     step();
     EXPECT(peek32(0x3004) == 0x3008 && cpu.a[0] == 0x3004, "MOVEM.L A0,-(A0) stores the initial A0");
 }
 
-static void test_roxl_zero_count(bool faithful) {
+static void test_roxl_zero_count(void) {
     RUN1(SR_EXTEND, 0xE370);  /* ROXL.W D1,D0 with D1=0 */
     cpu.d[0] = 0x1234;
     step();
@@ -514,7 +478,7 @@ static void test_roxl_zero_count(bool faithful) {
     EXPECT((cpu.sr & FLAGS) == 0, "ASL by zero clears C");
 }
 
-static void test_chk_flags(bool faithful) {
+static void test_chk_flags(void) {
     RUN1(FLAGS, 0x4181);  /* CHK D1,D0 */
     cpu.d[0] = 5; cpu.d[1] = 10;
     step();
@@ -534,7 +498,7 @@ static void test_chk_flags(bool faithful) {
     EXPECT(cpu.pc == 0x680 && peek16(SUPER_SP - 6) == (0x2700 | SR_EXTEND), "CHK above the bound traps with N clear");
 }
 
-static void test_bcd(bool faithful) {
+static void test_bcd(void) {
     RUN1(SR_ZERO, 0xC101);  /* ABCD D1,D0 */
     cpu.d[0] = 0x19; cpu.d[1] = 0x28;
     step();
@@ -566,7 +530,7 @@ static void test_bcd(bool faithful) {
     EXPECT(cpu.d[0] == 0x99 && (cpu.sr & FLAGS) == (SR_EXTEND | SR_NEGATIVE | SR_CARRY), "NBCD 01");
 }
 
-static void test_divide_by_zero_flags(bool faithful) {
+static void test_divide_by_zero_flags(void) {
     RUN1(FLAGS, 0x80C1);  /* DIVU D1,D0 */
     cpu.d[0] = 100;
     poke32(VEC_ZERO_DIVIDE * 4, 0x6C0);
@@ -575,7 +539,7 @@ static void test_divide_by_zero_flags(bool faithful) {
     EXPECT(peek16(SUPER_SP - 6) == (0x2700 | SR_EXTEND), "divide by zero clears N, Z, V and C");
 }
 
-static void test_privilege_violation_pc(bool faithful) {
+static void test_privilege_violation_pc(void) {
     static const uint16_t code[] = { 0x46FC, 0x2700, 0x4E73, 0x4E72, 0x2000, 0x4E70, 0x4E60, 0x027C, 0xFFFF };
     static const struct { const char *name; uint32_t at; } cases[] = {
         { "MOVE to SR", CODE }, { "RTE", CODE + 4 }, { "STOP", CODE + 6 },
@@ -583,42 +547,35 @@ static void test_privilege_violation_pc(bool faithful) {
     };
     for (int i = 0; i < 6; i++) {
         start(true, code, 9);
-        g_faithful_hw = faithful;
-        mode_name = faithful ? "faithful" : "legacy";
         poke32(VEC_PRIVILEGE * 4, 0x740);
         cpu.pc = cases[i].at;
         step();
         CHECK(cpu.pc == 0x740 && (cpu.sr & SR_SUPERVISOR) && cpu.a[7] == SUPER_SP - 6 && cpu.usp == USER_SP,
-              "%s in user state must take the privilege-violation vector (%s; PC=$%X)", cases[i].name, mode_name, cpu.pc);
+              "%s in user state must take the privilege-violation vector (PC=$%X)", cases[i].name, cpu.pc);
         CHECK(peek32(SUPER_SP - 4) == cases[i].at && peek16(SUPER_SP - 6) == 0x0000,
-              "%s: the frame must point at the privileged instruction (%s; got $%X)", cases[i].name, mode_name,
+              "%s: the frame must point at the privileged instruction (got $%X)", cases[i].name,
               peek32(SUPER_SP - 4));
     }
 }
 
-static void test_instruction_semantics(bool faithful) {
-    test_byte_logic_to_memory(faithful);
-    test_tas(faithful);
-    test_addx_subx_negx(faithful);
-    test_cmpm_a7(faithful);
-    test_sr_unimplemented_bits(faithful);
-    test_trace_sampled_at_instruction_start(faithful);
-    test_link_a7(faithful);
-    test_movem_predec_base_in_list(faithful);
-    test_roxl_zero_count(faithful);
-    test_chk_flags(faithful);
-    test_bcd(faithful);
-    test_divide_by_zero_flags(faithful);
-    test_privilege_violation_pc(faithful);
+static void test_instruction_semantics(void) {
+    test_byte_logic_to_memory();
+    test_tas();
+    test_addx_subx_negx();
+    test_cmpm_a7();
+    test_sr_unimplemented_bits();
+    test_trace_sampled_at_instruction_start();
+    test_link_a7();
+    test_movem_predec_base_in_list();
+    test_roxl_zero_count();
+    test_chk_flags();
+    test_bcd();
+    test_divide_by_zero_flags();
+    test_privilege_violation_pc();
 }
 
 int main(void) {
-    /* m68k.c traces every exception on both streams; keep test output readable. */
-    out = fdopen(dup(STDOUT_FILENO), "w");
-    if (!out || !freopen("/dev/null", "w", stderr) || !freopen("/dev/null", "w", stdout)) {
-        perror("redirect");
-        return 1;
-    }
+    out = stdout;
     test_tst_stack_probe();
     test_restart_like_lisa_os();
     test_jsr_forms();
@@ -629,11 +586,9 @@ int main(void) {
     test_opcode_fetch_fault();
     test_address_error();
     test_double_fault_halts();
-    test_legacy_cpu_has_no_group0();
     test_byte_logic_to_memory_is_not_bcd();
     test_bcd_still_decodes();
-    test_instruction_semantics(true);
-    test_instruction_semantics(false);
+    test_instruction_semantics();
     if (failures) {
         fprintf(out, "%d FAILED\n", failures);
         return 1;

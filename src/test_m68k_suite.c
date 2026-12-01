@@ -2,7 +2,7 @@
  * 68000/v1) against m68k.c: one instruction per test, comparing registers,
  * SR, PC and memory. Fetch the data with scripts/fetch_m68k_tests.sh.
  *
- * Usage: test_m68k_suite <dir> [--legacy] [--only NAME] [--show N] [--show-aerr] [--verbose]
+ * Usage: test_m68k_suite <dir> [--only NAME] [--show N] [--show-aerr] [--verbose]
  */
 #include "m68k.h"
 #include "lisa_mmu.h"
@@ -11,25 +11,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-
-/* Emulator-core symbols m68k.c's boot diagnostics link against. */
-int g_slr_enforce;
-uint32_t g_hle_smt_base, hle_addr_system_error;
-bool lisa_hle_enter_loader(m68k_t *c) { (void)c; return false; }
-bool lisa_hle_p115_fixup_pending(void) { return false; }
-void lisa_hle_p115_clear(void) {}
-void lisa_hle_prog_mmu(uint32_t d, uint32_t i, uint32_t n, uint32_t b) { (void)d; (void)i; (void)n; (void)b; }
-uint8_t lisa_mem_read_phys8(uint32_t a) { (void)a; return 0; }
-uint16_t lisa_mem_read_phys16(uint32_t a) { (void)a; return 0; }
-uint32_t lisa_mem_read_phys32(uint32_t a) { (void)a; return 0; }
-bool lisa_mmu_seg_info(int c, int s, uint16_t *o, uint16_t *l, uint8_t *ch) {
-    (void)c; (void)s; (void)o; (void)l; (void)ch; return false;
-}
-uint32_t lisa_mmu_xlate_info(uint32_t a, int *s, uint16_t *o, uint16_t *l, uint8_t *ch) {
-    (void)s; (void)o; (void)l; (void)ch; return a;
-}
-
-extern bool g_faithful_hw;
 
 static FILE *out;
 
@@ -242,7 +223,6 @@ typedef struct {
 } regs_t;
 
 static m68k_t cpu;
-static bool legacy;
 
 /* The reference CPU took an address error: PC came from vector 3, which only
  * these tests list in their initial RAM. (The frame may sit below a partial push.) */
@@ -324,7 +304,6 @@ static void run(const test_t *t, regs_t *got) {
     cpu.ssp = s->ssp;
     cpu.a[7] = (s->sr & SR_SUPERVISOR) ? s->ssp : s->usp;
     cpu.pc = s->pc;
-    g_faithful_hw = !legacy;
 
     m68k_execute(&cpu, 1);
     capture(got);
@@ -427,15 +406,14 @@ int main(int argc, char **argv) {
     int show = 3;
     bool verbose = false, show_aerr = false;
     for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--legacy")) legacy = true;
-        else if (!strcmp(argv[i], "--verbose")) verbose = true;
+        if (!strcmp(argv[i], "--verbose")) verbose = true;
         else if (!strcmp(argv[i], "--show-aerr")) show_aerr = true;
         else if (!strcmp(argv[i], "--only") && i + 1 < argc) only = argv[++i];
         else if (!strcmp(argv[i], "--show") && i + 1 < argc) show = atoi(argv[++i]);
         else if (argv[i][0] != '-' && !dir) dir = argv[i];
-        else { fprintf(stderr, "usage: %s <dir> [--legacy] [--only NAME] [--show N] [--show-aerr] [--verbose]\n", argv[0]); return 2; }
+        else { fprintf(stderr, "usage: %s <dir> [--only NAME] [--show N] [--show-aerr] [--verbose]\n", argv[0]); return 2; }
     }
-    if (!dir) { fprintf(stderr, "usage: %s <dir> [--legacy] [--only NAME] [--show N] [--show-aerr] [--verbose]\n", argv[0]); return 2; }
+    if (!dir) { fprintf(stderr, "usage: %s <dir> [--only NAME] [--show N] [--show-aerr] [--verbose]\n", argv[0]); return 2; }
 
     out = fdopen(dup(STDOUT_FILENO), "w");
     if (!out) { perror("fdopen"); return 2; }
@@ -465,7 +443,7 @@ int main(int argc, char **argv) {
     test_t *t = malloc(sizeof(*t));
     if (!mem || !t) die("out of memory", NULL);
 
-    fprintf(out, "68000 single-step suite, %s mode, %d files\n", legacy ? "legacy" : "faithful", nfiles);
+    fprintf(out, "68000 single-step suite, %d files\n", nfiles);
     fprintf(out, "%-14s %7s %7s %7s   %-28s %s\n", "instruction", "tests", "pass", "fail",
             "failing on reg/sr/pc/mem", "address-error tests (excluded)");
 
@@ -494,7 +472,6 @@ int main(int argc, char **argv) {
                     /* m68k.c's group-0 frame is built for what Lisa OS's handler reads, not to
                      * match a 68000 bit for bit, so only "did it trap" counts here. */
                     n.aerr++;
-                    if (legacy) continue;
                     if (step_into_deferred_fault(&got)) n.aerr_deferred++;
                     bool taken = got.pc == t->final.pc && got.ssp == t->final.ssp && (got.sr & SR_SUPERVISOR);
                     if (taken) n.aerr_taken++;
@@ -534,8 +511,7 @@ int main(int argc, char **argv) {
         snprintf(inst, sizeof(inst), "%.*s", (int)(strlen(files[fi]) - 8), files[fi]);
         char diffs[64] = "", aerr[96] = "";
         if (n.fail) snprintf(diffs, sizeof(diffs), "%ld/%ld/%ld/%ld", n.diff_reg, n.diff_sr, n.diff_pc, n.diff_mem);
-        if (n.aerr && legacy) snprintf(aerr, sizeof(aerr), "%ld skipped", n.aerr);
-        else if (n.aerr) snprintf(aerr, sizeof(aerr), "%ld: %ld trapped, %ld exact", n.aerr, n.aerr_taken, n.aerr_exact);
+        if (n.aerr) snprintf(aerr, sizeof(aerr), "%ld: %ld trapped, %ld exact", n.aerr, n.aerr_taken, n.aerr_exact);
         fprintf(out, "%-14s %7ld %7ld %7ld   %-28s %s\n", inst, n.tests, n.pass, n.fail, diffs, aerr);
         fflush(out);
 
@@ -546,16 +522,13 @@ int main(int argc, char **argv) {
         total.divu_fixed += n.divu_fixed;
     }
 
-    long untrapped = legacy ? 0 : total.aerr - total.aerr_taken;
+    long untrapped = total.aerr - total.aerr_taken;
     fprintf(out, "\nTOTAL: %ld tests, %ld pass, %ld fail (%.3f%% pass)\n", total.tests, total.pass, total.fail,
             total.tests ? 100.0 * (double)total.pass / (double)total.tests : 0.0);
-    if (legacy)
-        fprintf(out, "Excluded: %ld tests where the reference CPU takes an address error (legacy mode has none)\n", total.aerr);
-    else
-        fprintf(out, "Excluded: %ld address-error tests (frame details not compared): %ld trapped "
+    fprintf(out, "Excluded: %ld address-error tests (frame details not compared): %ld trapped "
                 "(%ld of them on the next opcode fetch), %ld did not trap, %ld matched exactly\n",
                 total.aerr, total.aerr_taken, total.aerr_deferred, untrapped, total.aerr_exact);
-    if (!legacy)
+    if (total.aerr)
         fprintf(out, "          of those not exact, %ld differ in registers, %ld in SR, %ld in memory (--show-aerr lists them)\n",
                 total.aerr_reg, total.aerr_sr, total.aerr_mem);
     if (total.divu_fixed)

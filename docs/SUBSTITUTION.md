@@ -9,23 +9,30 @@ after each. This file is the scoreboard. Keep it accurate and plain.
 ## Build it
 
 ```bash
-make substituted-image      # builds every target, writes build/substituted.image
+make disk       # builds every target, writes build/LisaOS.image
+make check      # the whole regression, including both boots to the desktop
 ```
 
-That runs the toolchain over `Lisa_Source` and then
-`scripts/make_substituted_image.py`, which puts each file we build onto a
-copy of the reference image, writes our boot loader into the boot blocks,
+`make disk` extracts Apple's libraries that our programs are still linked
+against from the reference image, runs the toolchain over `Lisa_Source`
+(output in `build/system/<TARGET>/`), and then `scripts/build_disk.py`
+puts each file we build onto a copy of the reference image, writes our
+boot loader into the boot blocks, leaves out LisaBug (`system.debug`,
+`system.debug2`: no source was released, and the system runs without it),
 and prints what is ours and what is still Apple's. A target that fails to
 build stops the whole thing.
 
-Boot it headless and compare the screen with Apple's:
+Boot it headless and look at the screen:
 
 ```bash
-LISA_KEYS="300:6A,320:48,800:6A,820:48" \
-LISA_MOUSE="1700:m118/143,1800:d,1806:u,1850:m321/80,1950:d,1956:u" \
-LISA_DUMP_RAM=.claude-tmp/ram.bin ./build/lisaemu --headless --image build/substituted.image 6000
-python3 -I scripts/render_screen.py .claude-tmp/ram.bin 1F8000 .claude-tmp/check.png
+scripts/boot.sh build/LisaOS.image build/check/try    # writes try.main.png, try.ram, ...
+python3 scripts/check_boot.py screen build/check/try.ram
 ```
+
+`make check` boots the reference image and the built disk, compares each
+screen with the stored hash (`scripts/expected/desktop-screen.sha256`) and
+samples memory to confirm that the code running is ours on our disk and
+Apple's on the reference image.
 
 ## Totals (2026-12-01)
 
@@ -35,7 +42,8 @@ The reference disk has 389 files (3,871,068 bytes) plus the boot blocks.
 |---|---|---|
 | Ours | 17 + the boot blocks | 328,704 + 11,512 |
 | Updated (directory rows rewritten for our library) | 1 (`Intrinsic.Lib`) | 5,120 |
-| Apple's | 371 | 3,537,244 |
+| Apple's | 369 | 3,488,092 |
+| Left out (LisaBug) | 2 | 49,152 |
 
 A boot to the desktop reads 31 files and the boot blocks. Of those, 7 files
 and the boot blocks are ours: the loader, the kernel, the low-level
@@ -59,25 +67,25 @@ reads; for those the evidence is the comparison with Apple's binary only.
 
 | File | Target | Our bytes of code (Apple's) | Boot runs it | Evidence |
 |---|---|---|---|---|
-| boot blocks (loader) | `SYSTEM.BT_PROFILE.REAL` | 14,584 (11,512) | yes | Screen. RAM at frame 150: 153/153 windows of ours, 41/119 of Apple's. `lisafs.py bootwrite` given Apple's `system.bt_Profile` reproduces Apple's boot blocks byte for byte. |
-| `system.os` | `SYSTEM.OS.REAL` | 297,390 (181 K) | yes | Screen. RAM: 3132/3141 windows of ours, 105/1881 of Apple's. |
-| `system.lld` | `SYSTEM.LLD.REAL` | 9,496 (9,506) | yes | Screen. The 9,454 bytes of LIBHW DRIVERS are byte-identical to Apple's file, so RAM cannot tell them apart. The dummy program DRVRMAIN is linked against our IOSPASLIB as Apple's is against theirs: same block sequence (VersionCtrl, UnitTable, Executable, SegmentTable, ...), same segment address ($240000) and jump-table entry ($2424F6), four intrinsic call words. The program is never executed, by Apple's file or ours. |
-| `iospaslib.obj` | `IOSPASLIB` | 44,262 (30,488) | yes | Screen (6000 and 9000 frames), both on the full substituted image and with this file as the only change to Apple's disk. RAM: 61/61 windows of our PASLIB1 and 324/324 of our PASIOLIB; Apple's 35/56 and 15/211 (the shared windows are assembly that is identical). All 269 entry points have the names and addresses of Apple's file (`make_substituted_image.py` refuses a library that moves one). Unit data sizes equal Apple's ($4E, $D8, $5C4, $22). The assembly modules match Apple's code instruction for instruction (2,178 of 2,182 instructions lie in a run of four that also occurs in Apple's file; the other four are at the edges of such runs). The third segment, SgPASini (Clascal class initialization), is not loaded by the boot: not run. See the notes on its sources. |
-| `system.shell` | `SYSTEM.SHELL.REAL` | 11,106 (7,338) | yes | Screen: the Environments window at frame 1800 is byte-identical to the one Apple's shell draws, and the scripted click on Start reaches the byte-identical desktop at 6000 and 9000 frames. RAM at frame 1800: 43/43 and 72/72 windows of our two segments, 3/31 and 4/44 of Apple's. Calls into the libraries were compared with Apple's unpacked shell routine by routine (same sequence, same argument sizes). It is linked against our IOSPASLIB and against **Apple's** `Sys1Lib.Obj` (entry addresses read from the reference disk at build time), stored unpacked. The alert, set-default, power-off and restart paths are not exercised by the boot. |
+| boot blocks (loader) | `SYSTEM.BT_PROFILE` | 14,584 (11,512) | yes | Screen. RAM at frame 150: 153/153 windows of ours, 41/119 of Apple's. `lisafs.py bootwrite` given Apple's `system.bt_Profile` reproduces Apple's boot blocks byte for byte. |
+| `system.os` | `SYSTEM.OS` | 297,390 (181 K) | yes | Screen. RAM: 3132/3141 windows of ours, 105/1881 of Apple's. |
+| `system.lld` | `SYSTEM.LLD` | 9,496 (9,506) | yes | Screen. The 9,454 bytes of LIBHW DRIVERS are byte-identical to Apple's file, so RAM cannot tell them apart. The dummy program DRVRMAIN is linked against our IOSPASLIB as Apple's is against theirs: same block sequence (VersionCtrl, UnitTable, Executable, SegmentTable, ...), same segment address ($240000) and jump-table entry ($2424F6), four intrinsic call words. The program is never executed, by Apple's file or ours. |
+| `iospaslib.obj` | `IOSPASLIB` | 44,262 (30,488) | yes | Screen (6000 and 9000 frames), both on the full substituted image and with this file as the only change to Apple's disk. RAM: 61/61 windows of our PASLIB1 and 324/324 of our PASIOLIB; Apple's 35/56 and 15/211 (the shared windows are assembly that is identical). All 269 entry points have the names and addresses of Apple's file (`build_disk.py` refuses a library that moves one). Unit data sizes equal Apple's ($4E, $D8, $5C4, $22). The assembly modules match Apple's code instruction for instruction (2,178 of 2,182 instructions lie in a run of four that also occurs in Apple's file; the other four are at the edges of such runs). The third segment, SgPASini (Clascal class initialization), is not loaded by the boot: not run. See the notes on its sources. |
+| `system.shell` | `SYSTEM.SHELL` | 11,106 (7,338) | yes | Screen: the Environments window at frame 1800 is byte-identical to the one Apple's shell draws, and the scripted click on Start reaches the byte-identical desktop at 6000 and 9000 frames. RAM at frame 1800: 43/43 and 72/72 windows of our two segments, 3/31 and 4/44 of Apple's. Calls into the libraries were compared with Apple's unpacked shell routine by routine (same sequence, same argument sizes). It is linked against our IOSPASLIB and against **Apple's** `Sys1Lib.Obj` (entry addresses read from the reference disk at build time), stored unpacked. The alert, set-default, power-off and restart paths are not exercised by the boot. |
 | `Intrinsic.Lib` | (updated) | n/a | yes | Not built from source: Apple's directory with the rows of `iospaslib.obj` (segment locations and sizes, unit data sizes) rewritten from our file by `lisaobj.install_library`. The same operation on Apple's own libraries returns Apple's directory byte for byte. The trap handler code in it is Apple's. |
-| `system.cd_Profile` | `SYSTEM.CD_PROFILE.REAL` | 6,606 (5,422) | yes | Screen. RAM: 68/68 ours, 33/56 Apple's. |
-| `system.cd_Console` | `SYSTEM.CD_CONSOLE.REAL` | 5,866 (4,646) | yes | Screen. RAM: 61/61 ours, 22/43 Apple's. |
-| `system.cd_Sony` | `SYSTEM.CD_SONY.REAL` | 4,784 (3,314) | yes | Screen. RAM: 49/49 ours, 8/34 Apple's. |
-| `system.bt_Profile` (file) | `SYSTEM.BT_PROFILE.REAL` | as the boot blocks | no | The file is what the OS copies into the boot blocks; the boot blocks themselves are verified above. |
-| `system.bt_Sony` | `SYSTEM.BT_SONY.REAL` | 14,494 (11,442) | no | Not run. Assembly matches Apple's: LDMICRO 248/249 instructions, LDASM 651/652, OSINTPASLIB 244/244, PASMATH 89/90, SERNUM 161/162. The Pascal (LOADER, LDLFS) is the same code that boots from the ProFile. |
-| `system.bt_Priam Disk` | `SYSTEM.BT_PRIAM.REAL` | 13,934 (10,954) | no | Not run. LDPRAM 120/120, LDASM 652/652, the rest as above. |
-| `system.cd_2 Port Card` | `SYSTEM.CD_2PORT.REAL` | 1,334 (834) | no | Not run. DRIVERASM 76/76; the Pascal unit is not comparable instruction by instruction. |
-| `system.cd_Archive Tape` | `SYSTEM.CD_ARCHIVE.REAL` | 5,224 (3,558) | no | Not run. ARCHIVEASM 311/352 (see the note on versions). |
-| `system.cd_Modem A` | `SYSTEM.CD_MODEMA.REAL` | 13,556 (7,684) | no | Not run. MODEMASM 453/453, OSINTPASLIB 103/104. |
-| `system.cd_Parallel Cable` | `SYSTEM.CD_PARALLEL.REAL` | 3,366 (2,286) | no | Not run. PRINTASM 90/90. |
-| `system.cd_Priam Card` | `SYSTEM.CD_PRIAMCARD.REAL` | 1,768 (1,380) | no | Not run. PRIAMCARDASM 159/159. |
-| `system.cd_Priam Disk` | `SYSTEM.CD_PRIAMDISK.REAL` | 3,942 (3,154) | no | Not run. PRIAMASM 414/446 (see the note on versions). |
-| `system.cd_Serial Cable` | `SYSTEM.CD_SERIAL.REAL` | 12,070 (7,008) | no | Not run. RSASM 463/463, OSINTPASLIB 103/104. |
+| `system.cd_Profile` | `SYSTEM.CD_PROFILE` | 6,606 (5,422) | yes | Screen. RAM: 68/68 ours, 33/56 Apple's. |
+| `system.cd_Console` | `SYSTEM.CD_CONSOLE` | 5,866 (4,646) | yes | Screen. RAM: 61/61 ours, 22/43 Apple's. |
+| `system.cd_Sony` | `SYSTEM.CD_SONY` | 4,784 (3,314) | yes | Screen. RAM: 49/49 ours, 8/34 Apple's. |
+| `system.bt_Profile` (file) | `SYSTEM.BT_PROFILE` | as the boot blocks | no | The file is what the OS copies into the boot blocks; the boot blocks themselves are verified above. |
+| `system.bt_Sony` | `SYSTEM.BT_SONY` | 14,494 (11,442) | no | Not run. Assembly matches Apple's: LDMICRO 248/249 instructions, LDASM 651/652, OSINTPASLIB 244/244, PASMATH 89/90, SERNUM 161/162. The Pascal (LOADER, LDLFS) is the same code that boots from the ProFile. |
+| `system.bt_Priam Disk` | `SYSTEM.BT_PRIAM` | 13,934 (10,954) | no | Not run. LDPRAM 120/120, LDASM 652/652, the rest as above. |
+| `system.cd_2 Port Card` | `SYSTEM.CD_2PORT` | 1,334 (834) | no | Not run. DRIVERASM 76/76; the Pascal unit is not comparable instruction by instruction. |
+| `system.cd_Archive Tape` | `SYSTEM.CD_ARCHIVE` | 5,224 (3,558) | no | Not run. ARCHIVEASM 311/352 (see the note on versions). |
+| `system.cd_Modem A` | `SYSTEM.CD_MODEMA` | 13,556 (7,684) | no | Not run. MODEMASM 453/453, OSINTPASLIB 103/104. |
+| `system.cd_Parallel Cable` | `SYSTEM.CD_PARALLEL` | 3,366 (2,286) | no | Not run. PRINTASM 90/90. |
+| `system.cd_Priam Card` | `SYSTEM.CD_PRIAMCARD` | 1,768 (1,380) | no | Not run. PRIAMCARDASM 159/159. |
+| `system.cd_Priam Disk` | `SYSTEM.CD_PRIAMDISK` | 3,942 (3,154) | no | Not run. PRIAMASM 414/446 (see the note on versions). |
+| `system.cd_Serial Cable` | `SYSTEM.CD_SERIAL` | 12,070 (7,008) | no | Not run. RSASM 463/463, OSINTPASLIB 103/104. |
 
 Notes:
 
@@ -116,9 +124,9 @@ Notes:
   allows.
 - **Programs against Apple's libraries.** Until SYS1LIB is ours, a program
   that uses it is linked with the entry addresses of Apple's `Sys1Lib.Obj`
-  (`lisaobj.py entries`, run by `make substituted-image`; the toolchain
-  finds the table through `LISAEMU_APPLE_LIBRARIES`). Without the reference
-  disk such a target is reported as not built.
+  (written by `scripts/build_disk.py libraries`, which `make disk` runs; the
+  toolchain is given the folder that holds the table). Without the table
+  the build stops with an error naming the library.
 - **Packed code.** We store code unpacked; the loader takes a segment
   whose packed size is 0 as is (Apple's own shell, unpacked and put back,
   boots to the same desktop). `SYSTEM.UNPACK` is therefore only needed by
@@ -140,7 +148,7 @@ Notes:
 How the "instructions matched" numbers are made: both files are
 disassembled, encodings that mean the same are normalized, and an
 instruction counts as matched when it lies in a run of four or more that
-also occurs in Apple's file (`.claude-tmp/tools/drvdiff.py`, developer
+also occurs in Apple's file (`scripts/compare/drvdiff.py`, developer
 tool, needs capstone).
 
 ## What is still Apple's on the boot path, in the order to take it
@@ -154,20 +162,20 @@ tool, needs capstone).
 | `shell.Office System` | 120,832 | Desktop Manager | APPS/APDM | Links against the libraries. |
 | `SYSTEM.UNPACK` | 1,024 | Word table for packed code | generated by the packing tool | Not needed by our files (stored unpacked); needed while any packed Apple file remains. |
 | `system.cdd` | 1,536 | Device configuration | generated | Data, not code. |
-| `system.debug`, `system.debug2` | 49,152 | LisaBug | not in `Lisa_Source` | No source: left out of the final system. A disk with both files deleted boots to the identical desktop, with no debugger stops (2026-12-01). |
+| `system.debug`, `system.debug2` | 49,152 | LisaBug | not in `Lisa_Source` | No source: `make disk` leaves both files off the disk. It boots to the identical desktop, with no debugger stops (2026-12-01). |
 | `font.lib`, `font.heur`, phrase and button files | about 320,000 | Fonts and resources | data | Data; origin of each not determined yet. |
 | `{!DmHeap}`, `{!CATALOG}`, `{!DBBUFFER}`, `{!SaveDesktop}`, `UTDSeg`, `ScrapOne`, `ScrapTwo`, `System.PrData` | about 51,000 | State the running system wrote | none | Written by the system itself. |
 
 ## Every file on the reference disk
 
 Columns: file ID, name, bytes, format, pages a boot to the desktop reads,
-whether `Lisa_Source` has its source, whose it is on `build/substituted.image`.
+whether `Lisa_Source` has its source, whose it is on `build/LisaOS.image`.
 "not determined" means nobody has checked yet. The `ALEX/`, `BUILD/`, `LIBFP/`,
 `LIBPL/` and `tmp/` text files are build scripts someone added to this disk;
 they are not part of Apple's system.
 
 The boot blocks are outside the filesystem: block 0 and the 28 blocks after
-the mount table hold the boot loader (ours on the substituted image).
+the mount table hold the boot loader (ours on the built disk).
 
 | ID | File | Bytes | Format | Boot reads | Source | Status |
 |---|---|---|---|---|---|---|
@@ -249,8 +257,8 @@ the mount table hold the boot loader (ours on the substituted image).
 | 80 | `{!SaveDesktop}` | 42 | data | 1/1 pages | run-time state | Apple's |
 | 81 | `{F7}` | 0 | data | no | run-time state | Apple's |
 | 82 | `IUManager.Obj` | 14336 | executable, packed code, intrinsic references | no | no (Workshop program) | Apple's |
-| 83 | `system.debug` | 32768 | executable (physical link) | 64/64 pages | no (LisaBug) | Apple's |
-| 84 | `system.debug2` | 16384 | executable (physical link) | 32/32 pages | no (LisaBug) | Apple's |
+| 83 | `system.debug` | 32768 | executable (physical link) | 64/64 pages | no (LisaBug) | left out |
+| 84 | `system.debug2` | 16384 | executable (physical link) | 32/32 pages | no (LisaBug) | left out |
 | 85 | `PortConfig.Obj` | 6144 | executable, packed code, intrinsic references | no | no (Workshop program) | Apple's |
 | 86 | `Assembler.Obj` | 42496 | executable, packed code, intrinsic references | no | no (Workshop program) | Apple's |
 | 87 | `Code.Obj` | 51712 | executable, packed code, intrinsic references | no | no (Workshop program) | Apple's |

@@ -2,41 +2,36 @@ import SwiftUI
 
 @main
 struct lisaOSApp: App {
+    @State private var viewModel = EmulatorViewModel()
+
     var body: some Scene {
-        WindowGroup {
-            ContentView()
+        // One window: there is one Lisa.
+        Window("Lisa", id: "lisa") {
+            ContentView(viewModel: viewModel)
         }
         .windowStyle(.titleBar)
         .defaultSize(width: 900, height: 520)
         .commands {
-            CommandGroup(replacing: .newItem) {}
-
-            CommandMenu("Machine") {
-                Button("Power On/Off") {
-                    // Handled via toolbar
+            CommandGroup(replacing: .newItem) {
+                Button("Open Disk Image…") {
+                    viewModel.chooseDiskImage()
                 }
-                .keyboardShortcut("p", modifiers: [.command, .shift])
-
-                Button("Reset") {
-                    // Handled via toolbar
-                }
-                .keyboardShortcut("r", modifiers: [.command, .shift])
-
-                Divider()
-
-                Button("Load ROM...") {}
-                    .keyboardShortcut("o", modifiers: [.command])
-
-                Button("Mount ProFile...") {}
-                    .keyboardShortcut("h", modifiers: [.command, .shift])
-
-                Button("Mount Floppy...") {}
-                    .keyboardShortcut("f", modifiers: [.command, .shift])
+                .keyboardShortcut("o", modifiers: [.command])
+                .disabled(viewModel.isRunning || viewModel.isBuilding)
             }
 
-            CommandMenu("Debug") {
-                Button("Toggle Debugger") {}
-                    .keyboardShortcut("d", modifiers: [.command, .shift])
+            CommandMenu("Machine") {
+                Button(viewModel.isRunning ? "Power Off" : "Power On") {
+                    viewModel.togglePower()
+                }
+                .keyboardShortcut("p", modifiers: [.command, .shift])
+                .disabled(!viewModel.isRunning && !viewModel.hasDisk)
+
+                Button("Restart") {
+                    viewModel.restart()
+                }
+                .keyboardShortcut("r", modifiers: [.command, .shift])
+                .disabled(!viewModel.isRunning)
             }
         }
     }

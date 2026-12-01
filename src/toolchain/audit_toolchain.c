@@ -1,16 +1,15 @@
 /*
  * Toolchain Audit — Unified diagnostic tool
  *
- * Runs the full Lisa OS toolchain pipeline (parse → codegen → assemble → link)
- * and reports detailed per-stage statistics. Use this to measure progress
- * and identify what needs fixing.
+ * Runs the parser, code generator and assembler over every file of the
+ * source tree, outside any build target, and reports per-stage statistics:
+ * a survey of what the toolchain cannot handle yet.
  *
  * Usage:
  *   audit_toolchain <Lisa_Source_root>          # Full report (all stages)
  *   audit_toolchain <Lisa_Source_root> parser    # Stage 1 only
  *   audit_toolchain <Lisa_Source_root> codegen   # Stage 2 only
  *   audit_toolchain <Lisa_Source_root> asm       # Stage 3 only
- *   audit_toolchain <Lisa_Source_root> linker    # Stage 4 only (full pipeline)
  *
  * Output: summary to stdout, detailed errors to stderr.
  * Pipe stdout to a file for tracking over time.
@@ -19,7 +18,6 @@
 #include "pascal_parser.h"
 #include "pascal_codegen.h"
 #include "asm68k.h"
-#include "linker.h"
 #include "toolchain_fileset.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -125,14 +123,6 @@ static const char *basename_of(const char *path) {
 /* ========================================================================
  * AST counting helpers
  * ======================================================================== */
-
-static int count_nodes(ast_node_t *node, ast_type_t type) {
-    if (!node) return 0;
-    int n = (node->type == type) ? 1 : 0;
-    for (int i = 0; i < node->num_children; i++)
-        n += count_nodes(node->children[i], type);
-    return n;
-}
 
 static int count_all_nodes(ast_node_t *node) {
     if (!node) return 0;
@@ -410,205 +400,6 @@ static void audit_asm(source_file_t *files, int num_files, const char *root) {
  * Stage 4: Linker Audit (full pipeline)
  * ======================================================================== */
 
-static void audit_linker(source_file_t *files, int num_files, const char *root) {
-    printf("========================================\n");
-    printf("STAGE 4: LINKER (full pipeline)\n");
-    printf("========================================\n\n");
-
-    /* Reset shared globals */
-    num_shared_globals = 0;
-
-    linker_t *lk = calloc(1, sizeof(linker_t));
-    linker_init(lk);
-
-    int startup_idx = -1;
-    for (int i = 0; i < num_files; i++) {
-        if (!files[i].is_assembly && strcasestr(files[i].path, "SOURCE-STARTUP.TEXT"))
-            startup_idx = i;
-    }
-
-    /* Compile Pascal */
-    int pascal_ok = 0, pascal_skip = 0;
-    for (int i = 0; i < num_files; i++) {
-        if (files[i].is_assembly || i == startup_idx) continue;
-        char *src = read_file(files[i].path);
-        if (!src) continue;
-        parser_t p; parser_init(&p, src, files[i].path);
-        set_parser_source_root(&p);
-        ast_node_t *ast = parser_parse(&p);
-        codegen_t *cg = calloc(1, sizeof(codegen_t));
-        codegen_init(cg);
-        strncpy(cg->current_file, files[i].path, sizeof(cg->current_file)-1);
-        cg->imported_globals = shared_globals;
-        cg->imported_globals_count = num_shared_globals;
-        cg->imported_types = shared_types;
-        cg->imported_types_count = num_shared_types;
-        codegen_generate(cg, ast);
-        for (int g = 0; g < cg->num_globals && num_shared_globals < MAX_SHARED_GLOBALS; g++) {
-            if (!cg->globals[g].is_external && !cg->globals[g].is_forward)
-                shared_globals[num_shared_globals++] = cg->globals[g];
-        }
-        for (int ti = 0; ti < cg->num_types && num_shared_types < MAX_SHARED_TYPES; ti++) {
-            if (cg->types[ti].name[0])
-                shared_types[num_shared_types++] = cg->types[ti];
-        }
-        if (cg->code_size > 0) {
-            linker_load_codegen(lk, files[i].path, cg->code, cg->code_size,
-                                cg->globals, cg->num_globals, cg->relocs, cg->num_relocs);
-            pascal_ok++;
-        } else { pascal_skip++; }
-        codegen_free(cg); free(cg); parser_free(&p); free(src);
-    }
-
-    /* STARTUP last */
-    if (startup_idx >= 0) {
-        char *src = read_file(files[startup_idx].path);
-        if (src) {
-            parser_t p; parser_init(&p, src, files[startup_idx].path);
-            set_parser_source_root(&p);
-            ast_node_t *ast = parser_parse(&p);
-            codegen_t *cg = calloc(1, sizeof(codegen_t));
-            codegen_init(cg);
-            strncpy(cg->current_file, files[startup_idx].path, sizeof(cg->current_file)-1);
-            cg->imported_globals = shared_globals;
-            cg->imported_globals_count = num_shared_globals;
-            cg->imported_types = shared_types;
-            cg->imported_types_count = num_shared_types;
-            codegen_generate(cg, ast);
-            int mb = lk->num_modules;
-            if (cg->code_size > 0) {
-                linker_load_codegen(lk, files[startup_idx].path, cg->code, cg->code_size,
-                                    cg->globals, cg->num_globals, cg->relocs, cg->num_relocs);
-                pascal_ok++;
-                if (lk->num_modules > mb && mb > 0) {
-                    int old_idx = lk->num_modules - 1;
-                    link_module_t *sm = lk->modules[old_idx];
-                    for (int j = lk->num_modules - 1; j > 0; j--)
-                        lk->modules[j] = lk->modules[j - 1];
-                    lk->modules[0] = sm;
-                    /* Fix symbol table module_idx after swap */
-                    for (int s = 0; s < lk->num_symbols; s++) {
-                        if (lk->symbols[s].module_idx == old_idx)
-                            lk->symbols[s].module_idx = 0;
-                        else if (lk->symbols[s].module_idx >= 0 && lk->symbols[s].module_idx < old_idx)
-                            lk->symbols[s].module_idx++;
-                    }
-                }
-            }
-            codegen_free(cg); free(cg); parser_free(&p); free(src);
-        }
-    }
-
-    /* Assemble */
-    int asm_ok = 0, asm_fail = 0;
-    for (int i = 0; i < num_files; i++) {
-        if (!files[i].is_assembly) continue;
-        asm68k_t *as = calloc(1, sizeof(asm68k_t));
-        asm68k_init(as);
-        char *slash = strrchr(files[i].path, '/');
-        if (slash) {
-            char dir[256];
-            size_t len = (size_t)(slash - files[i].path);
-            if (len >= sizeof(dir)) len = sizeof(dir) - 1;
-            memcpy(dir, files[i].path, len); dir[len] = '\0';
-            asm68k_set_base_dir(as, dir);
-        }
-        char inc[512];
-        snprintf(inc, sizeof(inc), "%s/LISA_OS/LIBS", root);
-        asm68k_add_include_path(as, inc);
-        snprintf(inc, sizeof(inc), "%s/LISA_OS/OS", root);
-        asm68k_add_include_path(as, inc);
-        bool aok = asm68k_assemble_file(as, files[i].path);
-        /* Debug traces removed — use diag_linker.c for targeted debugging */
-        if (aok && as->output_size > 0) {
-            int ne = 0;
-            for (int s = 0; s < as->num_symbols; s++)
-                if (as->symbols[s].exported || as->symbols[s].external ||
-                    as->symbols[s].type == SYM_PROC || as->symbols[s].type == SYM_FUNC) ne++;
-            cg_symbol_t *syms = calloc(ne + 1, sizeof(cg_symbol_t));
-            cg_reloc_t *rels = calloc(as->num_relocs + 1, sizeof(cg_reloc_t));
-            int ns = 0, nr = 0;
-            for (int s = 0; s < as->num_symbols; s++) {
-                if (!as->symbols[s].exported && !as->symbols[s].external &&
-                    as->symbols[s].type != SYM_PROC && as->symbols[s].type != SYM_FUNC) continue;
-                strncpy(syms[ns].name, as->symbols[s].name, 63);
-                syms[ns].offset = as->symbols[s].value;
-                syms[ns].is_global = as->symbols[s].exported ||
-                    as->symbols[s].type == SYM_PROC || as->symbols[s].type == SYM_FUNC;
-                syms[ns].is_external = as->symbols[s].external;
-                ns++;
-            }
-            for (int r = 0; r < as->num_relocs; r++) {
-                rels[nr].offset = as->relocs[r].offset;
-                rels[nr].size = as->relocs[r].size;
-                rels[nr].pc_relative = as->relocs[r].pc_relative;
-                if (as->relocs[r].symbol_idx >= 0 && as->relocs[r].symbol_idx < as->num_symbols)
-                    strncpy(rels[nr].symbol, as->symbols[as->relocs[r].symbol_idx].name, 63);
-                nr++;
-            }
-            linker_load_codegen(lk, files[i].path,
-                                asm68k_get_output(as, NULL), as->output_size,
-                                syms, ns, rels, nr);
-            free(syms); free(rels);
-            asm_ok++;
-        } else { asm_fail++; }
-        asm68k_free(as); free(as);
-    }
-
-    /* Link */
-    int total_relocs = 0;
-    for (int m = 0; m < lk->num_modules; m++)
-        total_relocs += lk->modules[m]->num_relocs;
-
-    bool link_ok = linker_link(lk);
-
-    int resolved = 0, unresolved = 0;
-    for (int i = 0; i < lk->num_symbols; i++) {
-        if (lk->symbols[i].resolved) resolved++;
-        else unresolved++;
-    }
-
-    printf("Modules:     %d (Pascal: %d, Assembly: %d, skip: %d, asm-fail: %d)\n",
-           lk->num_modules, pascal_ok, asm_ok, pascal_skip, asm_fail);
-    printf("Symbols:     %d total, %d resolved, %d unresolved\n",
-           lk->num_symbols, resolved, unresolved);
-    printf("Relocations: %d\n", total_relocs);
-    printf("Link OK:     %s\n", link_ok ? "YES" : "NO");
-    printf("Output size: %u bytes (%.1f KB)\n", lk->output_size, lk->output_size / 1024.0);
-
-    /* JSR analysis */
-    if (lk->output && lk->output_size > 0x400) {
-        uint32_t last_end = 0x400;
-        for (int m = 0; m < lk->num_modules; m++) {
-            uint32_t end = lk->modules[m]->base_addr + lk->modules[m]->code_size;
-            if (end > last_end) last_end = end;
-        }
-        if (last_end & 1) last_end++;
-        uint32_t stub = last_end;
-
-        int jsr_total = 0, jsr_real = 0, jsr_stub = 0;
-        for (uint32_t i = 0x400; i + 5 < lk->output_size; i += 2) {
-            if (lk->output[i] == 0x4E && lk->output[i+1] == 0xB9) {
-                uint32_t t = ((uint32_t)lk->output[i+2]<<24) | ((uint32_t)lk->output[i+3]<<16) |
-                             ((uint32_t)lk->output[i+4]<<8) | lk->output[i+5];
-                jsr_total++;
-                if (t == stub) jsr_stub++;
-                else if (t >= 0x400 && t < lk->output_size) jsr_real++;
-            }
-        }
-        printf("\nJSR analysis:\n");
-        printf("  Total JSR abs.L:  %d\n", jsr_total);
-        printf("  → real code:      %d (%.1f%%)\n", jsr_real,
-               jsr_total > 0 ? 100.0 * jsr_real / jsr_total : 0);
-        printf("  → stub (unresolved): %d (%.1f%%)\n", jsr_stub,
-               jsr_total > 0 ? 100.0 * jsr_stub / jsr_total : 0);
-        printf("  → other:          %d\n", jsr_total - jsr_real - jsr_stub);
-    }
-    printf("\n");
-
-    linker_free(lk); free(lk);
-}
-
 /* Set source_root on parser for {$I} include resolution */
 static void set_parser_source_root(parser_t *p) {
     const char *marker = strcasestr(p->lex.filename, "/LISA_OS/");
@@ -652,7 +443,7 @@ static int compare_source_files(const void *a, const void *b) {
 
 int main(int argc, char *argv[]) {
     if (argc < 2) {
-        fprintf(stderr, "Usage: audit_toolchain <Lisa_Source_root> [parser|codegen|asm|linker]\n");
+        fprintf(stderr, "Usage: audit_toolchain <Lisa_Source_root> [parser|codegen|asm]\n");
         return 1;
     }
 
@@ -693,8 +484,6 @@ int main(int argc, char *argv[]) {
     if (all || strcmp(stage, "asm") == 0)
         audit_asm(files, num_files, root);
 
-    if (all || strcmp(stage, "linker") == 0)
-        audit_linker(files, num_files, root);
 
     free(files);
     return 0;

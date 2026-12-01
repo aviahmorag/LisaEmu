@@ -1,22 +1,12 @@
 /*
- * LisaEm Toolchain — Boot ROM Synthesizer
+ * Boot ROM generator.
  *
- * Generates a minimal boot ROM based on Lisa hardware specs.
- *
- * Boot sequence:
- *   1. CPU reads initial SSP from $FE0000 and initial PC from $FE0004
- *   2. Disable interrupts, set up supervisor stack
- *   3. Clear display to white, set contrast
- *   4. Switch MMU from setup mode to normal mode
- *   5. Jump to boot code pre-loaded at $20000
- *
- * The emulator pre-loads boot track (blocks 0-23) into RAM at $20000
- * during lisa_reset(), so no ProFile I/O is needed in the ROM.
- *
- * Hardware addresses:
- *   $FCD01C - Video contrast latch
- *   $FCE012 - MMU setup mode reset (write clears setup mode)
- *   $FE0000 - ROM (16KB)
+ * Apple's boot ROM is not ours to ship, so the emulator makes its own 16 KB
+ * ROM: reset vectors, the entry points Lisa OS calls by fixed address, and
+ * start-up code that clears the screen, maps the first 2 MB one to one and
+ * jumps to the boot blocks at $20000. It has no disk code: the machine
+ * places the boot track in RAM at reset and services the ProFile read entry
+ * ($FE0090) itself (see lisa.c).
  */
 
 #include "bootrom.h"
@@ -56,9 +46,8 @@ static void emit32(rom_builder_t *b, uint32_t v) {
     b->pc += 4;
 }
 
-uint8_t *bootrom_generate(void) {
-    uint8_t *rom = calloc(1, ROM_SIZE);
-    if (!rom) return NULL;
+void bootrom_generate(uint8_t *rom) {
+    memset(rom, 0, ROM_SIZE);
 
     rom_builder_t b = { .rom = rom, .pc = 0 };
 
@@ -76,13 +65,8 @@ uint8_t *bootrom_generate(void) {
     /* Vectors 2-63: default → RTE handler at $FE0300,
      * with specific handlers for Line-A (10) and Line-F (11).
      *
-     * IMPORTANT: Certain PROM entry points overlap with vector positions:
-     *   $FE0084 (vector 33) = prom_monitor
-     *   $FE0090 (vector 36) = prof_entry (ProFile read)
-     *   $FE0094 (vector 37) = twig_entry (Twiggy read)
-     *   $FE00BC (vector 47) = checksum routine
-     * These positions contain JMP instructions to actual code, which
-     * also serve as valid vector addresses during setup mode. */
+     * The PROM entry points at $FE0084-$FE00BC overlap vectors 33-47; the
+     * code written there below replaces these entries. */
     for (int i = 2; i < 64; i++) {
         if (i == 10) {
             emit32(&b, 0x00FE0320);  /* Line-A → skip handler */
@@ -94,39 +78,31 @@ uint8_t *bootrom_generate(void) {
     }
 
     /* ================================================================
-     * PROM entry points — placed at real PROM addresses.
-     * These overlap with vector table entries but that's OK: after
-     * startup, vectors come from RAM. The boot track (LDRLDR) calls
-     * these as subroutines via JSR/JMP.
+     * PROM entry points, at the addresses Lisa OS calls them by.
      * ================================================================ */
 
-    /* $FE0084: prom_monitor — reenter PROM / halt */
+    /* $FE0084: prom_monitor. There is no monitor: stop here. */
     b.pc = 0x0084;
-    emit16(&b, 0x4E71);          /* NOP */
-    emit16(&b, 0x60FC);          /* BRA.S self (halt forever) */
+    emit16(&b, 0x60FE);          /* BRA.S self */
 
-    /* $FE0088: prom_message — ROM display-string facility.
-     * Called by starasm1 to print boot progress on screen.
-     * Cosmetic only — boot proceeds fine without output. */
+    /* $FE0088: prom_message and $FE00B0: prom_value print boot progress;
+     * the boot runs the same without the text. */
     b.pc = 0x0088;
     emit16(&b, 0x4E75);          /* RTS */
-
-    /* $FE0090: prof_entry — ProFile block read.
-     * Just RTS — the LDRLDR will get empty/zero data but the boot
-     * process won't crash. Eventually we need a real implementation. */
-    b.pc = 0x0090;
-    emit16(&b, 0x4E75);          /* RTS (2 bytes: $90-$91) */
-    /* pad */
-    emit16(&b, 0x4E71);          /* NOP (2 bytes: $92-$93) */
-
-    /* $FE00B0: prom_value — ROM display-value facility.
-     * Called by starasm1 to print hex/decimal values during boot.
-     * Cosmetic only — boot proceeds fine without output. */
     b.pc = 0x00B0;
     emit16(&b, 0x4E75);          /* RTS */
 
-    /* $FE0094: twig_entry — Twiggy/Sony block read (stub) */
+    /* $FE0090: prof_entry, the ProFile block read the boot blocks call
+     * (D1 = block, A1 = tag buffer, A2 = data buffer; carry set on error).
+     * The machine performs the read when the CPU arrives here. */
+    b.pc = 0x0090;
+    emit16(&b, 0x4E71);          /* NOP */
+    emit16(&b, 0x4E75);          /* RTS */
+
+    /* $FE0094: twig_entry, the floppy read. No drive: report failure. */
     b.pc = 0x0094;
+    emit16(&b, 0x003C);          /* ORI #1,CCR */
+    emit16(&b, 0x0001);
     emit16(&b, 0x4E75);          /* RTS */
 
     /* ================================================================
@@ -234,9 +210,7 @@ uint8_t *bootrom_generate(void) {
     emit16(&b, 0x00FF);
     emit32(&b, 0x00FCD01C);
 
-    /* 5. Program MMU for identity mapping before exiting setup mode.
-     * The real Lisa boot loader does this; since we skip the loader,
-     * we program a basic identity map here.
+    /* 5. Map the first 2 MB one to one before leaving setup mode.
      *
      * MMU registers accessed during setup mode:
      *   SLIM (Segment Limit) at physical addr = $8000 + seg * $20000
@@ -307,38 +281,44 @@ uint8_t *bootrom_generate(void) {
     emit16(&b, 0x0000);
     emit32(&b, 0x00FCE012);
 
-    /* 6. Set A5 and A6 — PASCALINIT expects A5 in user area with
-     * 32 bytes of Pascal runtime data below it (IORESULT, console ptrs).
-     * These are all zeros for initial boot. A5 points to end of this area.
-     * Use $70000 = top of user stack region (well above OS code). */
-    emit16(&b, 0x2A7C);          /* MOVEA.L #imm,A5 */
-    emit32(&b, 0x00070000);
-    emit16(&b, 0x2C7C);          /* MOVEA.L #imm,A6 */
-    emit32(&b, 0x00079000);      /* A6 = top of stack (valid frame ptr sentinel) */
+    /* 6. The low-memory values the loader reads (LDEQU). */
+    static const struct { uint16_t addr; uint32_t value; } low_memory[] = {
+        { 0x0110, 0x001F8000 },  /* prom_screen */
+        { 0x0160, 0x001F8000 },  /* realscreenptr */
+        { 0x0170, 0x001F0000 },  /* altscreenptr */
+        { 0x0174, 0x001F8000 },  /* mainscreenptr */
+        /* 2 MB: a segment origin is 12 bits of 512-byte pages. */
+        { 0x0294, 0x00200000 },  /* prom_memsize */
+        { 0x02A4, 0x00000000 },  /* prom_byte0 */
+        { 0x02A8, 0x00200000 },  /* prom_realsize */
+    };
+    for (size_t i = 0; i < sizeof(low_memory) / sizeof(low_memory[0]); i++) {
+        emit16(&b, 0x21FC);      /* MOVE.L #imm,(addr).W */
+        emit32(&b, low_memory[i].value);
+        emit16(&b, low_memory[i].addr);
+    }
 
-    /* 7. Check boot code at $400 (linker starts code after vector table) */
-    emit16(&b, 0x2039);          /* MOVE.L ($400).L,D0 */
-    emit32(&b, 0x00000400);
-    emit16(&b, 0x4A80);          /* TST.L D0 */
-    emit16(&b, 0x670A);          /* BEQ.S try_boot_track (+10) */
-
-    /* 8. Jump to OS code at $400 (cross-compiled image path) */
-    emit16(&b, 0x4EF9);          /* JMP ($400).L */
-    emit32(&b, 0x00000400);
-
-    /* try_boot_track: $400 was zero, check if boot track is loaded at $20000 */
-    emit16(&b, 0x2039);          /* MOVE.L ($20000).L,D0 */
+    /* 7. Read boot block 0 to $20000 through prof_entry; its tag goes just below. */
+    emit16(&b, 0x7200);          /* MOVEQ #0,D1 */
+    emit16(&b, 0x227C);          /* MOVEA.L #$1FFEC,A1 */
+    emit32(&b, 0x0001FFEC);
+    emit16(&b, 0x247C);          /* MOVEA.L #$20000,A2 */
     emit32(&b, 0x00020000);
-    emit16(&b, 0x4A80);          /* TST.L D0 */
-    emit16(&b, 0x6706);          /* BEQ.S no_boot (+6 = skip JMP) */
+    emit16(&b, 0x4EB9);          /* JSR ($FE0090).L */
+    emit32(&b, 0x00FE0090);
+    emit16(&b, 0x6512);          /* BCS.S no_boot */
 
-    /* Jump to boot track at $20000 (real Lisa OS image path) */
+    /* 8. Enter the boot block with a frame pointer and global pointer in RAM. */
+    emit16(&b, 0x2A7C);          /* MOVEA.L #$70000,A5 */
+    emit32(&b, 0x00070000);
+    emit16(&b, 0x2C7C);          /* MOVEA.L #$79000,A6 */
+    emit32(&b, 0x00079000);
     emit16(&b, 0x4EF9);          /* JMP ($20000).L */
     emit32(&b, 0x00020000);
 
-    /* no_boot: Draw diagonal error indicator and halt */
-    emit16(&b, 0x207C);          /* MOVEA.L #$7A000,A0 */
-    emit32(&b, 0x0007A000);
+    /* no_boot: no disk to boot from. Draw a diagonal line and stop. */
+    emit16(&b, 0x207C);          /* MOVEA.L #$1F8000,A0 */
+    emit32(&b, 0x001F8000);
     emit16(&b, 0x303C);          /* MOVE.W #363,D0 */
     emit16(&b, 0x016B);
     uint32_t diag_loop = b.pc;
@@ -348,62 +328,5 @@ uint8_t *bootrom_generate(void) {
     emit16(&b, 0x0059);
     emit16(&b, 0x51C8);          /* DBRA D0,diag_loop */
     emit16(&b, (uint16_t)((int16_t)(diag_loop - b.pc)));
-
-    emit16(&b, 0x4E71);          /* NOP */
-    emit16(&b, 0x60FC);          /* BRA.S self (halt) */
-
-    /* ================================================================
-     * prof_entry at $FE0090 — ProFile block read for boot loader.
-     * The LDRLDR boot track calls this to read sectors.
-     * Interface (from LisaEm romless_proread):
-     *   D1 = sector number (with 5:1 interleave encoding)
-     *   A1 = tag destination (20 bytes)
-     *   A2 = data destination (512 bytes)
-     * Returns: carry clear = success
-     *
-     * We emit a NOP + RTS here. The emulator intercepts PC=$FE0090
-     * and performs the read directly from the mounted disk image.
-     * ================================================================ */
-    b.pc = 0x0090;
-    emit16(&b, 0x4E71);          /* NOP — intercepted by emulator */
-    emit16(&b, 0x4E75);          /* RTS */
-
-    /* twig_entry at $FE0094 — floppy read (stub) */
-    b.pc = 0x0094;
-    emit16(&b, 0x4E71);
-    emit16(&b, 0x4E75);
-
-    /* prom_monitor at $FE0084 — halt loop */
-    b.pc = 0x0084;
-    emit16(&b, 0x60FE);          /* BRA.S self (infinite loop) */
-
-    /* ================================================================
-     * Loader stub at $FE0600 — replacement for the boot loader's
-     * LDRTRAP/DRIVER_CALL interface.
-     *
-     * ENTER_LOADER (source-STARASM2.TEXT) calls through loader_link ($204).
-     * It passes D2 = pointer to fake_parms struct.
-     * The original loader's LDRTRAP pushes D2 and calls DRIVER_CALL.
-     *
-     * Our stub writes D2 to the special I/O port $FCC100-$FCC103.
-     * The emulator's io_write_cb intercepts this and processes the
-     * loader call directly (reading from the ProFile disk image).
-     * ================================================================ */
-    b.pc = 0x0600;
-
-    /* MOVE.L D2,$FCC100 — write fake_parms pointer to loader trap port.
-     * This is a MOVE.L Dn,(xxx).L instruction.
-     * Encoding: 0010 0011 1100 0010 = $23C2, followed by 32-bit address. */
-    emit16(&b, 0x23C2);          /* MOVE.L D2,abs.L */
-    emit32(&b, 0x00FCC100);      /* $FCC100 — loader trap port */
-
-    emit16(&b, 0x4E75);          /* RTS — return to ENTER_LOADER */
-
-    printf("Boot ROM generated: %u bytes used of %u\n", b.pc, ROM_SIZE);
-    uint32_t ssp = ((uint32_t)rom[0]<<24)|((uint32_t)rom[1]<<16)|((uint32_t)rom[2]<<8)|rom[3];
-    uint32_t pc = ((uint32_t)rom[4]<<24)|((uint32_t)rom[5]<<16)|((uint32_t)rom[6]<<8)|rom[7];
-    printf("  Vector 0 (SSP): $%08X\n", ssp);
-    printf("  Vector 1 (PC):  $%08X\n", pc);
-    printf("  First code byte at $0400: $%02X\n", rom[0x400]);
-    return rom;
+    emit16(&b, 0x60FE);          /* BRA.S self */
 }
