@@ -1177,9 +1177,21 @@ static uint8_t io_read_cb(uint32_t offset) {
             0x78, 0x0C,
         };
         int byte_idx = (offset - 0xC181) / 2;
-        if (byte_idx >= 0 && byte_idx < 64)
-            return pram[byte_idx];
-        return 0;
+        if (byte_idx < 0 || byte_idx >= 64) return 0;
+        if (lisa->faithful_hw) {
+            /* Apple's SYSTEM.CDD numbers the ProFile driver 35 (34 is the
+             * 2-Port Card); patch the ID and redo the XOR checksum. */
+            enum { PM_DRIVER_ID = 12, PM_CHECKSUM = 62, APPLE_PROFILE_ID = 35 };
+            uint8_t pm[64];
+            memcpy(pm, pram, sizeof pm);
+            pm[PM_DRIVER_ID] = APPLE_PROFILE_ID;
+            uint8_t hi = 0, lo = 0;
+            for (int i = 0; i < PM_CHECKSUM; i += 2) { hi ^= pm[i]; lo ^= pm[i + 1]; }
+            pm[PM_CHECKSUM] = hi;
+            pm[PM_CHECKSUM + 1] = lo;
+            return pm[byte_idx];
+        }
+        return pram[byte_idx];
     }
 
     /* Disk controller shared memory */
