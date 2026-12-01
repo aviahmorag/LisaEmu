@@ -299,6 +299,9 @@ static bool lexer_lookup_symbol(lexer_t *lex, const char *name) {
         if (str_eq_upper(lex->symbols[i].name, name))
             return lex->symbols[i].value;
     }
+    if (lex->strict_symbols && !lex->undefined_symbol[0] &&
+        !str_eq_upper(name, "TRUE") && !str_eq_upper(name, "FALSE"))
+        snprintf(lex->undefined_symbol, sizeof(lex->undefined_symbol), "%s", name);
     return false; /* Unknown symbols default to FALSE (release build) */
 }
 
@@ -314,6 +317,10 @@ static void lexer_set_symbol(lexer_t *lex, const char *name, bool value) {
         lex->symbols[lex->num_symbols].value = value;
         lex->num_symbols++;
     }
+}
+
+void lexer_define_symbol(lexer_t *lex, const char *name, bool value) {
+    lexer_set_symbol(lex, name, value);
 }
 
 /* Parse a $SETC directive: $SETC name := value */
@@ -476,6 +483,7 @@ static bool lexer_handle_directive(lexer_t *lex, const char *dir) {
             inc_path[pi] = '\0';
             if (inc_path[0]) {
                 if (!lexer_push_include(lex, inc_path)) {
+                    lex->include_failures++;
                     fprintf(stderr, "  {$I} FAIL: '%s' from %s:%d\n",
                             inc_path, lex->filename, lex->line);
                 }

@@ -121,6 +121,11 @@ typedef struct {
     /* Compile-time symbols ({$SETC name := value}) */
     lex_symbol_t symbols[LEX_MAX_SYMBOLS];
     int num_symbols;
+    /* Set to make a $IFC/$SETC that reads an undefined compile-time
+     * symbol an error (first one kept here) instead of FALSE. */
+    bool strict_symbols;
+    char undefined_symbol[64];
+    int include_failures;    /* {$I} files that could not be opened */
 
     /* Include stack for {$I filename} */
     lex_include_frame_t include_stack[LEX_MAX_INCLUDE_DEPTH];
@@ -131,6 +136,8 @@ typedef struct {
 
 /* Public API */
 void lexer_init(lexer_t *lex, const char *source, const char *filename);
+/* Predefine a compile-time symbol, as a USEd unit's $SETC does. */
+void lexer_define_symbol(lexer_t *lex, const char *name, bool value);
 token_t lexer_next(lexer_t *lex);
 token_t lexer_peek(lexer_t *lex);
 bool lexer_match(lexer_t *lex, token_type_t type);

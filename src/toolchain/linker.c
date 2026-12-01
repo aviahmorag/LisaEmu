@@ -530,7 +530,7 @@ static bool linker_link_pic(linker_t *lk) {
     /* Roots: the entry module, plus the main program. Apple's linker
      * keeps the PROGRAM even though a driver is never entered through it. */
     int nwork = 0;
-    int program = -1;
+    int program = lk->modules[0]->is_program ? 0 : -1;  /* a kernel's entry IS its main program */
     live[0] = true;
     work[nwork++] = 0;
     for (int i = 1; i < lk->num_modules; i++) {
@@ -596,6 +596,7 @@ static bool linker_link_pic(linker_t *lk) {
         sym->resolved = true;
     }
 
+    int out_of_range = 0;
     for (int m = 0; m < lk->num_modules && lk->num_errors == 0; m++) {
         link_module_t *mod = lk->modules[m];
         if (!live[m]) continue;
@@ -610,8 +611,9 @@ static bool linker_link_pic(linker_t *lk) {
             }
             int32_t disp = lk->symbols[sym_idx].value - (int32_t)(mod->base_addr + offset);
             if (disp < -32768 || disp > 32767) {
-                link_error(lk, "%s+$%X: '%s' is %d bytes away, out of 16-bit PC-relative range",
-                           mod->name, offset, mod->relocs[r].symbol, disp);
+                if (out_of_range++ < 5)
+                    fprintf(stderr, "linker: %s+$%X: '%s' is %d bytes away, out of 16-bit PC-relative range\n",
+                            mod->name, offset, mod->relocs[r].symbol, disp);
                 continue;
             }
             mod->code[offset]     = (uint8_t)((disp >> 8) & 0xFF);
@@ -620,6 +622,9 @@ static bool linker_link_pic(linker_t *lk) {
     }
 
     free(work);
+    if (out_of_range > 0)
+        link_error(lk, "%d references are out of 16-bit PC-relative range: "
+                   "this code does not fit one segment", out_of_range);
     if (lk->num_errors > 0) {
         free(live);
         return false;

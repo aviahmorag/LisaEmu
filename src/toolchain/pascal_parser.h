@@ -91,6 +91,8 @@ typedef enum {
     AST_DEREF,
     AST_ADDR_OF,
     AST_SET_EXPR,
+    AST_SET_RANGE,     /* lo..hi element of a set constructor */
+    AST_WRITE_ARG,     /* expr:width[:decimals] argument of write/writeln */
     AST_NIL_EXPR,
     AST_TYPE_CAST,
 

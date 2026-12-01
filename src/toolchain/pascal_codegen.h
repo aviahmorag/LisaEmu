@@ -29,6 +29,14 @@
 #define CODEGEN_MAX_STRINGS  1024
 #define CODEGEN_MAX_LOCALS   256
 #define CODEGEN_MAX_SCOPE    32
+/* Record fields kept per type. The legacy ABI stops at 64 (its layouts
+ * depend on that); Apple-ABI builds use the full table. */
+#define CODEGEN_MAX_FIELDS   128
+#define CODEGEN_MAX_STR_CONST 79
+#define CODEGEN_MAX_SEG_EXTENTS 2048
+#define CODEGEN_LEGACY_MAX_FIELDS 64
+#define CODEGEN_MAX_PROC_LABELS 32
+#define CODEGEN_MAX_LOCAL_FIXUPS 512
 
 /* Type kinds */
 typedef enum {
@@ -59,6 +67,7 @@ typedef struct type_desc {
 
     /* For arrays */
     int array_low, array_high;
+    bool bit_packed;        /* Apple ABI: PACKED ARRAY OF BOOLEAN, element i = bit i%8 of byte i/8 */
     struct type_desc *element_type;
 
     /* For records */
@@ -83,7 +92,7 @@ typedef struct type_desc {
          * byte 4 (bits 7-4 and 3-0 respectively). */
         unsigned char bit_offset;   /* LSB position within the byte, 0..7 */
         unsigned char bit_width;    /* 0 = whole-byte; 1..7 = bit-packed */
-    } fields[64];
+    } fields[CODEGEN_MAX_FIELDS];
     int num_fields;
     /* P82: variant layout bookkeeping. variant_start is the offset at which
      * the variant region begins (i.e. first variant arm's first field offset).
@@ -122,6 +131,8 @@ typedef struct {
     bool is_external;
     bool is_forward;
     bool is_const;          /* CONST declaration — offset holds value, not address */
+    char str_const[CODEGEN_MAX_STR_CONST + 1]; /* Apple ABI: value of a string CONST */
+    bool is_str_const;
 } cg_symbol_t;
 
 /* Local scope for variables */
@@ -130,6 +141,22 @@ typedef struct {
     int num_locals;
     int frame_size;         /* Total size of local variables */
     char proc_name[64];     /* Procedure this scope belongs to (for exit()) */
+    /* Apple ABI. `id` identifies this procedure instance (nested signatures
+     * name their owner by it). `labels` are the statement labels defined in
+     * this procedure's own body; a label or the exit point that a nested
+     * procedure jumps to (`nonlocal`) re-bases SP on arrival. */
+    int id;
+    struct {
+        int label;
+        int32_t offset;     /* code offset once defined, else -1 */
+        int sp_temp;        /* bytes of FOR/CASE temporaries live on the stack there */
+        bool nonlocal;
+    } labels[CODEGEN_MAX_PROC_LABELS];
+    int num_labels;
+    bool exit_nonlocal;
+    bool nonlocal_target;   /* any label or the exit point is `nonlocal` */
+    uint32_t link_patch;    /* offset of the LINK displacement, patched to the final frame size */
+    int hidden_off;         /* frame offset of the %_LSTSG marker (nonlocal_target only) */
 } cg_scope_t;
 
 /* Procedure signature — tracks VAR params, sizes, and calling convention */
@@ -147,6 +174,7 @@ typedef struct {
     bool is_external;                       /* true = assembly/external (callee-clean) */
     bool is_function;                       /* true = function (returns value), false = procedure */
     int result_size;                        /* function result bytes (1, 2 or 4); 0 = unknown/procedure */
+    char result_type_name[64];              /* Apple ABI: declared result type, when it is a named type */
     /* P81 static-link ABI. nest_depth = Pascal lexical depth of the proc
      * (1 = top-level proc declared in a unit; 2 = proc nested in a depth-1
      * proc; …). Procs at depth>=2 need a static link pointing to their
@@ -163,6 +191,19 @@ typedef struct {
      * Get_Resources's body should resolve to Get_Resources's nested
      * Recover, not MAKE_DATASEG's). */
     char parent_proc[64];
+    /* Apple ABI, nested procedures only: id of the enclosing procedure's
+     * scope (0 = not nested), and the body's code offset (-1 until known).
+     * Nested procedures are private to their module: calls are resolved by
+     * the code generator, never by the linker. */
+    int owner_scope;
+    int32_t local_entry;
+    /* Apple ABI: the parameter is itself a procedure or function. */
+    bool param_is_proc[CODEGEN_MAX_PARAMS];
+    /* Apple ABI: this signature describes a procedural PARAMETER of the
+     * procedure whose scope is `owner_scope`. Its 8-byte slot holds the
+     * static link at `param_frame_off` and the routine address 4 above. */
+    bool is_proc_param;
+    int param_frame_off;
 } cg_proc_sig_t;
 
 /* Relocation */
@@ -238,6 +279,7 @@ typedef struct {
     struct {
         type_desc_t *record_type;   /* Record type for field lookup */
         ast_node_t  *record_expr;   /* AST node for the record expression */
+        int temp_off;               /* Apple ABI: frame slot holding the record's address, or 0 */
     } with_stack[16];
     int with_depth;
 
@@ -265,6 +307,35 @@ typedef struct {
     bool apple_abi;
     /* Apple ABI, current procedure: bytes of arguments the epilogue pops. */
     int apple_arg_bytes;
+    /* Apple ABI: code ranges by the {$S segment} in force where each
+     * top-level procedure was declared (the main program body and code
+     * before any $S count as the blank segment, as in Apple's linker). */
+    struct { char seg[16]; uint32_t start, end; } seg_extents[CODEGEN_MAX_SEG_EXTENTS];
+    int num_seg_extents;
+    char decl_segment[16];
+    /* Apple ABI: source of cg_scope_t.id. */
+    int next_scope_id;
+    /* Apple ABI: bytes of FOR limits and CASE selectors the current
+     * procedure holds on the stack at this point (statement level). */
+    int apple_sp_temp;
+    /* Apple ABI: PC-relative fields inside the module that wait for their
+     * target: a nested procedure's entry, a label, or a procedure's exit
+     * point. `lea_patch` is the displacement field of an `LEA d(SP),SP`
+     * that drops the FOR/CASE temporaries a local GOTO leaves behind. */
+    struct {
+        enum { CG_FIX_CALL, CG_FIX_LABEL, CG_FIX_EXIT } kind;
+        int target;             /* sig index (CALL) or scope id (LABEL, EXIT) */
+        int label;
+        uint32_t patch;         /* offset of the 16-bit displacement */
+        uint32_t lea_patch;     /* 0 = none */
+        int sp_temp;            /* stack temporaries live at the GOTO */
+        int line;
+    } local_fixups[CODEGEN_MAX_LOCAL_FIXUPS];
+    int num_local_fixups;
+    /* Apple ABI: `LEA -(frame+extra)(A6),A7` fields waiting for a
+     * procedure's final frame size (WITH temporaries grow it mid-body). */
+    struct { uint32_t patch; int extra; int scope; } frame_patches[64];
+    int num_frame_patches;
     /* Apple ABI size peepholes. Each is the code offset just past a
      * specific instruction pattern; it only applies while it still equals
      * code_size, i.e. nothing (and no branch target) came after it. */

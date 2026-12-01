@@ -104,6 +104,8 @@ const char *ast_type_name(ast_type_t type) {
         case AST_DEREF: return "DEREF";
         case AST_ADDR_OF: return "ADDR";
         case AST_SET_EXPR: return "SET";
+        case AST_SET_RANGE: return "SET_RANGE";
+        case AST_WRITE_ARG: return "WRITE_ARG";
         case AST_NIL_EXPR: return "NIL";
         case AST_TYPE_CAST: return "CAST";
         case AST_DIRECTIVE: return "DIRECTIVE";
@@ -319,10 +321,15 @@ static ast_node_t *parse_factor(parser_t *p) {
         ast_node_t *n = ast_new(AST_SET_EXPR, p->lex.line);
         if (!check(p, TOK_RBRACKET)) {
             do {
-                ast_add_child(n, parse_expression(p));
+                ast_node_t *elem = parse_expression(p);
                 if (match(p, TOK_DOTDOT)) {
-                    ast_add_child(n, parse_expression(p));
+                    /* A range element keeps its shape: lo..hi is not lo, hi. */
+                    ast_node_t *range = ast_new(AST_SET_RANGE, p->lex.line);
+                    ast_add_child(range, elem);
+                    ast_add_child(range, parse_expression(p));
+                    elem = range;
                 }
+                ast_add_child(n, elem);
             } while (match(p, TOK_COMMA));
         }
         expect(p, TOK_RBRACKET);
@@ -348,11 +355,16 @@ static ast_node_t *parse_factor(parser_t *p) {
                 if (!check(p, TOK_RPAREN)) {
                     do {
                         skip_directives(p, NULL);
-                        ast_add_child(call, parse_expression(p));
-                        /* Handle write format specifiers: expr:width[:decimals] */
-                        while (match(p, TOK_COLON)) {
-                            parse_expression(p); /* discard width/decimals */
+                        ast_node_t *arg = parse_expression(p);
+                        /* write(expr:width[:decimals]) keeps its field widths. */
+                        if (check(p, TOK_COLON)) {
+                            ast_node_t *fmt = ast_new(AST_WRITE_ARG, p->lex.line);
+                            ast_add_child(fmt, arg);
+                            while (match(p, TOK_COLON))
+                                ast_add_child(fmt, parse_expression(p));
+                            arg = fmt;
                         }
+                        ast_add_child(call, arg);
                     } while (match(p, TOK_COMMA));
                 }
                 expect(p, TOK_RPAREN);
@@ -1110,20 +1122,14 @@ static ast_node_t *parse_param_list(parser_t *p) {
             advance(p);
             strncpy(param->name, CUR(p).str_val, sizeof(param->name) - 1);
             advance(p);
-            /* Skip any param list and return type */
-            if (check(p, TOK_LPAREN)) {
-                int depth = 1;
-                advance(p);
-                while (depth > 0 && !check(p, TOK_EOF)) {
-                    if (check(p, TOK_LPAREN)) depth++;
-                    if (check(p, TOK_RPAREN)) depth--;
-                    if (depth > 0) advance(p);
-                }
-                match(p, TOK_RPAREN);
-            }
-            if (is_func && match(p, TOK_COLON)) {
-                advance(p); /* return type name */
-            }
+            /* Keep the routine's own signature: child 0 is its parameter
+             * list (possibly empty), child 1 a function's result type. */
+            if (check(p, TOK_LPAREN))
+                ast_add_child(param, parse_param_list(p));
+            else
+                ast_add_child(param, ast_new(AST_PARAM_LIST, p->lex.line));
+            if (is_func && match(p, TOK_COLON))
+                ast_add_child(param, parse_type(p));
             strncpy(param->str_val, is_func ? "FUNCPARAM" : "PROCPARAM", sizeof(param->str_val));
             ast_add_child(params, param);
             match(p, TOK_SEMICOLON); /* optional after proc/func params */

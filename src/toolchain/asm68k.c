@@ -909,6 +909,51 @@ static bool is_bare_symbol(const char *text) {
     return true;
 }
 
+/* Instructions whose first operand is a source that may be d16(PC). */
+static bool is_pc_readable_source(const char *base) {
+    static const char *const ok[] = { "MOVE", "MOVEA", "ADD", "ADDA", "SUB", "SUBA", "AND", "OR",
+                                      "CMP", "CMPA", "MULU", "MULS", "DIVU", "DIVS", "CHK", NULL };
+    for (int i = 0; ok[i]; i++)
+        if (strcmp(base, ok[i]) == 0) return true;
+    return false;
+}
+
+static void make_pc_relative(asm68k_t *as, operand_t *op);
+
+/* A data operand naming a label of this module becomes d16(PC). Unlike a
+ * call target, an operand is often an EQU constant, so only a symbol
+ * already known to be a relocatable label qualifies; a label defined
+ * further down must be known from pass 1. */
+static void make_pc_relative_data(asm68k_t *as, operand_t *op) {
+    if (op->type != OP_ABS_LONG) return;
+    char name[ASM_MAX_LABEL];
+    strncpy(name, op->expr, ASM_MAX_LABEL - 1);
+    name[ASM_MAX_LABEL - 1] = '\0';
+    str_trim(name);
+    if (!is_bare_symbol(name)) return;
+    int seq = as->data_ref_seq++;
+    if (seq >= as->data_ref_capacity) {
+        int cap = as->data_ref_capacity ? as->data_ref_capacity * 2 : 256;
+        while (cap <= seq) cap *= 2;
+        uint8_t *grown = realloc(as->data_ref_is_label, (size_t)cap);
+        if (!grown) { asm_error(as, "out of memory"); return; }
+        memset(grown + as->data_ref_capacity, 0, (size_t)(cap - as->data_ref_capacity));
+        as->data_ref_is_label = grown;
+        as->data_ref_capacity = cap;
+    }
+    int si = find_symbol(as, name);
+    bool is_label = si >= 0 && !as->symbols[si].external &&
+        (as->symbols[si].type == SYM_LABEL || as->symbols[si].type == SYM_PROC ||
+         as->symbols[si].type == SYM_FUNC);
+    if (as->pass == 1 && si < 0) is_label = as->data_ref_is_label[seq];
+    if (as->pass == 2 && is_label != (bool)as->data_ref_is_label[seq]) {
+        /* Pass 1 sized this operand the other way: learn and start over. */
+        as->data_ref_is_label[seq] = is_label;
+        as->data_ref_retry = true;
+    }
+    if (is_label) make_pc_relative(as, op);
+}
+
 /* Turn an absolute reference to a code symbol into d16(PC). Constants
  * (EQUs) keep their absolute encoding. A symbol not yet seen in pass 1
  * is assumed to be a label so both passes agree on the 4-byte size. */
@@ -1050,6 +1095,11 @@ static bool assemble_instruction(asm68k_t *as, const char *mnemonic, const char 
         (strcmp(base, "JSR") == 0 || strcmp(base, "JMP") == 0 ||
          strcmp(base, "LEA") == 0 || strcmp(base, "PEA") == 0))
         make_pc_relative(as, &op1);
+    /* Apple's assembler also reads a module's own data labels PC-relative
+     * (FSASM's `AND.W low9,D2` is C47A d16 in Apple's kernel). Only a
+     * source operand can be: d16(PC) is not a writable mode. */
+    else if (as->pc_relative_refs && op2_str[0] && is_pc_readable_source(base))
+        make_pc_relative_data(as, &op1);
 
     int src_mode, src_reg, dst_mode, dst_reg;
 
@@ -2076,7 +2126,22 @@ static bool handle_directive(asm68k_t *as, const char *directive, const char *ar
 
     /* .SEG name — set segment name (for linker) */
     if (strcmp(dir, ".SEG") == 0) {
-        /* Record segment name for object file output */
+        if (as->pass == 2) {
+            if (as->num_seg_marks >= 64) {
+                asm_error(as, "more than 64 .SEG directives");
+                return true;
+            }
+            const char *a = args;
+            while (*a == ' ' || *a == '\t' || *a == '\'' || *a == '"') a++;
+            size_t n = 0;
+            while (a[n] && a[n] != '\'' && a[n] != '"' && a[n] != ' ' && a[n] != ';' &&
+                   n < sizeof(as->seg_marks[0].seg) - 1)
+                n++;
+            memcpy(as->seg_marks[as->num_seg_marks].seg, a, n);
+            as->seg_marks[as->num_seg_marks].seg[n] = '\0';
+            as->seg_marks[as->num_seg_marks].start = as->pc;
+            as->num_seg_marks++;
+        }
         return true;
     }
 
@@ -2381,6 +2446,7 @@ void asm68k_free(asm68k_t *as) {
     }
     if (as->output) free(as->output);
     free(as->long_branch);
+    free(as->data_ref_is_label);
     memset(as, 0, sizeof(asm68k_t));
 }
 
@@ -2391,11 +2457,14 @@ static void asm_restart(asm68k_t *as) {
     if (!keep) return;
     memcpy(keep, as, sizeof(asm68k_t));
     as->long_branch = NULL;
+    as->data_ref_is_label = NULL;
     asm68k_free(as);
     asm68k_init(as);
     as->pc_relative_refs = keep->pc_relative_refs;
     as->long_branch = keep->long_branch;
     as->long_branch_capacity = keep->long_branch_capacity;
+    as->data_ref_is_label = keep->data_ref_is_label;
+    as->data_ref_capacity = keep->data_ref_capacity;
     memcpy(as->base_dir, keep->base_dir, sizeof(as->base_dir));
     memcpy(as->include_paths, keep->include_paths, sizeof(as->include_paths));
     as->num_include_paths = keep->num_include_paths;
@@ -2426,7 +2495,9 @@ bool asm68k_assemble_string(asm68k_t *as, const char *source, const char *filena
         as->pass = 1;
         as->local_scope = 0;
         as->short_branch_seq = 0;
+        as->data_ref_seq = 0;
         as->branch_overflow = false;
+        as->data_ref_retry = false;
         assemble_pass(as, source);
 
         /* Pass 2: generate code */
@@ -2434,9 +2505,10 @@ bool asm68k_assemble_string(asm68k_t *as, const char *source, const char *filena
         as->local_scope = 0;
         as->num_errors = 0;
         as->short_branch_seq = 0;
+        as->data_ref_seq = 0;
         assemble_pass(as, source);
 
-        if (!as->branch_overflow) break;
+        if (!as->branch_overflow && !as->data_ref_retry) break;
         asm_restart(as);
         strncpy(as->current_file, filename, sizeof(as->current_file) - 1);
         num_multidef = 0;

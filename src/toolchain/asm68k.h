@@ -154,6 +154,16 @@ typedef struct {
     uint8_t *long_branch;        /* long_branch[ordinal] != 0: use word form */
     int long_branch_capacity;
     int short_branch_seq;        /* ordinal of the next `.S` branch in this pass */
+    /* pc_relative_refs: data operands that name a label defined further
+     * down. Pass 1 cannot size them, so pass 2 records the ones that turned
+     * out to be labels and the assembly restarts (like `.S` branches). */
+    /* Code ranges by .SEG name (pass 2), for per-segment accounting. */
+    struct { char seg[16]; uint32_t start; } seg_marks[64];
+    int num_seg_marks;
+    int data_ref_seq;            /* ordinal of the next candidate operand in this pass */
+    uint8_t *data_ref_is_label;  /* [ordinal] learned in an earlier attempt */
+    int data_ref_capacity;
+    bool data_ref_retry;
     bool branch_overflow;        /* pass 2 found a new out-of-range `.S` branch */
 } asm68k_t;
 

@@ -255,6 +255,36 @@ static const compile_target_t TARGET_CD_PROFILE_REAL = {
     .apple_abi = true,
 };
 
+/* ---- system.os for an Apple-built system ----
+ *
+ * The kernel sources on Apple's link line (ALEX-LINK-SYSTEMOS.TEXT), built
+ * with Apple's ABI. SYSTEM.OS above stays on the legacy ABI: the
+ * from-source boot and its HLEs depend on it. */
+static const char *const SYSTEM_OS_REAL_MODULES[] = {
+    "CD", "PMEM", "CDCONFIGASM", "HWINTL", "OSUNITIO", "DBGASM", "PROCASM",
+    "SCHED", "PROCMGMT", "PROCPRIMS", "LOAD", "MEASURE", "MMPRIM", "DS0",
+    "INITRAP", "EXCEPRIM", "EVENTCHN", "EXCEPMGR", "TIMEMGR", "EXCEPASM",
+    "MMASM", "NMIHANDLER", "MOVER", "GENIO", "HDISK", "TWIGGY", "CLOCK",
+    "ASYNCTR", "FSASM", "VMSTUFF", "SFILEIO", "FSDIR", "FSPRIM", "FSUI",
+    "FSINIT", "OBJIO", "MM0", "SYSGLOBAL", "STARASM1", "STARASM2",
+    "STARASM3", "STARTUP", "OSINTPASLIB", "PASMATH", "VOLCHK", "SCAVENGER",
+    /* Interface-only units the kernel sources use. */
+    "DRIVERDEFS", "HWINT",
+    NULL
+};
+
+static const compile_target_t TARGET_SYSTEM_OS_REAL = {
+    .name = "SYSTEM.OS.REAL",
+    .out_path = "system.os",
+    .modules = SYSTEM_OS_REAL_MODULES,
+    .search_dirs = SYSTEM_OS_DIRS,
+    .strict = true,
+    .boot_entry = "STARTUP",
+    .apple_abi = true,
+    /* Not complete yet: see docs/TOOLCHAIN.md, "Kernel in Apple ABI". */
+    .opt_in_env = "LISAEMU_BUILD_SYSTEM_OS_REAL",
+};
+
 /* Registry. New targets (SYS1LIB, LIBQD, Shell, apps...) go here as
  * each ships. */
 static const compile_target_t *const ALL_TARGETS[] = {
@@ -262,6 +292,7 @@ static const compile_target_t *const ALL_TARGETS[] = {
     &TARGET_BT_PROFILE,
     &TARGET_CD_PROFILE,
     &TARGET_CD_PROFILE_REAL,
+    &TARGET_SYSTEM_OS_REAL,
     /* TODO: SYS1LIB, SYS2LIB, LIBQD, LIBTK, LIBPL, LIBHW (as
      * standalone), LIBOS, APBG, APDM, APIM, APLC, APLD, APLL,
      * APLP, APLT, APLW, APPW, Shell, Desktop. */

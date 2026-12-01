@@ -593,9 +593,426 @@ static void test_pic_link_drops_unreferenced_and_rejects_absolute(void) {
     free(lk);
 }
 
+/* ---- nested procedures, EXIT, non-local GOTO, procedural parameters ----
+ *
+ * Conventions taken from Apple's compiled kernel (system.os): the static
+ * link is the last argument (8(A6) in the callee); a jump out of a nested
+ * procedure sets A6 to the target frame and JMPs to code that re-bases SP
+ * and calls %_GOTO with the marker %_LSTSG returned in the prologue; a
+ * procedural argument is the routine address then its static link. */
+
+static const char *NEST_PASCAL =
+    "unit t; interface\n"
+    "procedure Depth(var r: longint; a: integer);\n"
+    "function Fact(n: integer): longint;\n"
+    "function Sum(n: integer): longint;\n"
+    "procedure ExitTest(var r: integer; x: integer);\n"
+    "procedure GotoTest(var r: integer; x: integer);\n"
+    "procedure ProcParam(var r: longint; x: integer);\n"
+    "implementation\n"
+    "procedure Depth;\n"
+    "var loc: integer; big: longint;\n"
+    "  procedure Inner1(k: integer);\n"
+    "  var mine: integer;\n"
+    "    procedure Inner2(m: integer);\n"
+    "    begin\n"
+    "      big := big + loc + a + k + mine + m;\n"
+    "      mine := mine + 1;\n"
+    "      loc := loc + 100\n"
+    "    end;\n"
+    "  begin\n"
+    "    mine := 7;\n"
+    "    Inner2(1000);\n"
+    "    Inner2(2000);\n"
+    "    r := r + mine;\n"
+    "    loc := loc + k\n"
+    "  end;\n"
+    "begin\n"
+    "  loc := 3; big := 0; r := 0;\n"
+    "  Inner1(10);\n"
+    "  r := r + big + loc\n"
+    "end;\n"
+    "function Fact;\n"
+    "var acc: longint;\n"
+    "  procedure Step(k: integer);\n"
+    "  begin\n"
+    "    if k > 1 then begin acc := acc * k; Step(k - 1) end\n"
+    "  end;\n"
+    "begin acc := 1; Step(n); Fact := acc end;\n"
+    "function Sum;\n"
+    "  function Rest: longint;\n"
+    "  begin if n <= 0 then Rest := 0 else Rest := Sum(n - 1) end;\n"
+    "begin Sum := n + Rest end;\n"
+    "procedure ExitTest;\n"
+    "var i: integer;\n"
+    "  procedure Bail(code: integer);\n"
+    "    procedure Deep;\n"
+    "    begin if code = 77 then exit(ExitTest) end;\n"
+    "  begin\n"
+    "    Deep;\n"
+    "    r := code;\n"
+    "    if code > 50 then exit(ExitTest);\n"
+    "    r := r + 1\n"
+    "  end;\n"
+    "begin\n"
+    "  r := 0;\n"
+    "  for i := 1 to 3 do Bail(x * i);\n"
+    "  r := r + 1000\n"
+    "end;\n"
+    "procedure GotoTest;\n"
+    "label 9;\n"
+    "var n: integer;\n"
+    "  procedure Jump(k: integer);\n"
+    "  begin\n"
+    "    n := n + k;\n"
+    "    if n > x then goto 9\n"
+    "  end;\n"
+    "begin\n"
+    "  n := 0; r := 0;\n"
+    "  while true do begin Jump(3); r := r + 1 end;\n"
+    "9: r := r * 100 + n\n"
+    "end;\n"
+    "function Twice(v: integer): integer;\n"
+    "begin Twice := v + v end;\n"
+    "function Apply(function f(v: integer): integer; x: integer): integer;\n"
+    "begin Apply := f(x) + 1 end;\n"
+    "procedure ProcParam;\n"
+    "var base: integer;\n"
+    "  function AddBase(v: integer): integer;\n"
+    "  begin AddBase := v + base end;\n"
+    "begin\n"
+    "  base := 1000;\n"
+    "  r := Apply(Twice, x);\n"
+    "  r := r * 10000 + Apply(AddBase, x)\n"
+    "end;\n"
+    "end.\n";
+
+#define LSTSG_MARK 0x5E6D7C8Bu
+
+static const char *NEST_HARNESS =
+    "        .PROC   HARNESS\n"
+    "        .REF    DEPTH,FACT,SUM,EXITTEST,GOTOTEST,PROCPARAM\n"
+    "        .DEF    %_GOTO,%_LSTSG\n"
+    "        MOVE.L  #$D3D3D3D3,D3\n"
+    "        MOVE.L  #$D7D7D7D7,D7\n"
+    "        MOVE.L  #$00A2A2A2,A2\n"
+    "        MOVE.L  #$00A4A4A4,A4\n"
+    "        PEA     $7000\n"
+    "        MOVE.W  #5,-(SP)\n"
+    "        JSR     DEPTH\n"
+    "        CLR.L   -(SP)\n"
+    "        MOVE.W  #6,-(SP)\n"
+    "        JSR     FACT\n"
+    "        MOVE.L  (SP)+,$7004\n"
+    "        CLR.L   -(SP)\n"
+    "        MOVE.W  #4,-(SP)\n"
+    "        JSR     SUM\n"
+    "        MOVE.L  (SP)+,$7008\n"
+    "        PEA     $700C\n"
+    "        MOVE.W  #20,-(SP)\n"
+    "        JSR     EXITTEST\n"
+    "        PEA     $700E\n"
+    "        MOVE.W  #5,-(SP)\n"
+    "        JSR     EXITTEST\n"
+    "        PEA     $7010\n"
+    "        MOVE.W  #77,-(SP)\n"
+    "        JSR     EXITTEST\n"
+    "        PEA     $7012\n"
+    "        MOVE.W  #7,-(SP)\n"
+    "        JSR     GOTOTEST\n"
+    "        PEA     $7014\n"
+    "        MOVE.W  #7,-(SP)\n"
+    "        JSR     PROCPARAM\n"
+    "        MOVE.L  SP,$7018\n"
+    "        MOVE.L  D3,$701C\n"
+    "        MOVE.L  D7,$7020\n"
+    "        MOVE.L  A2,$7024\n"
+    "        MOVE.L  A4,$7028\n"
+    "DONE    BRA.S   DONE\n"
+    /* The Pascal runtime's pair, instrumented: %_LSTSG hands out a marker,
+     * %_GOTO pops it (callee pops, like the real one) and logs it. */
+    "%_LSTSG MOVE.L  #$5E6D7C8B,4(SP)\n"
+    "        RTS\n"
+    "%_GOTO  MOVE.L  (SP)+,A0\n"
+    "        MOVE.L  (SP)+,D0\n"
+    "        ADD.L   D0,$7030\n"
+    "        ADDQ.W  #1,$7034\n"
+    "        JMP     (A0)\n"
+    "        .END\n";
+
+static void check_nested(uint32_t base) {
+    (void)base;
+    CHECK(r32(OUT) == 3373, "Depth: uplevel reads/writes at depth 1 and 2 gave %u, want 3373", r32(OUT));
+    CHECK(r32(OUT + 4) == 720, "Fact(6) through a recursive nested procedure = %u, want 720", r32(OUT + 4));
+    CHECK(r32(OUT + 8) == 10, "Sum(4), parent recursing through its nested function = %u, want 10", r32(OUT + 8));
+    CHECK(r16(OUT + 12) == 60, "ExitTest(20): EXIT(enclosing) from a nested procedure left r = %u, want 60", r16(OUT + 12));
+    CHECK(r16(OUT + 14) == 1016, "ExitTest(5): no EXIT taken, r = %u, want 1016", r16(OUT + 14));
+    CHECK(r16(OUT + 16) == 0, "ExitTest(77): EXIT from two levels down left r = %u, want 0", r16(OUT + 16));
+    CHECK(r16(OUT + 18) == 209, "GotoTest(7): non-local GOTO gave r = %u, want 209", r16(OUT + 18));
+    CHECK(r32(OUT + 20) == 151008, "ProcParam(7): procedural parameters gave %u, want 151008", r32(OUT + 20));
+    CHECK(r32(OUT + 24) == STACK, "stack not unwound after EXIT/GOTO out of nested procedures (SP=$%X)", r32(OUT + 24));
+    CHECK(r32(OUT + 28) == 0xD3D3D3D3, "D3 clobbered ($%X)", r32(OUT + 28));
+    CHECK(r32(OUT + 32) == 0xD7D7D7D7, "D7 clobbered ($%X)", r32(OUT + 32));
+    CHECK(r32(OUT + 36) == 0x00A2A2A2, "A2 clobbered ($%X)", r32(OUT + 36));
+    CHECK(r32(OUT + 40) == 0x00A4A4A4, "A4 clobbered ($%X)", r32(OUT + 40));
+    /* One arrival per ExitTest call (its exit point) and one at label 9. */
+    CHECK(r16(OUT + 0x34) == 4, "%%_GOTO ran %u times, want 4", r16(OUT + 0x34));
+    CHECK(r32(OUT + 0x30) == (uint32_t)(4u * LSTSG_MARK), "%%_GOTO did not get the %%_LSTSG marker back ($%X)", r32(OUT + 0x30));
+}
+
+static void test_nested_procedures(void) {
+    printf("test_nested_procedures\n");
+    linker_t *lk = build(NEST_HARNESS, NEST_PASCAL);
+    if (lk) run_both(lk, check_nested);
+}
+
+/* Exact encodings of the sequences Apple's compiler emits. */
+static bool code_has(const codegen_t *cg, const uint8_t *seq, size_t n) {
+    for (uint32_t i = 0; i + n <= cg->code_size; i += 2)
+        if (memcmp(cg->code + i, seq, n) == 0) return true;
+    return false;
+}
+
+static codegen_t *compile_only(const char *src, parser_t *p) {
+    parser_init(p, src, "unit");
+    ast_node_t *ast = parser_parse(p);
+    codegen_t *cg = calloc(1, sizeof(codegen_t));
+    codegen_init(cg);
+    codegen_set_apple_abi(cg);
+    strncpy(cg->current_file, "unit", sizeof(cg->current_file) - 1);
+    if (ast) codegen_generate(cg, ast);
+    return cg;
+}
+
+static void test_nested_encodings(void) {
+    printf("test_nested_encodings\n");
+    parser_t p;
+    codegen_t *cg = compile_only(NEST_PASCAL, &p);
+    CHECK(cg->num_errors == 0, "%d codegen errors", cg->num_errors);
+    /* Child called by its parent / by a sibling: MOVE.L A6,-(SP) / MOVE.L 8(A6),-(SP), then JSR d16(PC). */
+    static const uint8_t parent_call[] = { 0x2F, 0x0E, 0x4E, 0xBA };
+    static const uint8_t sibling_call[] = { 0x2F, 0x2E, 0x00, 0x08, 0x4E, 0xBA };
+    /* Uplevel access two frames out: MOVEA.L 8(A6),A0 ; MOVEA.L 8(A0),A0. */
+    static const uint8_t two_up[] = { 0x20, 0x6E, 0x00, 0x08, 0x20, 0x68, 0x00, 0x08 };
+    /* EXIT(enclosing): MOVEA.L 8(A6),A0 ; MOVEA.L A0,A6 ; JMP d16(PC). */
+    static const uint8_t exit_jump[] = { 0x20, 0x6E, 0x00, 0x08, 0x2C, 0x48, 0x4E, 0xFA };
+    /* Epilogue of a procedure whose only argument is the static link. */
+    static const uint8_t link_only_ret[] = { 0x4E, 0x5E, 0x2E, 0x9F, 0x4E, 0x75 };
+    /* Call through a procedural parameter. */
+    static const uint8_t param_call[] = { 0x20, 0x18, 0x67, 0x02, 0x2F, 0x00, 0x20, 0x50, 0x4E, 0x90 };
+    /* Target prologue: CLR.L -(SP) ; JSR %_LSTSG ; MOVE.L (SP)+,d(A6). */
+    static const uint8_t lstsg_a[] = { 0x42, 0xA7, 0x4E, 0xBA };
+    CHECK(code_has(cg, parent_call, sizeof(parent_call)), "no MOVE.L A6,-(SP) static link push");
+    CHECK(code_has(cg, sibling_call, sizeof(sibling_call)), "no MOVE.L 8(A6),-(SP) static link push");
+    CHECK(code_has(cg, two_up, sizeof(two_up)), "no two-hop static chain walk");
+    CHECK(code_has(cg, exit_jump, sizeof(exit_jump)), "no non-local EXIT jump sequence");
+    CHECK(code_has(cg, link_only_ret, sizeof(link_only_ret)), "no UNLK ; MOVE.L (SP)+,(SP) ; RTS epilogue");
+    CHECK(code_has(cg, param_call, sizeof(param_call)), "no call through a procedural parameter");
+    CHECK(code_has(cg, lstsg_a, sizeof(lstsg_a)), "no %%_LSTSG prologue");
+    /* Nested procedures are private: only the six interface routines and the
+     * two top-level helpers are linker symbols. */
+    int entries = 0;
+    for (int i = 0; i < cg->num_globals; i++)
+        if (!cg->globals[i].is_const && !cg->globals[i].is_external) entries++;
+    CHECK(entries == 8, "%d linker entry symbols, want 8 (nested procedures must stay private)", entries);
+    codegen_free(cg);
+    free(cg);
+    parser_free(&p);
+}
+
+/* Constructs the Apple ABI cannot express must fail the compile. */
+static void expect_compile_error(const char *what, const char *src) {
+    parser_t p;
+    codegen_t *cg = compile_only(src, &p);
+    CHECK(cg->num_errors > 0, "%s compiled without an error", what);
+    codegen_free(cg);
+    free(cg);
+    parser_free(&p);
+}
+
+static void test_nested_errors(void) {
+    printf("test_nested_errors\n");
+    expect_compile_error("EXIT of a procedure that does not enclose the caller",
+        "unit t; interface implementation\n"
+        "procedure A; begin end;\n"
+        "procedure B; begin exit(A) end;\n"
+        "end.\n");
+    expect_compile_error("GOTO to an undeclared label",
+        "unit t; interface implementation\n"
+        "procedure A; begin goto 5 end;\n"
+        "end.\n");
+    expect_compile_error("GOTO into a FOR loop",
+        "unit t; interface implementation\n"
+        "procedure A; label 5; var i: integer;\n"
+        "begin goto 5; for i := 1 to 3 do begin 5: i := i end end;\n"
+        "end.\n");
+    expect_compile_error("FORWARD nested procedure without a body",
+        "unit t; interface implementation\n"
+        "procedure A;\n"
+        "  procedure N; forward;\n"
+        "begin N end;\n"
+        "end.\n");
+    expect_compile_error("a set constructor element above 31 outside IN",
+        "unit t; interface implementation\n"
+        "procedure A; var s: set of 0..63; begin s := [40] end;\n"
+        "end.\n");
+    expect_compile_error("the address of a packed boolean array element",
+        "unit t; interface implementation\n"
+        "procedure Q(var b: boolean); begin end;\n"
+        "procedure A; var m: packed array[0..7] of boolean; begin Q(m[1]) end;\n"
+        "end.\n");
+    expect_compile_error("an undeclared identifier",
+        "unit t; interface implementation\n"
+        "procedure A; var i: integer; begin i := nosuch end;\n"
+        "end.\n");
+    expect_compile_error("call to an undeclared procedure",
+        "unit t; interface implementation\n"
+        "procedure A; begin Nowhere(1) end;\n"
+        "end.\n");
+}
+
+/* ---- sets, packed boolean arrays, WITH, FOR, constants, write ----------- */
+
+static const char *DATA_PASCAL =
+    "unit t; interface\n"
+    "type wt = (i_o, ostimer, pipe_io, sem, act_call);\n"
+    "     blk = set of wt;\n"
+    "     bits = packed array[3..20] of boolean;\n"
+    "     prec = ^rec;\n"
+    "     rec = record a: integer; st: blk; d: 0..3; link: prec end;\n"
+    "procedure SetOps(var o: integer; reasons: blk; c: char);\n"
+    "procedure BitOps(var o: integer; var m: bits);\n"
+    "procedure WithTemp(var o: integer; p: prec);\n"
+    "procedure Loops(var o: longint);\n"
+    "procedure K(var o: integer);\n"
+    "implementation\n"
+    "var g: integer;\n"
+    "procedure SetOps;\n"
+    "var s: blk; r: rec;\n"
+    "begin\n"
+    "  o := 0;\n"
+    "  r.st := reasons;\n"
+    "  s := r.st + [sem] - [i_o];\n"
+    "  if pipe_io in s then o := o + 1;\n"
+    "  if c in ['a'..'z', '_'] then o := o + 2;\n"
+    "  if s = [pipe_io, sem] then o := o + 4;\n"
+    "  if r.st * [i_o] <> [] then o := o + 8;\n"
+    "  if [sem] <= s then o := o + 16;\n"
+    "  if ostimer in s then o := o + 32\n"
+    "end;\n"
+    "procedure BitOps;\n"
+    "var i: integer;\n"
+    "begin\n"
+    "  for i := 3 to 20 do m[i] := false;\n"
+    "  m[3] := true; m[10] := true; m[11] := true; m[20] := true;\n"
+    "  m[10] := false;\n"
+    "  o := 0;\n"
+    "  for i := 3 to 20 do if m[i] then o := o + i\n"
+    "end;\n"
+    "procedure WithTemp;\n"
+    "begin\n"
+    "  with p^ do begin\n"
+    "    a := 7;\n"
+    "    p := link;\n"
+    "    a := a + 1\n"
+    "  end;\n"
+    "  o := p^.a\n"
+    "end;\n"
+    "procedure Loops;\n"
+    "var w: wt;\n"
+    "begin\n"
+    "  o := 0;\n"
+    "  for w := i_o to act_call do o := o + ord(w) + 1;\n"
+    "  for g := 3 downto 1 do o := o * 10 + g\n"
+    "end;\n"
+    "procedure K;\n"
+    "const K = 21;\n"
+    "begin o := K end;\n"
+    "end.\n";
+
+static const char *DATA_HARNESS =
+    "        .PROC   HARNESS\n"
+    "        .REF    SETOPS,BITOPS,WITHTEMP,LOOPS,K\n"
+    "        LEA     $7F00,A5\n"
+    "        PEA     $7000\n"
+    "        MOVE.W  #5,-(SP)\n"          /* [i_o, pipe_io]: a one-byte set in the low byte of its word */
+    "        MOVE.W  #113,-(SP)\n"        /* 'q': an unpacked CHAR is a word */
+    "        JSR     SETOPS\n"
+    "        PEA     $7002\n"
+    "        PEA     $7100\n"
+    "        JSR     BITOPS\n"
+    "        LEA     $7210,A0\n"
+    "        MOVE.L  A0,$7204\n"          /* rec1.link := @rec2 */
+    "        MOVE.W  #99,$7210\n"         /* rec2.a := 99 */
+    "        PEA     $7004\n"
+    "        PEA     $7200\n"
+    "        JSR     WITHTEMP\n"
+    "        PEA     $7008\n"
+    "        JSR     LOOPS\n"
+    "        PEA     $700C\n"
+    "        JSR     K\n"
+    "        MOVE.L  SP,$7010\n"
+    "DONE    BRA.S   DONE\n"
+    "        .END\n";
+
+static void check_data(uint32_t base) {
+    (void)base;
+    CHECK(r16(OUT) == 31, "SetOps: set arithmetic and IN gave %u, want 31", r16(OUT));
+    CHECK(r16(OUT + 2) == 34, "BitOps: packed boolean array reads gave %u, want 3+11+20", r16(OUT + 2));
+    /* Apple's layout: element i is bit i%8 of byte i/8, counted from the low bound. */
+    CHECK(r8(0x7100) == 0x01 && r8(0x7101) == 0x01 && r8(0x7102) == 0x02,
+          "packed boolean array bytes are %02X %02X %02X, want 01 01 02", r8(0x7100), r8(0x7101), r8(0x7102));
+    CHECK(r16(0x7200) == 8, "WITH p^ must keep addressing the first record after `p := link` (a = %u, want 8)", r16(0x7200));
+    CHECK(r16(OUT + 4) == 99, "WithTemp: p^.a after the WITH = %u, want 99", r16(OUT + 4));
+    CHECK(r16(0x7210) == 99, "WITH wrote through the reassigned pointer (rec2.a = %u)", r16(0x7210));
+    CHECK(r32(OUT + 8) == 15321, "Loops: FOR over a byte variable and a global gave %u, want 15321", r32(OUT + 8));
+    CHECK(r16(OUT + 12) == 21, "a local CONST named like its procedure read as %u, want 21", r16(OUT + 12));
+    CHECK(r32(OUT + 16) == STACK, "stack not balanced (SP=$%X)", r32(OUT + 16));
+}
+
+static void test_sets_bits_with_for(void) {
+    printf("test_sets_bits_with_for\n");
+    linker_t *lk = build(DATA_HARNESS, DATA_PASCAL);
+    if (lk) run_both(lk, check_data);
+}
+
+/* writeln as Apple's SYSTEM_ERROR compiles it: output file pointer from
+ * 12(A5); a string with width 0; an integer as a long with width 8. */
+static void test_write_encoding(void) {
+    printf("test_write_encoding\n");
+    parser_t p;
+    codegen_t *cg = compile_only(
+        "unit t; interface implementation\n"
+        "procedure W(n: integer);\n"
+        "begin writeln('abc', n) end;\n"
+        "end.\n", &p);
+    CHECK(cg->num_errors == 0, "%d codegen errors", cg->num_errors);
+    static const uint8_t str_tail[] = { 0x2F, 0x00, 0x42, 0x67, 0x4E, 0xBA };              /* push addr ; CLR.W -(SP) ; JSR */
+    static const uint8_t int_seq[] = { 0x48, 0xC0, 0x2F, 0x00, 0x3F, 0x3C, 0x00, 0x08, 0x4E, 0xBA };
+    static const uint8_t ln_seq[] = { 0x2F, 0x2D, 0x00, 0x0C, 0x4E, 0xBA };
+    CHECK(code_has(cg, str_tail, sizeof(str_tail)), "no %%W_STR call with width 0");
+    CHECK(code_has(cg, int_seq, sizeof(int_seq)), "no %%W_I call with a long value and width 8");
+    CHECK(code_has(cg, ln_seq, sizeof(ln_seq)), "no MOVE.L 12(A5),-(SP) ; JSR %%W_LN");
+    bool has_wstr = false, has_wi = false, has_wln = false;
+    for (int i = 0; i < cg->num_relocs; i++) {
+        if (strcmp(cg->relocs[i].symbol, "%W_STR") == 0) has_wstr = true;
+        if (strcmp(cg->relocs[i].symbol, "%W_I") == 0) has_wi = true;
+        if (strcmp(cg->relocs[i].symbol, "%W_LN") == 0) has_wln = true;
+    }
+    CHECK(has_wstr && has_wi && has_wln, "write did not reference %%W_STR, %%W_I and %%W_LN");
+    codegen_free(cg);
+    free(cg);
+    parser_free(&p);
+}
+
 int main(void) {
     test_calling_convention();
     test_records_and_expressions();
+    test_nested_procedures();
+    test_nested_encodings();
+    test_nested_errors();
+    test_sets_bits_with_for();
+    test_write_encoding();
     test_asm_label_indexed_by_data_register();
     test_asm_short_branch_out_of_range();
     test_asm_pc_relative_references();

@@ -262,6 +262,141 @@ static bool is_kernel_module(const char *path) {
 static type_desc_t shared_types[MAX_SHARED_TYPES];
 static int num_shared_types = 0;
 
+/* Unit name and USES list of a Pascal source, for dependency ordering. */
+#define MAX_UNIT_USES 48
+typedef struct {
+    char unit[64];
+    char uses[MAX_UNIT_USES][64];
+    int num_uses;
+} unit_deps_t;
+
+static void collect_uses(const ast_node_t *n, unit_deps_t *out, int depth) {
+    if (!n || depth > 3) return;
+    if (n->type == AST_USES_ITEM && out->num_uses < MAX_UNIT_USES) {
+        const char *slash = strrchr(n->name, '/');
+        snprintf(out->uses[out->num_uses++], 64, "%s", slash ? slash + 1 : n->name);
+        return;
+    }
+    for (int i = 0; i < n->num_children; i++) collect_uses(n->children[i], out, depth + 1);
+}
+
+static bool read_unit_deps(const char *path, unit_deps_t *out) {
+    memset(out, 0, sizeof(*out));
+    char *source = read_file(path);
+    if (!source) return false;
+    parser_t parser;
+    parser_init(&parser, source, path);
+    const char *marker = strcasestr(path, "/LISA_OS/");
+    if (marker && (size_t)(marker - path) < sizeof(parser.lex.source_root)) {
+        memcpy(parser.lex.source_root, path, (size_t)(marker - path));
+        parser.lex.source_root[marker - path] = '\0';
+    }
+    ast_node_t *ast = parser_parse(&parser);
+    if (ast) {
+        snprintf(out->unit, sizeof(out->unit), "%s", ast->name);
+        collect_uses(ast, out, 0);
+    }
+    parser_free(&parser);
+    free(source);
+    return ast != NULL;
+}
+
+/* Apple ABI: compile-time symbols ($SETC) each compiled unit ended with.
+ * Apple's compiler hands a unit the symbols of the units it USES (this is
+ * how DRIVERDEFS' DEBUG and OS15 reach the whole kernel). */
+#define MAX_UNIT_SYMTABS 128
+static struct {
+    char unit[64];
+    lex_symbol_t symbols[LEX_MAX_SYMBOLS];
+    int num_symbols;
+} *unit_symtabs;
+static int num_unit_symtabs = 0;
+
+static void seed_symbols_from_used_units(lexer_t *lex, const unit_deps_t *deps) {
+    for (int u = 0; u < deps->num_uses; u++)
+        for (int t = 0; t < num_unit_symtabs; t++)
+            if (strcasecmp(unit_symtabs[t].unit, deps->uses[u]) == 0)
+                for (int k = 0; k < unit_symtabs[t].num_symbols; k++)
+                    lexer_define_symbol(lex, unit_symtabs[t].symbols[k].name,
+                                        unit_symtabs[t].symbols[k].value);
+}
+
+static bool record_unit_symbols(const char *unit, const lexer_t *lex) {
+    if (!unit_symtabs) unit_symtabs = calloc(MAX_UNIT_SYMTABS, sizeof(*unit_symtabs));
+    if (!unit_symtabs) return false;
+    int t = 0;
+    while (t < num_unit_symtabs && strcasecmp(unit_symtabs[t].unit, unit) != 0) t++;
+    if (t == num_unit_symtabs) {
+        if (num_unit_symtabs >= MAX_UNIT_SYMTABS) return false;
+        num_unit_symtabs++;
+        snprintf(unit_symtabs[t].unit, sizeof(unit_symtabs[t].unit), "%s", unit);
+    }
+    memcpy(unit_symtabs[t].symbols, lex->symbols, sizeof(lex->symbols));
+    unit_symtabs[t].num_symbols = lex->num_symbols;
+    return true;
+}
+
+/* Apple ABI: bytes of code per segment name across a target's modules. */
+#define MAX_SEG_TOTALS 64
+static struct { char seg[16]; uint32_t bytes; } seg_totals[MAX_SEG_TOTALS];
+static int num_seg_totals = 0;
+
+static void add_segment_bytes(const char *seg, uint32_t bytes) {
+    if (bytes == 0) return;
+    int i = 0;
+    while (i < num_seg_totals && strcasecmp(seg_totals[i].seg, seg) != 0) i++;
+    if (i == num_seg_totals) {
+        if (num_seg_totals >= MAX_SEG_TOTALS) {
+            fprintf(stderr, "ERROR: more than %d segment names\n", MAX_SEG_TOTALS);
+            return;
+        }
+        snprintf(seg_totals[i].seg, sizeof(seg_totals[i].seg), "%s", seg);
+        seg_totals[i].bytes = 0;
+        num_seg_totals++;
+    }
+    seg_totals[i].bytes += bytes;
+}
+
+/* Reorder Pascal files so every unit follows the units it USES (Apple's
+ * compiler requires this; an Apple-ABI compile takes all types and
+ * signatures from already-compiled interfaces). Stable: files keep their
+ * relative order unless a dependency forces a move. False on a cycle. */
+static bool order_units_by_uses(source_file_t *files, int num_files) {
+    unit_deps_t *deps = calloc((size_t)num_files, sizeof(unit_deps_t));
+    source_file_t *out = calloc((size_t)num_files, sizeof(source_file_t));
+    bool *done = calloc((size_t)num_files, sizeof(bool));
+    if (!deps || !out || !done) { free(deps); free(out); free(done); return false; }
+    bool ok = true;
+    for (int i = 0; i < num_files; i++)
+        if (!files[i].is_assembly && !read_unit_deps(files[i].path, &deps[i])) ok = false;
+    int n_out = 0;
+    while (ok && n_out < num_files) {
+        int pick = -1;
+        for (int i = 0; i < num_files && pick < 0; i++) {
+            if (done[i]) continue;
+            bool ready = true;
+            for (int u = 0; u < deps[i].num_uses && ready; u++)
+                for (int j = 0; j < num_files; j++)
+                    if (j != i && !done[j] && !files[j].is_assembly &&
+                        strcasecmp(deps[j].unit, deps[i].uses[u]) == 0) { ready = false; break; }
+            if (ready) pick = i;
+        }
+        if (pick < 0) {
+            fprintf(stderr, "ERROR: circular USES among:");
+            for (int i = 0; i < num_files; i++)
+                if (!done[i]) fprintf(stderr, " %s", deps[i].unit);
+            fprintf(stderr, "\n");
+            ok = false;
+            break;
+        }
+        done[pick] = true;
+        out[n_out++] = files[pick];
+    }
+    if (ok) memcpy(files, out, (size_t)num_files * sizeof(source_file_t));
+    free(deps); free(out); free(done);
+    return ok;
+}
+
 /* When `types_only_pass` is true, parse the file and export its TYPE/CONST
  * decls to the shared tables so subsequent files can resolve cross-unit
  * named types (e.g. `semaphore` from source-procprims.text.unix.txt
@@ -301,7 +436,30 @@ static bool compile_pascal_file_impl(const char *path, linker_t *lk, bool types_
         }
     }
 
+    bool apple_ok = true;
+    if (g_apple_abi) {
+        unit_deps_t *deps = calloc(1, sizeof(unit_deps_t));
+        if (!deps || !read_unit_deps(path, deps)) apple_ok = false;
+        else seed_symbols_from_used_units(&parser.lex, deps);
+        free(deps);
+        parser.lex.strict_symbols = true;
+    }
+
     ast_node_t *ast = parser_parse(&parser);
+
+    if (g_apple_abi) {
+        if (parser.lex.undefined_symbol[0]) {
+            fprintf(stderr, "%s: error: undefined compile-time symbol '%s'\n",
+                    path, parser.lex.undefined_symbol);
+            apple_ok = false;
+        }
+        if (parser.lex.include_failures > 0 || parser.num_errors > 0) {
+            fprintf(stderr, "%s: error: %d parse errors, %d missing include files\n",
+                    path, parser.num_errors, parser.lex.include_failures);
+            apple_ok = false;
+        }
+        if (ast && ast->name[0] && !record_unit_symbols(ast->name, &parser.lex)) apple_ok = false;
+    }
 
     (void)is_startup;
     if (parser.num_errors > 0) {
@@ -446,6 +604,8 @@ skip_type_export:;
      * that were already exported from the pre-pass by name check. */
     if (cg->proc_sigs) {
         for (int i = 0; i < cg->num_proc_sigs && num_shared_proc_sigs < MAX_SHARED_PROC_SIGS; i++) {
+            /* Apple ABI: nested procedures are private to their module. */
+            if (cg->proc_sigs[i].owner_scope) continue;
             cg_proc_sig_t *sig = &shared_proc_sigs[num_shared_proc_sigs++];
             *sig = cg->proc_sigs[i];
             for (int j = 0; j < sig->num_params; j++) {
@@ -472,6 +632,17 @@ skip_type_export:;
         }
     }
 
+    if (g_apple_abi && !types_only_pass) {
+        /* Whatever no procedure extent covers (the main program body) is
+         * the blank segment. */
+        uint32_t covered = 0;
+        for (int i = 0; i < cg->num_seg_extents; i++) {
+            add_segment_bytes(cg->seg_extents[i].seg, cg->seg_extents[i].end - cg->seg_extents[i].start);
+            covered += cg->seg_extents[i].end - cg->seg_extents[i].start;
+        }
+        add_segment_bytes("", cg->code_size - covered);
+    }
+
     bool ok = true;
     if (cg->code_size > 0 && !types_only_pass) {
         ok = linker_load_codegen(lk, path,
@@ -483,7 +654,7 @@ skip_type_export:;
         if (ok && lk->num_modules > 0 && ast && ast->type == AST_PROGRAM)
             lk->modules[lk->num_modules - 1]->is_program = true;
     }
-    if (g_apple_abi && cg->num_errors > 0) ok = false;
+    if (g_apple_abi && (cg->num_errors > 0 || !apple_ok)) ok = false;
 
     codegen_free(cg);
     free(cg);
@@ -519,6 +690,17 @@ static bool assemble_file(const char *path, linker_t *lk, const char *source_roo
     }
 
     bool ok = asm68k_assemble_file(as, path);
+    if (ok && g_apple_abi) {
+        /* Code before the first .SEG is the blank segment. */
+        uint32_t at = 0;
+        const char *seg = "";
+        for (int i = 0; i < as->num_seg_marks; i++) {
+            add_segment_bytes(seg, as->seg_marks[i].start - at);
+            at = as->seg_marks[i].start;
+            seg = as->seg_marks[i].seg;
+        }
+        add_segment_bytes(seg, as->output_size - at);
+    }
 
     if (ok && as->output_size > 0) {
         /* Convert assembler symbols to codegen format for the linker.
@@ -761,6 +943,14 @@ build_result_t toolchain_build(const char *source_dir,
     for (int ti = 0; all_targets[ti]; ti++) {
     const compile_target_t *target = all_targets[ti];
     bool is_primary = (ti == 0);
+    if (target->opt_in_env) {
+        const char *opt = getenv(target->opt_in_env);
+        if (!opt || strcmp(opt, "1") != 0) {
+            fprintf(stderr, "\n=== COMPILE TARGET %d: %s — skipped (set %s=1 to build it) ===\n",
+                    ti, target->name, target->opt_in_env);
+            continue;
+        }
+    }
     fprintf(stderr, "\n=== COMPILE TARGET %d: %s ===\n", ti, target->name);
 
     if (g_apple_abi && !target->apple_abi) {
@@ -777,6 +967,8 @@ build_result_t toolchain_build(const char *source_dir,
         num_shared_types = 0;
         num_shared_globals = 0;
         num_shared_proc_sigs = 0;
+        num_unit_symtabs = 0;
+        num_seg_totals = 0;
     }
 
     /* Per-target subdirectory under the .lisa bundle. Safe: even if
@@ -894,6 +1086,13 @@ build_result_t toolchain_build(const char *source_dir,
             }
         }
 
+    if (g_apple_abi && !order_units_by_uses(files, num_files)) {
+        snprintf(result.error_message, sizeof(result.error_message),
+                 "target %s: cannot order units by their USES clauses", target->name);
+        free(files);
+        return result;
+    }
+
     if (progress) progress("Found source files", 1, 100);
 
     /* Create linker */
@@ -953,7 +1152,9 @@ build_result_t toolchain_build(const char *source_dir,
         if (i == startup_idx) continue;
         compile_pascal_file_impl(files[i].path, lk, true);
     }
-    if (startup_idx >= 0) {
+    /* An assembly boot entry has no Pascal declarations to pre-scan; the
+     * legacy targets tolerate the parse errors, an Apple-ABI build must not. */
+    if (startup_idx >= 0 && !(g_apple_abi && files[startup_idx].is_assembly)) {
         compile_pascal_file_impl(files[startup_idx].path, lk, true);
     }
     /* P80b: after the pre-pass, all types are in shared_types but record
@@ -1259,6 +1460,17 @@ build_result_t toolchain_build(const char *source_dir,
     bool link_ok = linker_link(lk);
     if (link_ok) {
         result.files_linked = lk->num_modules;
+    }
+
+    if (g_apple_abi && num_seg_totals > 1) {
+        uint32_t total = 0;
+        fprintf(stderr, "=== CODE BY SEGMENT (%s; before dead-module removal) ===\n", target->name);
+        for (int i = 0; i < num_seg_totals; i++) {
+            fprintf(stderr, "  %-12s %7u bytes\n", seg_totals[i].seg[0] ? seg_totals[i].seg : "(blank)",
+                    seg_totals[i].bytes);
+            total += seg_totals[i].bytes;
+        }
+        fprintf(stderr, "  %-12s %7u bytes\n=== END CODE BY SEGMENT ===\n", "total", total);
     }
 
     if (g_apple_abi) {

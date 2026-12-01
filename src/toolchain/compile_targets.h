@@ -55,6 +55,11 @@ typedef struct {
                              * runs inside an Apple-built system. Targets
                              * with this flag must come after all legacy-
                              * ABI targets in the registry. */
+    const char *opt_in_env; /* If set, the target is built only when this
+                             * environment variable is "1". For a target
+                             * still being brought up: an Apple-ABI target
+                             * that fails aborts the whole build, which
+                             * must not take the working targets with it. */
     const char *const *exclude_modules; /* NULL-terminated list of module
                              * basenames to SKIP in LOOSE mode. Used to
                              * prevent driver-only modules (DRIVERASM,
