@@ -79,6 +79,7 @@ typedef struct {
     /* Video */
     uint32_t video_addr;    /* Base address of video RAM */
     bool     video_alt;     /* Using alternate video page */
+    bool     faithful_hw;   /* Mirror of lisa_t.faithful_hw; see lisa_set_faithful_hw */
     uint8_t  contrast;      /* Display contrast 0-255 */
 
     /* Vertical retrace */

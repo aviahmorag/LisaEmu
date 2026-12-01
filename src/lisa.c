@@ -1230,6 +1230,19 @@ static void io_write_cb(uint32_t offset, uint8_t val) {
     }
 
     /* Video page latch — main FB at $1F8000, alt FB at $1F0000. */
+    if (lisa->faithful_hw && offset >= 0xE800 && offset < 0xE900) {
+        /* The latch holds the screen's 32 KB page number. */
+        uint32_t addr = (uint32_t)val * 0x8000;
+        if (addr + 0x8000 > LISA_RAM_SIZE) {
+            fprintf(stderr, "VIDEO-LATCH: page $%02X is outside RAM; display unchanged\n", val);
+            return;
+        }
+        if (addr != lisa->mem.video_addr)
+            fprintf(stderr, "VIDEO-LATCH: screen at $%06X\n", addr);
+        lisa->mem.video_addr = addr;
+        lisa->mem.video_alt = (addr != 2 * 1024 * 1024 - 0x8000);
+        return;
+    }
     if (offset >= 0xE800 && offset < 0xE900) {
         lisa->mem.video_alt = (val & 1) != 0;
         lisa->mem.video_addr = lisa->mem.video_alt
@@ -1772,6 +1785,11 @@ void lisa_destroy(lisa_t *lisa) {
         lisa->floppy.data = NULL;
     }
     g_lisa = NULL;
+}
+
+void lisa_set_faithful_hw(lisa_t *lisa, bool on) {
+    lisa->faithful_hw = on;
+    lisa->mem.faithful_hw = on;
 }
 
 void lisa_reset(lisa_t *lisa) {

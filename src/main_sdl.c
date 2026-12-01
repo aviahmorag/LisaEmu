@@ -149,7 +149,7 @@ int main(int argc, char *argv[]) {
         /* No HLE addresses — the pre-built OS has unknown symbol locations.
          * We'll detect SYSTEM_ERROR by exception vector pattern later. */
         fprintf(stderr, "HLE: disabled for pre-built image (no symbol table)\n");
-        lisa.faithful_hw = true;
+        lisa_set_faithful_hw(&lisa, true);
     } else if (toolchain_validate_source(argv[1])) {
         /* Build from source */
         printf("Building from source: %s\n", argv[1]);

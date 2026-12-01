@@ -724,6 +724,10 @@ void lisa_mem_write8(lisa_mem_t *mem, uint32_t addr, uint8_t val) {
                     break;
 
                 case IO_VIDEO_LATCH:
+                    if (mem->faithful_hw) {
+                        if (mem->io_write) mem->io_write(offset, val);
+                        break;
+                    }
                     mem->video_alt = (val & 1) != 0;
                     /* Per OS globals ScrnPhys=$1F8000 / AltScrnPhys=$1F0000:
                      * main at top of 2MB - $8000, alt one page below (top - $10000). */

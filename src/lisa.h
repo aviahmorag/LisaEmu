@@ -164,6 +164,8 @@ bool lisa_mount_floppy(lisa_t *lisa, const char *path);
 int lisa_run_frame(lisa_t *lisa);
 
 /* Input events */
+/* Switch to accurate hardware behavior (for Apple-built images). */
+void lisa_set_faithful_hw(lisa_t *lisa, bool on);
 void lisa_key_down(lisa_t *lisa, int keycode);
 void lisa_key_up(lisa_t *lisa, int keycode);
 void lisa_mouse_move(lisa_t *lisa, int dx, int dy);
