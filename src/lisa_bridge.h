@@ -31,6 +31,11 @@ bool emu_has_rom(void);
 /* Mount a ProFile hard disk image. Returns true on success. */
 bool emu_mount_profile(const char *path);
 
+/* Prepare a cold boot of an Apple-built ProFile image: accurate-hardware
+ * mode, generated boot ROM, no symbol map or HLE addresses. Call after
+ * emu_init() and before emu_reset(). */
+bool emu_load_real_image(const char *path);
+
 /* Parse hle_addrs.txt produced by the build and wire HLE intercepts.
  * Must be called after emu_load_rom + emu_mount_profile and before
  * emu_reset, or the kernel's syscall/loader intercepts are dead. */

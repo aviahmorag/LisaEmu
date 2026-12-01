@@ -17,6 +17,8 @@ final class EmulatorViewModel {
     var buildComplete = false
     var builtImagePath: String?
     var builtRomPath: String?
+    /// Apple-built ProFile image selected with Open Disk Image; nil when a .lisa bundle is in use.
+    var realImagePath: String?
 
     // Logs
     var showLogs = false
@@ -80,7 +82,53 @@ final class EmulatorViewModel {
         }
     }
 
+    /// Open an Apple-built ProFile disk image (raw 532-byte blocks). It
+    /// boots in accurate-hardware mode with a generated boot ROM.
+    func openRealDiskImage(url: URL) {
+        let path = url.path
+        let size = (try? FileManager.default.attributesOfItem(atPath: path))?[.size] as? UInt64 ?? 0
+        guard size > 0, size % 532 == 0 else {
+            statusMessage = "Not a ProFile disk image"
+            log("⚠️ \(path) is not a ProFile image (size \(size) is not a multiple of 532 bytes)")
+            return
+        }
+        realImagePath = path
+        builtImagePath = nil
+        builtRomPath = nil
+        buildComplete = true
+        statusMessage = "Disk image loaded: \(url.lastPathComponent). Power On to boot."
+        log("Disk image selected: \(path)")
+    }
+
+    /// Cold-boot the selected Apple-built image.
+    private func startRealImage(path: String) {
+        emu_destroy()
+        emu_init()
+        guard emu_load_real_image(path) else {
+            statusMessage = "Couldn't load the disk image"
+            log("⛔ Power On aborted — failed to load \(path)")
+            return
+        }
+        romLoaded = true
+        emu_reset()
+        log("Booting disk image in accurate-hardware mode: \(path)")
+        isRunning = true
+        statusMessage = "Running"
+        _ = emu_run_frame()
+        updateDisplay()
+        emulatorTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+            guard let vm = self else { return }
+            Task { @MainActor in
+                vm.runFrame()
+            }
+        }
+    }
+
     func startEmulation() {
+        if let path = realImagePath {
+            startRealImage(path: path)
+            return
+        }
         guard buildComplete else {
             statusMessage = "Build from Source or Open System first"
             log("Power On failed: no image loaded")
@@ -301,7 +349,7 @@ final class EmulatorViewModel {
 
         // Use Thread with 8MB stack — the recursive descent parser needs
         // deep stack for INTRINSIC units with complex type declarations.
-        let thread = Thread {
+        let thread = Thread { [weak self] in
             let result = toolchain_build(sourcePath, outputDir, nil)
 
             DispatchQueue.main.async { [weak self] in
@@ -315,6 +363,7 @@ final class EmulatorViewModel {
                     let imagePath = "\(bundlePath)/profile.image"
                     let romPath = "\(outputDir)/rom/lisa_boot.rom"
                     self.builtImagePath = imagePath
+                    self.realImagePath = nil
                     self.builtRomPath = romPath
                     self.buildComplete = true
                     self.buildProgress = "Built: \(result.files_compiled) compiled, \(result.files_assembled) assembled"
@@ -357,6 +406,7 @@ final class EmulatorViewModel {
         }
 
         builtImagePath = imagePath
+        realImagePath = nil
         buildComplete = true
         statusMessage = "System loaded: \(url.lastPathComponent). Power On to boot."
         log("System bundle loaded: \(url.path)")

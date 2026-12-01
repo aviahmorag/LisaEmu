@@ -11,6 +11,7 @@ struct ContentView: View {
         case source       // picking Lisa_Source folder
         case output       // picking output folder (after source is chosen)
         case image        // picking a .lisa system bundle
+        case diskImage    // picking an Apple-built ProFile disk image
     }
 
     // ".lisa" system bundle type — exported by the app via Info.plist
@@ -113,6 +114,18 @@ struct ContentView: View {
 
             ToolbarItem(placement: .automatic) {
                 Button {
+                    pickerMode = .diskImage
+                    showingFilePicker = true
+                } label: {
+                    Label("Open Disk Image", systemImage: "externaldrive")
+                        .labelStyle(.titleAndIcon)
+                }
+                .help("Open a Lisa ProFile hard disk image")
+                .disabled(viewModel.isRunning)
+            }
+
+            ToolbarItem(placement: .automatic) {
+                Button {
                     if viewModel.isRunning {
                         viewModel.stopEmulation()
                     } else {
@@ -173,6 +186,7 @@ struct ContentView: View {
                 switch pickerMode {
                 case .source, .output: return [.folder]
                 case .image:           return [Self.lisaBundleType]
+                case .diskImage:       return [.data]
                 }
             }(),
             allowsMultipleSelection: false
@@ -209,6 +223,8 @@ struct ContentView: View {
                 case .image:
                     viewModel.log("Opening disk image: \(url.path)")
                     viewModel.openDiskImage(url: url)
+                case .diskImage:
+                    viewModel.openRealDiskImage(url: url)
                 }
             case .failure(let error):
                 let msg = "Error: \(error.localizedDescription)"

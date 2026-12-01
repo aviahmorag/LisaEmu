@@ -5,6 +5,12 @@
 #include "lisa_bridge.h"
 #include "lisa.h"
 #include "boot_progress.h"
+/* Xcode sees the sources through a flat directory of symlinks. */
+#if __has_include("toolchain/bootrom.h")
+#include "toolchain/bootrom.h"
+#else
+#include "bootrom.h"
+#endif
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -60,6 +66,23 @@ bool emu_load_rom(const char *path) {
 bool emu_mount_profile(const char *path) {
     if (!initialized) return false;
     return lisa_mount_profile(&lisa, path);
+}
+
+bool emu_load_real_image(const char *path) {
+    if (!initialized) return false;
+    /* A symbol map from an earlier from-source boot describes other code. */
+    boot_progress_shutdown();
+    uint8_t *rom = bootrom_generate();
+    if (!rom) {
+        fprintf(stderr, "emu_load_real_image: boot ROM generation failed\n");
+        return false;
+    }
+    lisa_mem_load_rom(&lisa.mem, rom, ROM_SIZE);
+    free(rom);
+    if (!lisa_mount_profile(&lisa, path)) return false;
+    lisa_set_faithful_hw(&lisa, true);
+    rom_loaded = true;
+    return true;
 }
 
 /* Parse hle_addrs.txt (one "LABEL 0xHEX" per line) and wire the values
