@@ -1444,6 +1444,166 @@ static void test_asm_apple_mode_fixes(void) {
     free(as);
 }
 
+/* ---- miscompiles found booting the kernel on Apple's disk -------------- */
+
+static const char *M3_PASCAL =
+    "unit t; interface\n"
+    "type int1 = -128..127;\n"
+    "     pint1 = ^int1;\n"
+    "     name8 = packed array[1..8] of char;\n"
+    "     str8 = string[8];\n"
+    "     str2 = string[2];\n"
+    "     ints = array[0..9] of integer;\n"
+    "     pints = ^ints;\n"
+    "     big = record a, b, c: integer end;\n"
+    "     cell = packed record sz: -16..15; f1, f2, f3: boolean end;\n"
+    "     outarr = array[0..15] of integer;\n"
+    "procedure Run(var o: outarr; mid: pints; mark: pint1);\n"
+    "implementation\n"
+    /* FSDIR.Gobble's loop: a one-character literal compared with a char. */
+    "function Scan(var path: str8): integer;\n"
+    "var c: char; i: integer; more: boolean;\n"
+    "begin\n"
+    "  i := 1; c := path[i]; more := true;\n"
+    "  while (c <> '-') and (c <> '+') and more do\n"
+    "  begin i := i + 1; more := i <= length(path); if more then c := path[i] end;\n"
+    "  Scan := i\n"
+    "end;\n"
+    "function Upper(s: str8): integer;\n"
+    "begin s[1] := 'Z'; s[0] := chr(1); Upper := ord(s[1]) end;\n"
+    "function Sum(r: big): integer;\n"
+    "begin r.a := r.a + 100; Sum := r.a + r.b + r.c end;\n"
+    "function Minus5: int1;\n"
+    "begin Minus5 := -5 end;\n"
+    "function CountUp(n: integer): integer;\n"
+    "var i, s: integer;\n"
+    "begin s := 0; for i := n to 32767 do s := s + 1; CountUp := s end;\n"
+    "procedure Run;\n"
+    "var s: str8; two: str2; guard: integer; a, b: name8; r: big; c: cell; i: integer;\n"
+    "begin\n"
+    "  s := 'ab-cd'; o[0] := Scan(s);\n"
+    "  i := 2; o[1] := mid^[-i];\n"
+    "  guard := 7; two := 'XX'; o[2] := length(two) * 256 + ord(two[2]) - guard;\n"
+    "  a := 'ABCDEFGH'; b := a;\n"
+    "  if a = b then o[3] := 1 else o[3] := 0;\n"
+    "  b[8] := 'X';\n"
+    "  if a = b then o[4] := 1 else o[4] := 0;\n"
+    "  if a <> b then o[5] := 1 else o[5] := 0;\n"
+    "  if mark^ = -123 then o[6] := 1 else o[6] := 0;\n"
+    "  c.f1 := true; c.sz := -3; c.f3 := true; o[7] := c.sz;\n"
+    "  s := 'hello'; o[8] := Upper(s); o[9] := ord(s[1]) * 256 + length(s);\n"
+    "  r.a := 1; r.b := 2; r.c := 3; o[10] := Sum(r); o[11] := r.a;\n"
+    "  o[12] := Minus5;\n"
+    "  o[13] := CountUp(32760);\n"
+    "  if a = 'ABCDEFGH' then o[14] := 1 else o[14] := 0\n"
+    "end;\n"
+    "end.\n";
+
+static const char *M3_HARNESS =
+    "        .PROC   HARNESS\n"
+    "        .REF    RUN\n"
+    "        MOVE.W  #4242,$7810\n"       /* mid^[-2], two words below $7814 */
+    "        MOVE.B  #$85,$7830\n"        /* -123 as a byte */
+    "        PEA     $7000\n"
+    "        PEA     $7814\n"
+    "        PEA     $7830\n"
+    "        JSR     RUN\n"
+    "        MOVE.L  SP,$7020\n"
+    "DONE    BRA.S   DONE\n"
+    "        .END\n";
+
+static void check_m3(uint32_t base) {
+    (void)base;
+    CHECK(r16(OUT) == 3, "scan for '-' in 'ab-cd' stopped at %d, want 3 (a 1-char literal is a char)", (int16_t)r16(OUT));
+    CHECK(r16(OUT + 2) == 4242, "a^[-2] = %d, want 4242 (the index is signed)", (int16_t)r16(OUT + 2));
+    CHECK(r16(OUT + 4) == 2 * 256 + 'X' - 7, "string[2] := 'XX' gave %d (a 4-byte string is still copied)", (int16_t)r16(OUT + 4));
+    CHECK(r16(OUT + 6) == 1, "equal PACKED ARRAY OF CHAR compared unequal");
+    CHECK(r16(OUT + 8) == 0, "PACKED ARRAYs differing in the last char compared equal");
+    CHECK(r16(OUT + 10) == 1, "<> of differing PACKED ARRAYs is false");
+    CHECK(r16(OUT + 12) == 1, "p^ = -123 through ^int1 is false (the byte is signed)");
+    CHECK((int16_t)r16(OUT + 14) == -3, "5-bit field -16..15 read back %d, want -3", (int16_t)r16(OUT + 14));
+    CHECK(r16(OUT + 16) == 'Z', "callee's own copy of a string parameter reads %d", r16(OUT + 16));
+    CHECK(r16(OUT + 18) == 'h' * 256 + 5, "callee changed the caller's string passed by value (%04X)", r16(OUT + 18));
+    CHECK(r16(OUT + 20) == 106, "record by value: callee computed %d, want 106", (int16_t)r16(OUT + 20));
+    CHECK(r16(OUT + 22) == 1, "callee changed the caller's record passed by value (%d)", (int16_t)r16(OUT + 22));
+    CHECK((int16_t)r16(OUT + 24) == -5, "int1 function result %d, want -5", (int16_t)r16(OUT + 24));
+    CHECK(r16(OUT + 26) == 8, "FOR 32760 TO 32767 ran %d times, want 8", (int16_t)r16(OUT + 26));
+    CHECK(r16(OUT + 28) == 1, "PACKED ARRAY OF CHAR = literal of its length is false");
+    CHECK(r32(OUT + 32) == STACK, "stack not balanced (SP=$%X)", r32(OUT + 32));
+}
+
+static void test_boot_miscompiles(void) {
+    printf("test_boot_miscompiles\n");
+    linker_t *lk = build(M3_HARNESS, M3_PASCAL);
+    if (lk) run_both(lk, check_m3);
+
+    /* Apple's prologue for a by-value string[32]: MOVEA.L 8(A6),A0; LEA
+     * -34(A6),A1; MOVEQ #8,D0; MOVE.L (A0)+,(A1)+; SUBQ.W #1,D0; BGT; MOVE.W. */
+    parser_t p;
+    codegen_t *cg = compile_only(
+        "unit t; interface implementation\n"
+        "type e_name = string[32];\n"
+        "procedure P(n: e_name); begin end;\n"
+        "end.\n", &p);
+    static const uint8_t copy[] = { 0x20, 0x6E, 0x00, 0x08, 0x43, 0xEE, 0xFF, 0xDE, 0x70, 0x08,
+                                    0x22, 0xD8, 0x53, 0x40, 0x6E, 0xFA, 0x32, 0xD8 };
+    CHECK(cg->num_errors == 0, "%d codegen errors", cg->num_errors);
+    CHECK(code_has(cg, copy, sizeof(copy)), "a by-value string[32] is not copied into the frame the way Apple does");
+    codegen_free(cg);
+    free(cg);
+    parser_free(&p);
+
+    expect_compile_error("ordering comparison of strings",
+        "unit t; interface implementation\n"
+        "function F(var a, b: string[8]): boolean; begin F := a < b end;\n"
+        "end.\n");
+    expect_compile_error("comparison of arrays of different sizes",
+        "unit t; interface implementation\n"
+        "type n4 = packed array[1..4] of char; n8 = packed array[1..8] of char;\n"
+        "function F(var a: n4; var b: n8): boolean; begin F := a = b end;\n"
+        "end.\n");
+    expect_compile_error("one name for two enum constants with different values",
+        "unit t; interface implementation\n"
+        "type c1 = (red, green); c2 = (green, blue);\n"
+        "end.\n");
+}
+
+static void test_asm_boot_fixes(void) {
+    printf("test_asm_boot_fixes\n");
+    asm68k_t *as = assemble(
+        "A7_FIELD .EQU   66\n"
+        "        .PROC   A\n"
+        "        CMP.L   #1,24(A6)\n"        /* 0: 0CAE 0000 0001 0018 */
+        "        MOVE.L  A2,A7_FIELD(SP)\n"  /* 8: 2F4A 0042 */
+        "        MOVEM.L (SP)+,A0\n"         /* 12: 4CDF 0100 */
+        "        ADD.W   #4,(A0)\n"          /* 16: 0650 0004 */
+        "        RTS\n"
+        "        .END\n", true);
+    CHECK(word_at(as, 0) == 0x0CAE && word_at(as, 4) == 0x0001 && word_at(as, 6) == 0x0018,
+          "CMP.L #1,24(A6) = %04X .. %04X %04X, want CMPI.L (UNPACKCODE's version check)",
+          word_at(as, 0), word_at(as, 4), word_at(as, 6));
+    CHECK(word_at(as, 8) == 0x2F4A && word_at(as, 10) == 0x0042,
+          "MOVE.L A2,A7_FIELD(SP) = %04X %04X, want 2F4A 0042 (a name starting with A7 is not A7)",
+          word_at(as, 8), word_at(as, 10));
+    CHECK(word_at(as, 12) == 0x4CDF && word_at(as, 14) == 0x0100,
+          "MOVEM.L (SP)+,A0 = %04X %04X, want 4CDF 0100", word_at(as, 12), word_at(as, 14));
+    CHECK(word_at(as, 16) == 0x0650 && word_at(as, 18) == 0x0004,
+          "ADD.W #4,(A0) = %04X %04X, want ADDI.W", word_at(as, 16), word_at(as, 18));
+    asm68k_free(as);
+    free(as);
+
+    as = calloc(1, sizeof(asm68k_t));
+    asm68k_init(as);
+    as->pc_relative_refs = true;
+    bool ok = asm68k_assemble_string(as,
+        "        .PROC   A\n"
+        "        CMP.W   (A0),(A1)\n"
+        "        .END\n", "asm");
+    CHECK(!ok, "CMP between two memory operands must be an assembly error");
+    asm68k_free(as);
+    free(as);
+}
+
 int main(void) {
     test_calling_convention();
     test_records_and_expressions();
@@ -1462,6 +1622,8 @@ int main(void) {
     test_main_program_preamble();
     test_segmented_link();
     test_asm_apple_mode_fixes();
+    test_boot_miscompiles();
+    test_asm_boot_fixes();
     if (failures) {
         printf("%d failure(s)\n", failures);
         return 1;

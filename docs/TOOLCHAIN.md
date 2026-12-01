@@ -261,12 +261,14 @@ LISA_KEYS="300:6A,320:48,800:6A,820:48" LISA_DUMP_RAM=.claude-tmp/kw.ram \
 ```
 
 The target is still opt-in. It links (24 segments, same names and order as
-Apple's, 472 jump-table entries, 322 KB of code against Apple's 181 KB) and
-Apple's LOS 3.0 loader loads it. It then runs INITSYS through memory
-manager, process, exception and event-channel init, loads Apple's ProFile
-driver, brings the disk up, mounts the file system and reads from it, and
-stops with **SYSTEM ERROR 10100** in `Setup_IUInfo` (opening the intrinsic
-library: POPEN -> GOPEN -> DecompPath -> Gobble fails), in LisaBug.
+Apple's, 472 jump-table entries, 319 KB of code against Apple's 181 KB),
+Apple's LOS 3.0 loader loads it, and it **boots the reference disk copy to
+the Office System desktop**: with the scripted keys and mouse the main
+screen at 6000 frames is byte-identical to the one Apple's kernel gives
+(also at 9000 frames, and with our ProFile driver on the same disk). That
+run covers startup, driver load, mount, the intrinsic library directory,
+process creation, code-segment swap-in with unpacking, the shell and the
+Desktop Manager; it does not prove paths the boot never takes.
 
 Debugging aids (developer-only, observers; `src/main_sdl.c`):
 
@@ -280,15 +282,55 @@ Debugging aids (developer-only, observers; `src/main_sdl.c`):
 - `LISAEMU_DUMP_SEGMENTS=1` (build) writes each segment's code next to
   `segments.map` for disassembly.
 
-Code size: constant operands, operands read straight from memory and the
-PASMATH calls took 8% off, which is what made the `init` segment fit
-(31.9 KB). The code generator still keeps every value in D0 and uses word
-branches everywhere; it is 1.8 times Apple's size.
+- `LISA_KARGS` records, for each named routine, the 16 bytes above the
+  return address and what each of those four longs points at (hex and text).
+- `.claude-tmp/tools/kdis.py NAME` disassembles one routine of our kernel
+  with call targets named; `.claude-tmp/tools/asmdiff.py` finds every
+  routine of ours whose opening instructions also occur in Apple's
+  `system.os` and reports the first instruction that differs (equivalent
+  encodings ignored). Assembly routines should match to their end, so this
+  catches assembler bugs without booting: it found the `a7_field(sp)` and
+  `MOVEM.L (SP)+,A0` errors below.
 
-Known defects (not fixed): an aggregate value parameter larger than 4 bytes
-is not copied by the callee (a callee that assigns to it changes the
-caller's variable). Carried over from the previous milestone and not
-re-examined: FOR loops whose limit is the type's maximum wrap; enum
-constants of different types with one name clash. The legacy targets still
-assemble `ANDI/ORI #n,SR` as an operation on D0 and resolve duplicate
-labels by proximity rather than by `.PROC`.
+Miscompiles found by booting (each has a test in `test_apple_abi.c`):
+
+- A one-character literal is a CHAR (`c <> '-'` compared string addresses;
+  Gobble never saw a delimiter: SYSTEM ERROR 10100). It is a string only
+  where a string is wanted (string assignment, comparison with a string,
+  string argument).
+- Array indexes are signed (`ptrInvar^[-index]` in FSDIR was scaled with
+  MULU). Element sizes that are powers of two are shifted.
+- A string of 4 bytes or less (`string[2]`) is copied, not moved as a scalar.
+- `=`/`<>` between PACKED ARRAYs OF CHAR or records compares the bytes; a
+  literal assigned to or compared with such an array has no length byte.
+  Ordering comparisons of strings and aggregates are compile errors.
+- Signed bytes read through a pointer, an array element or a function
+  result are sign-extended (`checkByte^ <> -123`), and so is a bit field
+  of a signed subrange (`cellSize : -16..15`).
+- **By-value aggregates.** A string, or a record/array over 4 bytes, passed
+  by value arrives as a pointer and the callee copies it into its frame in
+  the prologue (Apple: `MOVEA.L 8(A6),A0; LEA -34(A6),A1; MOVEQ #8,D0;
+  MOVE.L (A0)+,(A1)+; SUBQ.W #1,D0; BGT; MOVE.W (A0),(A1)`).
+- A FOR loop over a local leaves on overflow (BVC) instead of wrapping at
+  the type's limit.
+- An enum constant hides a different meaning of its name imported from a
+  USED unit; a clash inside one unit is an error.
+- Assembler (Apple-ABI targets only): `CMP/ADD/SUB/AND/OR #imm,<memory>`
+  is the immediate form (UNPACKCODE's `CMP.L #1,24(A6)` was an EOR that
+  destroyed its argument, so every packed code segment failed to load);
+  only a whole operand made of register names is a register (`a7_field(sp)`
+  was read as A7); `MOVEM` accepts a single register.
+
+Code size: constant operands, operands read straight from memory, the
+PASMATH calls and shifted array indexes keep the `init` segment at 30.6 KB
+of its 32,759-byte limit. The code generator still keeps every value in D0
+and uses word branches everywhere; it is 1.76 times Apple's size.
+
+Known defects (not fixed): a FOR loop whose variable is a global, a byte
+or a variable of an enclosing procedure takes the general path, which is
+correct at the type's limit but larger. Two enum constants of one name and
+the same ordinal in one unit are accepted. A by-value aggregate is copied
+even when the callee never writes it (Apple does the same). The legacy
+targets still assemble `ANDI/ORI #n,SR` as an operation on D0, resolve
+duplicate labels by proximity rather than by `.PROC`, turn `CMP #imm,<mem>`
+into the register form and read `a7_field(sp)` as A7.

@@ -138,6 +138,9 @@ typedef struct {
      * IMPLEMENTATION part, invisible to other units. */
     int var_unit;
     bool var_private;
+    /* Apple ABI: a by-value aggregate parameter lives in a frame copy at
+     * `offset`; the caller's pointer is in the argument slot at this offset. */
+    int value_copy_from;
 } cg_symbol_t;
 
 /* Local scope for variables */
@@ -368,6 +371,7 @@ typedef struct {
      * know the operand is semantically a CHAR, not a STRING — case
      * labels, char-var assignments, char comparisons. */
     bool char_literal_context;
+    bool apple_literal_as_string;   /* Apple ABI: a 1-char literal here is a string, not a CHAR */
 } codegen_t;
 
 /* Public API */

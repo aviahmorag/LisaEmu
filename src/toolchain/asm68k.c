@@ -545,6 +545,26 @@ static int parse_addr_reg(const char *s) {
     return -1;
 }
 
+/* Exactly a register name: D0-D7, A0-A7 or SP. */
+static bool is_register_name(const char *s, size_t len) {
+    if (len != 2) return false;
+    char c = (char)toupper((unsigned char)s[0]), d = (char)toupper((unsigned char)s[1]);
+    return ((c == 'D' || c == 'A') && d >= '0' && d <= '7') || (c == 'S' && d == 'P');
+}
+
+/* A MOVEM list: register names joined by '/' and '-', at least two of them. */
+static bool is_register_list(const char *s) {
+    int names = 0;
+    while (*s) {
+        size_t len = strcspn(s, "/-");
+        if (!is_register_name(s, len)) return false;
+        names++;
+        s += len;
+        if (*s) s++;
+    }
+    return names >= 2;
+}
+
 /* Parse a register list like D0-D3/A0-A2 for MOVEM */
 static uint16_t parse_reglist(const char *s) {
     uint16_t mask = 0;
@@ -627,18 +647,23 @@ static bool parse_operand(asm68k_t *as, const char *str, operand_t *op) {
     /* Register list (for MOVEM) — must check BEFORE single register,
      * otherwise "D0-D7/A0-A6" matches as data register D0 (since '-'
      * terminates the register name check in parse_data_reg). */
-    if (strchr(buf, '/') || (strchr(buf, '-') && (buf[0] == 'D' || buf[0] == 'd' || buf[0] == 'A' || buf[0] == 'a'))) {
+    /* Apple-ABI code: only a whole operand made of register names is a
+     * register or a list. `a7_field(sp)` (EXCEPASM) is a displacement, not
+     * A7. The legacy targets keep the prefix test their output was built on. */
+    bool strict = as->pc_relative_refs;
+    if (strict ? is_register_list(buf)
+               : (strchr(buf, '/') || (strchr(buf, '-') && (buf[0] == 'D' || buf[0] == 'd' || buf[0] == 'A' || buf[0] == 'a')))) {
         op->type = OP_REG_LIST;
         op->regmask = parse_reglist(buf);
         return true;
     }
 
     /* Data register: Dn */
-    int r = parse_data_reg(buf);
+    int r = (!strict || is_register_name(buf, strlen(buf))) ? parse_data_reg(buf) : -1;
     if (r >= 0) { op->type = OP_DATA_REG; op->reg = r; return true; }
 
     /* Address register: An or SP */
-    r = parse_addr_reg(buf);
+    r = (!strict || is_register_name(buf, strlen(buf))) ? parse_addr_reg(buf) : -1;
     if (r >= 0) { op->type = OP_ADDR_REG; op->reg = r; return true; }
 
     /* Pre-decrement: -(An) */
@@ -1296,6 +1321,12 @@ static bool assemble_instruction(asm68k_t *as, const char *mnemonic, const char 
     /* ---- MOVEM ---- */
     if (strcmp(base, "MOVEM") == 0) {
         int sz = (size == 4) ? 1 : 0;
+        /* A list of one register (LIBHW's `MOVEM.L (SP)+,A0`). Apple-ABI only. */
+        for (operand_t *op = &op1; as->pc_relative_refs && op; op = (op == &op1) ? &op2 : NULL) {
+            if (op->type != OP_DATA_REG && op->type != OP_ADDR_REG) continue;
+            op->regmask = (uint16_t)(1u << (op->reg + (op->type == OP_ADDR_REG ? 8 : 0)));
+            op->type = OP_REG_LIST;
+        }
         if (op1.type == OP_REG_LIST) {
             /* Register to memory */
             encode_ea(&op2, &dst_mode, &dst_reg);
@@ -1399,6 +1430,25 @@ static bool assemble_instruction(asm68k_t *as, const char *mnemonic, const char 
         for (int i = 0; alu_ops[i].name; i++) {
             if (strcmp(base, alu_ops[i].name) != 0) continue;
 
+            /* `CMP.L #1,24(A6)` (UNPACK.TEXT) is CMPI: there is no register
+             * operand. Apple-ABI only; the legacy targets keep their output. */
+            if (as->pc_relative_refs && op2.type != OP_DATA_REG && op2.type != OP_ADDR_REG) {
+                if (op1.type == OP_IMMEDIATE) {
+                    static const int imm_form[] = { 0x0600, 0x0400, 0x0C00, 0x0200, 0x0000 };
+                    encode_ea(&op2, &dst_mode, &dst_reg);
+                    emit16(as, imm_form[i] | (size_enc(size) << 6) | (dst_mode << 3) | dst_reg);
+                    if (size == 1) emit16(as, op1.imm & 0xFF);
+                    else if (size == 2) emit16(as, op1.imm & 0xFFFF);
+                    else emit32(as, op1.imm);
+                    emit_ea_extension(as, &op2, size);
+                    return true;
+                }
+                if (op1.type != OP_DATA_REG || i == 2) {
+                    asm_error(as, "%s needs a data register or an immediate source for a memory destination", base);
+                    return true;
+                }
+            }
+
             /* Determine direction */
             int dn_reg;
             bool to_ea;
@@ -1431,6 +1481,10 @@ static bool assemble_instruction(asm68k_t *as, const char *mnemonic, const char 
         }
 
         if (strcmp(base, "EOR") == 0) {
+            if (as->pc_relative_refs && op1.type != OP_DATA_REG) {
+                asm_error(as, "EOR needs a data register source");
+                return true;
+            }
             encode_ea(&op2, &dst_mode, &dst_reg);
             emit16(as, 0xB100 | (op1.reg << 9) | (size_enc(size) << 6) | (dst_mode << 3) | dst_reg);
             emit_ea_extension(as, &op2, size);

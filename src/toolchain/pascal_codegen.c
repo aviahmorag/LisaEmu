@@ -1246,6 +1246,15 @@ static type_desc_t *resolve_type(codegen_t *cg, ast_node_t *node) {
                 if (node->children[i]->type == AST_IDENT_EXPR && node->children[i]->name[0]) {
                     cg_symbol_t *cs = find_global(cg, node->children[i]->name);
                     if (!cs) cs = find_imported(cg, node->children[i]->name);
+                    if (cs && cg->apple_abi && (!cs->is_const || cs->offset != i)) {
+                        /* The enum constant hides a different meaning of the name
+                         * from a USED unit (FSINIT's `flushbuffers` against an
+                         * 8-character twin elsewhere); in one unit it is an error. */
+                        if (find_global(cg, node->children[i]->name))
+                            cg_error(cg, node->line, "enum constant '%s' is already declared in this unit",
+                                     node->children[i]->name);
+                        cs = NULL;
+                    }
                     if (!cs) {
                         cs = add_global_sym(cg, node->children[i]->name, t);
                         if (cs) {
@@ -1494,6 +1503,45 @@ static void patch_pc16(codegen_t *cg, uint32_t patch, uint32_t target, int line)
  * Calls gen_expression then retroactively patches any 16-bit MOVE to D0
  * into a 32-bit MOVE to D0, so that the subsequent MOVEA.L D0,A0 gets
  * the full 32-bit value instead of a sign-extended 16-bit value. */
+static type_desc_t *apple_expr_type(codegen_t *cg, ast_node_t *node);
+
+/* A one-character literal is a CHAR. Apple ABI: always, unless the place it
+ * is used asks for a string (apple_literal_as_string); legacy: only where
+ * the caller flagged a char context. */
+static bool apple_literal_is_char(codegen_t *cg, ast_node_t *node) {
+    if (node->type != AST_STRING_LITERAL || strlen(node->str_val) != 1) return false;
+    return cg->apple_abi ? !cg->apple_literal_as_string : cg->char_literal_context;
+}
+
+/* Address of a literal used as a string, into D0. */
+static void gen_string_literal_addr(codegen_t *cg, ast_node_t *lit) {
+    bool saved = cg->apple_literal_as_string;
+    cg->apple_literal_as_string = true;
+    gen_expression(cg, lit);
+    cg->apple_literal_as_string = saved;
+}
+
+/* Apple ABI: does this operand have a string type? */
+static bool apple_is_string_operand(codegen_t *cg, ast_node_t *n) {
+    if (n->type == AST_STRING_LITERAL) return strlen(n->str_val) != 1;
+    if (n->type == AST_IDENT_EXPR) {
+        cg_symbol_t *sym = find_symbol_any(cg, n->name);
+        if (sym && sym->is_const) return sym->is_str_const;
+    }
+    type_desc_t *t = apple_expr_type(cg, n);
+    return t && t->kind == TK_STRING;
+}
+
+/* Apple ABI: a string, array or record operand (never a scalar). */
+static bool apple_is_aggregate_operand(codegen_t *cg, ast_node_t *n) {
+    if (apple_is_string_operand(cg, n)) return true;
+    if (n->type != AST_IDENT_EXPR && n->type != AST_FIELD_ACCESS && n->type != AST_ARRAY_ACCESS &&
+        n->type != AST_DEREF)
+        return false;
+    type_desc_t *t = apple_expr_type(cg, n);
+    return t && (t->kind == TK_ARRAY || t->kind == TK_RECORD) && !t->bit_packed;
+}
+
 static void gen_ptr_expression(codegen_t *cg, ast_node_t *node) {
     if (cg->apple_abi) {
         gen_expression(cg, node);
@@ -1997,6 +2045,7 @@ static int expr_size(codegen_t *cg, ast_node_t *node) {
         case AST_INT_LITERAL:
             return (node->int_val < -32768 || node->int_val > 32767) ? 4 : 2;
         case AST_STRING_LITERAL:
+            if (cg->apple_abi && apple_literal_is_char(cg, node)) return 2;
             return 4; /* pointer to string */
         case AST_ADDR_OF:
             return 4; /* pointer */
@@ -2600,6 +2649,8 @@ static void apple_pop_result(codegen_t *cg, cg_proc_sig_t *sig) {
     } else {
         emit16(cg, 0x7000);              /* MOVEQ #0,D0 */
         emit16(cg, 0x101F);              /* MOVE.B (SP)+,D0 — pops the word slot */
+        if (sig->result_type_name[0] && type_is_signed_byte(find_type(cg, sig->result_type_name)))
+            emit_sign_ext_byte(cg);
     }
 }
 
@@ -2673,6 +2724,17 @@ static void emit_read_a0_to_d0_bit(codegen_t *cg, int bit_offset, int bit_width)
  * byte has its [bit_offset .. bit_offset + bit_width - 1] bits replaced
  * with the low `bit_width` bits of the saved value. The remaining bits
  * of the byte are preserved. Clobbers D0, D1. */
+/* Apple ABI: a bit field of a signed subrange (the scavenger's 5-bit
+ * `cellSize : -16..15`) reads back sign-extended. */
+static void apple_sign_ext_bits(codegen_t *cg, type_desc_t *t, int bit_width) {
+    if (!cg->apple_abi || !t || t->kind != TK_SUBRANGE || t->range_low >= 0 || bit_width >= 8) return;
+    uint16_t count = (uint16_t)((8 - bit_width) << 9);
+    emit16(cg, 0xE108 | count);        /* LSL.B #(8-width),D0 */
+    emit16(cg, 0xE000 | count);        /* ASR.B #(8-width),D0 */
+    emit16(cg, 0x4880);                /* EXT.W D0 */
+    emit16(cg, 0x48C0);                /* EXT.L D0 */
+}
+
 static void emit_write_d0_to_a0_bit(codegen_t *cg, int bit_offset, int bit_width) {
     int mask = (1 << bit_width) - 1;
     int shifted_mask = mask << bit_offset;
@@ -2727,7 +2789,7 @@ static void gen_lvalue_addr(codegen_t *cg, ast_node_t *node) {
             lit.type = AST_STRING_LITERAL;
             lit.line = node->line;
             snprintf(lit.str_val, sizeof(lit.str_val), "%s", sym->str_const);
-            gen_expression(cg, &lit);
+            gen_string_literal_addr(cg, &lit);
             emit16(cg, 0x2040);  /* MOVEA.L D0,A0 */
             return;
         }
@@ -2815,14 +2877,34 @@ static void gen_lvalue_addr(codegen_t *cg, ast_node_t *node) {
             emit16(cg, 0x2F08);  /* MOVE.L A0,-(SP) */
             gen_expression(cg, node->children[i]);
             emit16(cg, 0x205F);  /* MOVEA.L (SP)+,A0 */
+            /* The index is signed (FSDIR indexes `ptrInvar^[-index]`). */
+            bool idx_long = expr_size(cg, node->children[i]) == 4;
             if (array_low != 0) {
-                emit16(cg, 0x0440);  /* SUBI.W #low,D0 */
-                emit16(cg, (uint16_t)(int16_t)array_low);
+                if (idx_long) {
+                    emit16(cg, 0x0480);  /* SUBI.L #low,D0 */
+                    emit32(cg, (uint32_t)(int32_t)array_low);
+                } else {
+                    emit16(cg, 0x0440);  /* SUBI.W #low,D0 */
+                    emit16(cg, (uint16_t)(int16_t)array_low);
+                }
             }
-            emit16(cg, 0x3200);  /* MOVE.W D0,D1 */
-            emit16(cg, 0xC2FC);  /* MULU #elem,D1 */
-            emit16(cg, (uint16_t)elem_size);
-            emit16(cg, 0xD1C1);  /* ADDA.L D1,A0 */
+            int shift = 0;
+            while (shift < 9 && (1 << shift) != elem_size) shift++;
+            if (elem_size == 1) {
+                emit16(cg, idx_long ? 0xD1C0 : 0xD0C0);  /* ADDA.L/ADDA.W D0,A0 */
+            } else if (shift <= 8) {
+                if (!idx_long) emit16(cg, 0x48C0);       /* EXT.L D0 */
+                if (shift == 1) emit16(cg, 0xD080);      /* ADD.L D0,D0 */
+                else emit16(cg, (uint16_t)(0xE180 | ((shift & 7) << 9)));  /* ASL.L #shift,D0 */
+                emit16(cg, 0xD1C0);  /* ADDA.L D0,A0 */
+            } else if (!idx_long) {
+                emit16(cg, 0xC1FC);  /* MULS #elem,D0 */
+                emit16(cg, (uint16_t)elem_size);
+                emit16(cg, 0xD1C0);  /* ADDA.L D0,A0 */
+            } else {
+                cg_error(cg, node->line, "a longint index needs an element size that is a power of two (it is %d)", elem_size);
+                return;
+            }
         }
     } else if (node->type == AST_ARRAY_ACCESS) {
         /* array[index]: compute base + (index - low) * element_size */
@@ -3116,10 +3198,7 @@ static void gen_lvalue_addr(codegen_t *cg, ast_node_t *node) {
         gen_pointer_into_a0(cg, node->children[0]);
     } else if (cg->apple_abi && node->type == AST_STRING_LITERAL) {
         /* A literal passed where a string's address is wanted. */
-        bool ctx = cg->char_literal_context;
-        cg->char_literal_context = false;
-        gen_expression(cg, node);
-        cg->char_literal_context = ctx;
+        gen_string_literal_addr(cg, node);
         emit16(cg, 0x2040);  /* MOVEA.L D0,A0 */
     } else if (cg->apple_abi) {
         cg_error(cg, node->line, "this %s expression has no address", ast_type_name(node->type));
@@ -3239,6 +3318,47 @@ static bool apple_push_small_aggregate(codegen_t *cg, cg_proc_sig_t *sig, int i,
     return true;
 }
 
+static void apple_emit_scc(codegen_t *cg, uint16_t scc);
+
+/* Apple ABI: `=`/`<>` between arrays or records (a PACKED ARRAY OF CHAR has
+ * no length byte: OBJIO's ObjName), or such an array against a literal of
+ * its length. Compares the type's bytes. False if `node` is not that. */
+static bool apple_gen_block_compare(codegen_t *cg, ast_node_t *node) {
+    ast_node_t *l = node->children[0], *r = node->children[1];
+    type_desc_t *lt = l->type == AST_STRING_LITERAL ? NULL : apple_expr_type(cg, l);
+    type_desc_t *rt = r->type == AST_STRING_LITERAL ? NULL : apple_expr_type(cg, r);
+    bool lb = lt && (lt->kind == TK_ARRAY || lt->kind == TK_RECORD) && !lt->bit_packed;
+    bool rb = rt && (rt->kind == TK_ARRAY || rt->kind == TK_RECORD) && !rt->bit_packed;
+    if (!lb && !rb) return false;
+    int n = lb ? lt->size : rt->size;
+    ast_node_t *sides[2] = { l, r };
+    bool block[2] = { lb, rb };
+    type_desc_t *types[2] = { lt, rt };
+    for (int i = 0; i < 2; i++) {
+        if (block[i]) {
+            if (types[i]->size != n) {
+                cg_error(cg, node->line, "comparison of aggregates of different sizes (%d and %d bytes)", n, types[i]->size);
+                return true;
+            }
+            gen_lvalue_addr(cg, sides[i]);
+        } else if (sides[i]->type == AST_STRING_LITERAL && (int)strlen(sides[i]->str_val) == n) {
+            gen_string_literal_addr(cg, sides[i]);
+            emit16(cg, 0x2040);                 /* MOVEA.L D0,A0 */
+            emit16(cg, 0x5288);                 /* ADDQ.L #1,A0 — past the length byte */
+        } else {
+            cg_error(cg, node->line, "an array or record can only be compared with one of its own size");
+            return true;
+        }
+        if (i == 0) emit16(cg, 0x2F08);         /* MOVE.L A0,-(SP) */
+    }
+    emit16(cg, 0x225F);                         /* MOVEA.L (SP)+,A1 */
+    emit16(cg, 0x323C); emit16(cg, (uint16_t)(n - 1));  /* MOVE.W #n-1,D1 */
+    emit16(cg, 0xB308);                         /* CMPM.B (A0)+,(A1)+ */
+    emit16(cg, 0x56C9); emit16(cg, 0xFFFC);     /* DBNE D1,loop */
+    apple_emit_scc(cg, node->op == TOK_EQ ? 0x57C0 : 0x56C0);
+    return true;
+}
+
 static void gen_expression(codegen_t *cg, ast_node_t *node) {
     if (!node) return;
 
@@ -3265,8 +3385,7 @@ static void gen_expression(codegen_t *cg, ast_node_t *node) {
              * a CHAR value, not a string pointer. Emit MOVEQ so D0 holds
              * the char value (not the address of the length-prefixed
              * string data). See codegen_t.char_literal_context. */
-            if (cg->char_literal_context &&
-                strlen(node->str_val) == 1) {
+            if (apple_literal_is_char(cg, node)) {
                 emit16(cg,
                     0x7000 | (uint8_t)node->str_val[0]);  /* MOVEQ #ch,D0 */
                 break;
@@ -3359,6 +3478,7 @@ static void gen_expression(codegen_t *cg, ast_node_t *node) {
                     int fbw = wrt->fields[fld].bit_width;
                     if (fbw > 0) {
                         emit_read_a0_to_d0_bit(cg, wrt->fields[fld].bit_offset, fbw);
+                        apple_sign_ext_bits(cg, wrt->fields[fld].type, fbw);
                     } else {
                         int fsz = type_load_size(wrt->fields[fld].type);
                         emit_read_a0_to_d0(cg, fsz);
@@ -3484,6 +3604,7 @@ static void gen_expression(codegen_t *cg, ast_node_t *node) {
                     int fbw = wrt->fields[fld].bit_width;
                     if (fbw > 0) {
                         emit_read_a0_to_d0_bit(cg, wrt->fields[fld].bit_offset, fbw);
+                        apple_sign_ext_bits(cg, wrt->fields[fld].type, fbw);
                     } else {
                         int fsz = type_load_size(wrt->fields[fld].type);
                         emit_read_a0_to_d0(cg, fsz);
@@ -3619,6 +3740,13 @@ static void gen_expression(codegen_t *cg, ast_node_t *node) {
              * string fields as 2-byte scalars and emits CMP.L vs a pointer
              * to the literal — never equal, so tests like
              * `configinfo[i]^.devname = 'BITBKT'` always return false. */
+            if (cg->apple_abi && node->num_children == 2 &&
+                (node->op == TOK_LT || node->op == TOK_GT || node->op == TOK_LE || node->op == TOK_GE ||
+                 node->op == TOK_PLUS) &&
+                (apple_is_aggregate_operand(cg, node->children[0]) || apple_is_aggregate_operand(cg, node->children[1]))) {
+                cg_error(cg, node->line, "only = and <> are supported between strings, arrays or records");
+                break;
+            }
             if ((node->op == TOK_EQ || node->op == TOK_NE)) {
                 ast_node_t *lhs_n = node->children[0];
                 ast_node_t *rhs_n = node->children[1];
@@ -3633,20 +3761,25 @@ static void gen_expression(codegen_t *cg, ast_node_t *node) {
                                 (expr_size(cg, lhs_n) > 4);
                 bool r_is_str = (rhs_n->type == AST_STRING_LITERAL) ||
                                 (expr_size(cg, rhs_n) > 4);
+                if (cg->apple_abi) {
+                    if (apple_gen_block_compare(cg, node)) break;
+                    /* 'x' against a char is a char comparison. */
+                    l_is_str = r_is_str = apple_is_string_operand(cg, lhs_n) || apple_is_string_operand(cg, rhs_n);
+                }
                 if (l_is_str || r_is_str) {
                     /* Load LHS address into A0; RHS address into A1.
                      * For STRING_LITERAL, gen_expression returns a pointer
                      * in D0. For an lvalue (field/var/array), use
                      * gen_lvalue_addr to get an address in A0. */
                     if (lhs_n->type == AST_STRING_LITERAL) {
-                        gen_expression(cg, lhs_n);
+                        gen_string_literal_addr(cg, lhs_n);
                         emit16(cg, 0x2040);  /* MOVEA.L D0,A0 */
                     } else {
                         gen_lvalue_addr(cg, lhs_n);
                     }
                     emit16(cg, 0x2F08);  /* MOVE.L A0,-(SP)  save LHS ptr */
                     if (rhs_n->type == AST_STRING_LITERAL) {
-                        gen_expression(cg, rhs_n);
+                        gen_string_literal_addr(cg, rhs_n);
                         emit16(cg, 0x2240);  /* MOVEA.L D0,A1 */
                     } else {
                         gen_lvalue_addr(cg, rhs_n);
@@ -4471,6 +4604,7 @@ static void gen_expression(codegen_t *cg, ast_node_t *node) {
             }
             gen_lvalue_addr(cg, node);
             emit_read_a0_to_d0(cg, expr_size(cg, node));
+            if (cg->apple_abi && type_is_signed_byte(apple_expr_type(cg, node))) emit_sign_ext_byte(cg);
             break;
         }
 
@@ -4486,6 +4620,7 @@ static void gen_expression(codegen_t *cg, ast_node_t *node) {
             if (have_field && bit_w > 0) {
                 gen_lvalue_addr(cg, node);
                 emit_read_a0_to_d0_bit(cg, bit_off, bit_w);
+                apple_sign_ext_bits(cg, fld_type, bit_w);
             } else {
                 gen_lvalue_addr(cg, node);
                 int fsz = expr_size(cg, node);
@@ -4499,6 +4634,8 @@ static void gen_expression(codegen_t *cg, ast_node_t *node) {
         case AST_DEREF:
             gen_pointer_into_a0(cg, node->children[0]);
             emit_read_a0_to_d0(cg, expr_size(cg, node));
+            /* `p^` of ^int1 is signed: MM3 tests `checkByte^ <> -123`. */
+            if (cg->apple_abi && type_is_signed_byte(apple_expr_type(cg, node))) emit_sign_ext_byte(cg);
             break;
 
         case AST_ADDR_OF: {
@@ -4758,7 +4895,7 @@ static void apple_jsr_runtime(codegen_t *cg, const char *name) {
 /* Push the address of a string-valued argument. */
 static bool apple_push_string_addr(codegen_t *cg, ast_node_t *n) {
     if (n->type == AST_STRING_LITERAL) {
-        gen_expression(cg, n);
+        gen_string_literal_addr(cg, n);
         emit16(cg, 0x2F00);                     /* MOVE.L D0,-(SP) */
         return true;
     }
@@ -5278,7 +5415,14 @@ static void gen_statement(codegen_t *cg, ast_node_t *node) {
                      * where expr_size(LHS) falls through to the default 2. */
                     if (lhs_type_sz <= 4) agg_sz = rhs_type_sz;
                 }
-                if (agg_sz > 4) {
+                /* A short string (string[2] is 4 bytes) is still copied, never moved as a scalar. */
+                bool short_string = false;
+                if (cg->apple_abi && agg_sz <= 4) {
+                    type_desc_t *lt = apple_expr_type(cg, lhs_a);
+                    short_string = lt && lt->kind == TK_STRING && lt->size >= 2;
+                    if (short_string) agg_sz = lt->size;
+                }
+                if (agg_sz > 4 || short_string) {
                     /* Compute LHS address on stack. */
                     gen_lvalue_addr(cg, lhs_a);
                     emit16(cg, 0x2F08);  /* MOVE.L A0,-(SP) */
@@ -5297,8 +5441,15 @@ static void gen_statement(codegen_t *cg, ast_node_t *node) {
                         gen_ptr_expression(cg, rhs_a->children[0]);
                         emit16(cg, 0x2040);  /* MOVEA.L D0,A0 */
                     } else if (rhs_a->type == AST_STRING_LITERAL) {
-                        gen_expression(cg, rhs_a);
+                        gen_string_literal_addr(cg, rhs_a);
                         emit16(cg, 0x2040);  /* MOVEA.L D0,A0 */
+                        type_desc_t *dt = cg->apple_abi ? apple_expr_type(cg, lhs_a) : NULL;
+                        if (dt && dt->kind != TK_STRING) {
+                            /* A PACKED ARRAY OF CHAR has no length byte. */
+                            if (dt->kind != TK_ARRAY || (int)strlen(rhs_a->str_val) != dt->size)
+                                cg_error(cg, node->line, "a literal assigned to an array must have exactly its %d characters", dt->size);
+                            emit16(cg, 0x5288);  /* ADDQ.L #1,A0 */
+                        }
                     } else {
                         gen_lvalue_addr(cg, rhs_a);
                     }
@@ -6025,9 +6176,10 @@ static void gen_statement(codegen_t *cg, ast_node_t *node) {
                 emit16(cg, (uint16_t)(int16_t)var->offset);
             }
 
-            /* Branch back */
+            /* Branch back. Apple ABI: BVC, so stepping past the type's limit
+             * (a loop that runs to maxint) leaves the loop instead of wrapping. */
             align_code(cg);
-            emit16(cg, 0x6000);
+            emit16(cg, cg->apple_abi && var ? 0x6800 : 0x6000);
             emit16(cg, (uint16_t)((int32_t)loop_start - (int32_t)cg->code_size));
 
             align_code(cg);
@@ -7049,6 +7201,25 @@ static void gen_proc_or_func(codegen_t *cg, ast_node_t *node) {
             if (lt && lt->kind == TK_SET && lt->size == 1 && !psc->locals[i].is_var_param)
                 psc->locals[i].offset += 1;
         }
+        /* A by-value aggregate arrives as a pointer; the callee owns a copy
+         * in its frame (Apple's prologues: MOVEA.L 8(A6),A0; LEA -34(A6),A1;
+         * copy), so assigning to the parameter leaves the caller's alone. */
+        for (int i = 0; psc && i < psc->num_locals; i++) {
+            cg_symbol_t *ps = &psc->locals[i];
+            type_desc_t *lt = ps->type;
+            if (!ps->is_param || ps->is_var_param || !lt) continue;
+            bool by_address = lt->kind == TK_STRING ||
+                              ((lt->kind == TK_RECORD || lt->kind == TK_ARRAY) && lt->size > 4);
+            if (!by_address) continue;
+            if (lt->size < 4) {
+                cg_error(cg, node->line, "by-value string parameter '%s' is shorter than its pointer slot", ps->name);
+                continue;
+            }
+            psc->frame_size += (lt->size + 1) & ~1;
+            ps->value_copy_from = ps->offset;
+            ps->offset = -psc->frame_size;
+            ps->is_param = false;
+        }
         /* Procedural parameters: callable through a signature of their own. */
         for (int i = 0; psc && i < node->num_children; i++) {
             if (node->children[i]->type != AST_PARAM_LIST) continue;
@@ -7441,6 +7612,24 @@ static void gen_proc_or_func(codegen_t *cg, ast_node_t *node) {
         emit_jsr_symbol(cg, NULL, "%_LSTSG");
         emit16(cg, 0x2D5F);                      /* MOVE.L (SP)+,marker(A6) */
         emit16(cg, (uint16_t)(int16_t)sc->hidden_off);
+    }
+    for (int i = 0; cg->apple_abi && sc && i < sc->num_locals; i++) {
+        cg_symbol_t *ps = &sc->locals[i];
+        if (!ps->value_copy_from) continue;
+        int longs = ps->type->size / 4, rest = ps->type->size % 4;
+        emit16(cg, 0x206E); emit16(cg, (uint16_t)(int16_t)ps->value_copy_from);  /* MOVEA.L slot(A6),A0 */
+        emit16(cg, 0x43EE); emit16(cg, (uint16_t)(int16_t)ps->offset);           /* LEA copy(A6),A1 */
+        if (longs <= 3) {
+            for (int k = 0; k < longs; k++) emit16(cg, 0x22D8);                  /* MOVE.L (A0)+,(A1)+ */
+        } else {
+            if (longs <= 127) emit16(cg, (uint16_t)(0x7000 | longs));            /* MOVEQ #longs,D0 */
+            else { emit16(cg, 0x303C); emit16(cg, (uint16_t)longs); }            /* MOVE.W #longs,D0 */
+            emit16(cg, 0x22D8);                                                  /* MOVE.L (A0)+,(A1)+ */
+            emit16(cg, 0x5340);                                                  /* SUBQ.W #1,D0 */
+            emit16(cg, 0x6EFA);                                                  /* BGT.S loop */
+        }
+        if (rest & 2) emit16(cg, 0x32D8);                                        /* MOVE.W (A0)+,(A1)+ */
+        if (rest & 1) emit16(cg, 0x1290);                                        /* MOVE.B (A0),(A1) */
     }
 
     /* Generate body */

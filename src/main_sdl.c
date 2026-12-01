@@ -31,7 +31,7 @@ enum { KT_FIRST_SEG_ADDR = 17 * 0x20000, KT_MAX_SEGS = 48, KT_RING = 16384 };
 static struct { uint32_t addr; char name[44]; } *kt_syms;
 static int kt_num_syms;
 static int32_t *kt_sym_at;                  /* [(addr - first) / 2] -> symbol index + 1 */
-static struct { uint32_t pc, sp, fault; int16_t vector; int32_t sym; uint32_t args[4]; bool has_args; uint8_t pointee[176]; } kt_ring[KT_RING];
+static struct { uint32_t pc, sp, fault; int16_t vector; int32_t sym; uint32_t args[4]; bool has_args; uint8_t pointee[4][44]; } kt_ring[KT_RING];
 /* LISA_KARGS=name,name: routines whose stacked arguments are recorded on entry. */
 static const char *kt_args_list;
 static unsigned kt_ring_next;
@@ -102,10 +102,14 @@ static void kt_insn(m68k_t *cpu) {
             for (int i = 0; i < 4; i++)
                 kt_ring[kt_ring_next % KT_RING].args[i] = lisa_mem_read32(&lisa.mem, (cpu->a[7] + 4 + 4 * (uint32_t)i) & 0xFFFFFF);
             kt_ring[kt_ring_next % KT_RING].has_args = true;
-            /* What the last-pushed argument points at, should it be a pointer. */
-            for (unsigned i = 0; i < sizeof(kt_ring[0].pointee); i++)
-                kt_ring[kt_ring_next % KT_RING].pointee[i] =
-                    lisa_mem_read8(&lisa.mem, (kt_ring[kt_ring_next % KT_RING].args[0] + i) & 0xFFFFFF);
+            /* What each argument points at, should it be a pointer. I/O space is
+             * not read: reading a device register would change the machine. */
+            for (int a = 0; a < 4; a++) {
+                uint32_t at = kt_ring[kt_ring_next % KT_RING].args[a] & 0xFFFFFF;
+                for (unsigned i = 0; i < sizeof(kt_ring[0].pointee[0]); i++)
+                    kt_ring[kt_ring_next % KT_RING].pointee[a][i] =
+                        at + i < 0xFC0000 ? lisa_mem_read8(&lisa.mem, at + i) : 0;
+            }
             break;
         }
     }
@@ -178,9 +182,16 @@ static bool kt_save(const char *path) {
                 fprintf(f, " stack: %08X %08X %08X %08X", kt_ring[i % KT_RING].args[0], kt_ring[i % KT_RING].args[1],
                         kt_ring[i % KT_RING].args[2], kt_ring[i % KT_RING].args[3]);
             if (kt_ring[i % KT_RING].has_args) {
-                fprintf(f, "\n    (%06X):", kt_ring[i % KT_RING].args[0] & 0xFFFFFF);
-                for (unsigned b = 0; b < sizeof(kt_ring[0].pointee); b++)
-                    fprintf(f, "%s%02X", b % 2 ? "" : " ", kt_ring[i % KT_RING].pointee[b]);
+                for (int a = 0; a < 4; a++) {
+                    fprintf(f, "\n    (%06X):", kt_ring[i % KT_RING].args[a] & 0xFFFFFF);
+                    for (unsigned b = 0; b < sizeof(kt_ring[0].pointee[0]); b++)
+                        fprintf(f, "%s%02X", b % 2 ? "" : " ", kt_ring[i % KT_RING].pointee[a][b]);
+                    fprintf(f, "  ");
+                    for (unsigned b = 0; b < sizeof(kt_ring[0].pointee[0]); b++) {
+                        int c = kt_ring[i % KT_RING].pointee[a][b];
+                        fputc(c >= 32 && c < 127 ? c : '.', f);
+                    }
+                }
             }
             fprintf(f, "\n");
         }
