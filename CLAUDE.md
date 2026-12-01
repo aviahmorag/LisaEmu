@@ -180,35 +180,51 @@ built entirely from `Lisa_Source`.
   it is, how it was verified). One step builds it all:
   `make substituted-image` writes `build/substituted.image`.
 - **Ours and running (2026-12-01):** the boot loader in the boot blocks
-  (`SYSTEM.BT_PROFILE.REAL`), `system.os` (`SYSTEM.OS.REAL`, now in the
-  default build), `system.lld` (`SYSTEM.LLD.REAL`) and the drivers the
-  boot loads (`system.cd_Profile`, `_Console`, `_Sony`). With all of them
-  on the disk the boot reaches the Office System desktop, screen
+  (`SYSTEM.BT_PROFILE.REAL`), `system.os`, `system.lld`, the drivers the
+  boot loads (`system.cd_Profile`, `_Console`, `_Sony`), the Pascal
+  runtime library `iospaslib.obj` (`IOSPASLIB`, an intrinsic library) and
+  `system.shell` (`SYSTEM.SHELL.REAL`, the Environments window). With all
+  of them on the disk the boot reaches the Office System desktop, screen
   byte-identical to Apple's at 6000 and 9000 frames, and our code (not
-  Apple's) is what is in RAM.
-- **Ours, never run:** the other seven `system.cd_*` drivers and
-  `system.bt_Sony` / `system.bt_Priam Disk`. The boot does not read them;
-  the evidence is that their assembly matches Apple's binaries.
+  Apple's) is what is in RAM. `Intrinsic.Lib` is Apple's with our
+  library's rows rewritten.
+- **Ours, never run:** the other seven `system.cd_*` drivers,
+  `system.bt_Sony` / `system.bt_Priam Disk`, and IOSPASLIB's third segment
+  (Clascal class initialization). The boot does not load them.
+- **Gap fill:** three small pieces of IOSPASLIB (PASMEM, PWRII, the empty
+  unit PASLIB) are missing from Apple's release; ours are in
+  `gapfill/LIBPL/` (see `gapfill/README.md`), with tests in `make test`.
 - The compiler has two ABIs behind a per-target flag: legacy (the
   from-source kernel and its HLEs) and **Apple ABI** (everything above).
-  Whatever Apple-ABI mode cannot express is a compile error. Conventions,
-  the assembler rules taken from Apple's binaries, and the miscompiles
-  found so far are in `docs/TOOLCHAIN.md`.
+  Whatever Apple-ABI mode cannot express is a compile error. Conventions
+  (intrinsic libraries, jump-table slots, intrinsic call words, unit data
+  pointers, the Clascal subset, record layout) and the miscompiles found
+  so far are in `docs/TOOLCHAIN.md`.
+- Intrinsic library facts to keep in mind: every Apple-built file calls a
+  library by the absolute address of a jump-table slot, so a substituted
+  library must keep each entry's address (`make_substituted_image.py`
+  checks it); programs are linked against Apple's libraries where ours do
+  not exist yet (entry tables from the reference disk, `make
+  substituted-image` extracts them); code is stored unpacked.
 - Tools: `scripts/lisafs.py replace | bootwrite | usage`;
-  `LISA_DISKTRACE=<file>` records the blocks a boot reads (which files the
-  boot uses is measured with it); `LISA_KMAP`/`LISA_KTRACE`/`LISA_KARGS`
+  `scripts/lisaobj.py dump | install | segments | entries` (object files,
+  the `Intrinsic.Lib` directory, unpacking); `LISA_DISKTRACE=<file>`
+  records the blocks a boot reads; `LISA_KMAP`/`LISA_KTRACE`/`LISA_KARGS`
   trace our kernel by routine; `LISA_LDRTRACE=1` logs kernel-to-loader
-  calls. Developer scripts in `.claude-tmp/tools` (`asmdiff.py`,
-  `drvdiff.py`, `seqdiff.py`, `inram.py`; capstone in `.claude-tmp/venv`).
-- Limits to watch: a kernel segment is at most 32,759 bytes; the boot
-  loader must fit 29 boot blocks (14,848 bytes) and is at 14,720. Our
+  calls; `LISAEMU_DUMP_MODULES=<dir>` writes each module's unlinked code.
+  Developer scripts in `.claude-tmp/tools` and `.claude-tmp/m5`
+  (`moddiff.py`, `libdis.py`, `iudis.py`; capstone in `.claude-tmp/venv`).
+- Limits to watch: a code segment is at most 32,759 bytes (kernel, shared
+  and program segments alike); IOSPASLIB's PASIOLIB is at 31,126. The boot
+  loader must fit 29 boot blocks (14,848 bytes) and is at 14,584. Our
   Pascal code is about 1.5 times Apple's size.
-- **Next:** intrinsic libraries. Build IOSPASLIB (LIBS/LIBPL) as an
-  intrinsic library (`+I` link, unit/segment tables, `Intrinsic.Lib`),
-  then `system.shell` (APPS/APEW), SYS1LIB, SYS2LIB, PRLIB, the Desktop
-  Manager. `system.lld`'s dummy main program uses OSINTPASLIB until then.
-  LisaBug (`system.debug*`) has no source. Also still open: exercising
-  the desktop beyond the boot on our kernel.
+- **Next:** `Sys1Lib.Obj` (34 units, 23 segments, 854 entries that must
+  keep Apple's addresses; QuickDraw and friends in assembly), then
+  `Sys2Lib.Obj`, `PRLib.Obj`, `System.Print`, `shell.Office System`
+  (APPS/APDM). Code size is the likely blocker (GRAFSEG is 27,966 bytes in
+  Apple's build). LisaBug (`system.debug*`) and the trap handler inside
+  `Intrinsic.Lib` have no source. Also open: range checks (`{$R+}`),
+  exercising the desktop beyond the boot.
 - No LOS 3.1-vs-3.0 interface mismatch has been found so far.
 
 **Track 3 — from source:**

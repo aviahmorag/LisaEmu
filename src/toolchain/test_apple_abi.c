@@ -112,6 +112,21 @@ static bool load_asm(linker_t *lk, const char *name, const char *src, bool pc_re
     return ok;
 }
 
+/* Intrinsic-library settings for the next compile (NULL / false = plain). */
+static int (*test_iu_number_of)(const char *name) = NULL;
+static bool test_stack_probe = false;
+
+static int test_iu_table(const char *name) {
+    static const struct { const char *name; int number; } units[] = {
+        { "SHAPES", 3 }, { "PASLIB", 1 }, { "UCLASCAL", 47 }, { "BLKIOINT", 102 },
+        { "BLOCKIO", 103 }, { "PASHEAP", 104 }, { NULL, 0 }
+    };
+    for (int i = 0; units[i].name; i++)
+        if (strncasecmp(units[i].name, name, 8) == 0 && strlen(units[i].name) == strnlen(name, 8))
+            return units[i].number;
+    return 0;
+}
+
 static bool load_pascal(linker_t *lk, const char *name, const char *src) {
     parser_t p;
     parser_init(&p, src, name);
@@ -127,6 +142,8 @@ static bool load_pascal(linker_t *lk, const char *name, const char *src) {
     int global_top = 0;
     cg->apple_global_top = &global_top;
     cg->apple_unit_id = 1;
+    cg->apple_iu_number_of = test_iu_number_of;
+    cg->apple_stack_probe = test_stack_probe;
     strncpy(cg->current_file, name, sizeof(cg->current_file) - 1);
     codegen_generate(cg, ast);
     bool ok = cg->num_errors == 0;
@@ -853,6 +870,8 @@ static codegen_t *compile_only(const char *src, parser_t *p) {
     cg->apple_global_top = &global_top;
     cg->apple_unit_id = 1;
     cg->apple_main_program = compile_only_main_program;
+    cg->apple_iu_number_of = test_iu_number_of;
+    cg->apple_stack_probe = test_stack_probe;
     strncpy(cg->current_file, "unit", sizeof(cg->current_file) - 1);
     if (ast) codegen_generate(cg, ast);
     return cg;
@@ -926,9 +945,13 @@ static void test_nested_errors(void) {
         "  procedure N; forward;\n"
         "begin N end;\n"
         "end.\n");
-    expect_compile_error("a set constructor element above 31 outside IN",
+    expect_compile_error("a union of sets of more than 32 elements",
         "unit t; interface implementation\n"
-        "procedure A; var s: set of 0..63; begin s := [40] end;\n"
+        "procedure A; var s: set of 0..63; begin s := s + [40] end;\n"
+        "end.\n");
+    expect_compile_error("a non-constant constructor for a set of more than 32 elements",
+        "unit t; interface implementation\n"
+        "procedure A; var s: set of 0..63; i: integer; begin s := [i] end;\n"
         "end.\n");
     expect_compile_error("the address of a packed boolean array element",
         "unit t; interface implementation\n"
@@ -1862,7 +1885,979 @@ static void test_size_peepholes(void) {
     parser_free(&p);
 }
 
+
+/* ---- intrinsic units, stack probes, Clascal ---------------------------- */
+
+/* A unit shaped like blkiointr: intrinsic, with a class whose ABSTRACT
+ * methods are implemented elsewhere and two methods of its own. */
+static const char *CLASS_PASCAL =
+    "{$S PASIOLIB}\n"
+    "unit shapes; intrinsic;\n"
+    "interface\n"
+    "type TShape = subclass of NIL\n"
+    "       function CREATE: TShape; abstract;\n"
+    "       procedure Draw(x: integer; var r: integer); abstract;\n"
+    "       function Area(w: integer): longint; abstract;\n"
+    "       procedure Reset;\n"
+    "       procedure Grow(by: integer);\n"
+    "     end;\n"
+    "var count: integer; total: longint; flag: boolean; shape: TShape;\n"
+    "procedure Run(var r: integer);\n"
+    "function Bump(by: integer): longint;\n"
+    "implementation\n"
+    "var hidden: integer;\n"
+    "function Bump; begin count := count + by; total := total + count; flag := true; hidden := 7; Bump := total end;\n"
+    "procedure Run; var a: longint;\n"
+    "begin shape.Draw(5, r); a := shape.Area(9); total := a; shape.Grow(40); if total = 27 then shape.Reset end;\n"
+    "methods of TShape;\n"
+    "  procedure Reset; begin count := count + 1000 end;\n"
+    "  procedure Grow; begin count := count + by end;\n"
+    "end;\n"
+    "end.\n";
+
+/* The harness plays the system: A5, unit 3's data pointer at $208(A5), a
+ * method dispatcher behind the JMP at 0(A5), and stand-ins for %_UNIT and
+ * %_CLASS. %_CLASS reads the JSR list after its call as UCLASCAL does and
+ * keeps the method addresses; the dispatcher serves slice 0 from them. */
+static const char *CLASS_HARNESS =
+    "        .PROC   HARNESS\n"
+    "        .REF    SHAPES,RUN,BUMP\n"
+    "        .DEF    %_UNIT,%_CLASS\n"
+    "        LEA     $7400,A5\n"
+    "        MOVE.L  #$7C00,$208(A5)\n"
+    "        LEA     DISP,A0\n"
+    "        MOVE.W  #$4EF9,(A5)\n"
+    "        MOVE.L  A0,2(A5)\n"
+    "        JSR     SHAPES\n"
+    "        JSR     SHAPES\n"
+    "        MOVE.L  #$00012344,$7BF4\n"
+    "        CLR.L   -(SP)\n"
+    "        MOVE.W  #4,-(SP)\n"
+    "        JSR     BUMP\n"
+    "        MOVE.L  (SP)+,$7000\n"
+    "        MOVE.W  $7BFE,$7004\n"
+    "        PEA     $7006\n"
+    "        JSR     RUN\n"
+    "        MOVE.L  SP,$7008\n"
+    "DONE    BRA.S   DONE\n"
+    "%_UNIT  ADDQ.W  #1,$7030\n"
+    "        RTS\n"
+    "%_CLASS MOVEA.L (SP)+,A1\n"
+    "        MOVE.W  (SP)+,$7040\n"
+    "        MOVE.W  (SP)+,$7042\n"
+    "        MOVE.W  (SP)+,$7044\n"
+    "        MOVE.L  (SP)+,$7048\n"
+    "        MOVEA.L (SP)+,A0\n"
+    "        MOVE.B  (A0),$7050\n"
+    "        MOVE.B  1(A0),$7051\n"
+    "        MOVE.B  8(A0),$7052\n"
+    "        MOVEA.L (SP)+,A0\n"
+    "        MOVE.B  (A0),$7054\n"
+    "        MOVE.B  1(A0),$7055\n"
+    "        MOVE.B  8(A0),$7056\n"
+    "        LEA     $7060,A2\n"
+    "        LEA     %_CLASS,A3\n"
+    "CL1     CMPI.W  #$4EBA,(A1)\n"
+    "        BNE.S   CLBAD\n"
+    "        MOVEA.L A1,A0\n"
+    "        ADDQ.L  #2,A0\n"
+    "        ADDA.W  (A0),A0\n"
+    "        ADDQ.L  #4,A1\n"
+    "        CMPA.L  A3,A0\n"
+    "        BEQ.S   CLEND\n"
+    "        MOVE.L  A0,(A2)+\n"
+    "        BRA.S   CL1\n"
+    "CLEND   ADDQ.W  #1,$7032\n"
+    "        JMP     (A1)\n"
+    "CLBAD   MOVE.W  #$DEAD,$7034\n"
+    "        JMP     (A1)\n"
+    "DISP    MOVEA.L (SP)+,A1\n"
+    "        MOVEQ   #0,D0\n"
+    "        MOVE.B  (A1)+,D0\n"
+    "        MOVEQ   #0,D1\n"
+    "        MOVE.B  (A1)+,D1\n"
+    "        TST.W   D0\n"
+    "        BNE.S   DODD\n"
+    "        MOVE.L  A1,-(SP)\n"
+    "        LSL.W   #2,D1\n"
+    "        LEA     $705C,A0\n"
+    "        ADDA.W  D1,A0\n"
+    "        MOVEA.L (A0),A0\n"
+    "        JMP     (A0)\n"
+    "DODD    CMPI.W  #1,D1\n"
+    "        BNE.S   DAREA\n"
+    "        MOVE.L  (SP)+,$7020\n"
+    "        MOVEA.L (SP)+,A0\n"
+    "        MOVE.W  (SP)+,D0\n"
+    "        ADDI.W  #70,D0\n"
+    "        MOVE.W  D0,(A0)\n"
+    "        JMP     (A1)\n"
+    "DAREA   MOVE.L  (SP)+,$7024\n"
+    "        MOVE.W  (SP)+,D0\n"
+    "        MULU    #3,D0\n"
+    "        MOVE.L  D0,(SP)\n"
+    "        JMP     (A1)\n"
+    "        .END\n";
+
+static void check_class(uint32_t base) {
+    (void)base;
+    CHECK(r16(0x7030) == 2, "%%_UNIT called %u times, want 2 (once per JSR to the unit's entry)", r16(0x7030));
+    CHECK(r16(0x7032) == 2 && r16(0x7034) == 0, "the class-init JSR list did not end at JSR %%_CLASS (%u, $%X)",
+          r16(0x7032), r16(0x7034));
+    CHECK(r16(0x7044) == 2 && r16(0x7042) == 2 && r16(0x7040) == 4,
+          "%%_CLASS got even=%u odd=%u size=%u, want 2, 2, 4", r16(0x7044), r16(0x7042), r16(0x7040));
+    CHECK(r32(0x7048) == 0x7BEC, "slice table at $%X, want $7BEC (after the interface variables)", r32(0x7048));
+    CHECK(r8(0x7050) == 8 && r8(0x7051) == 'N' && r8(0x7052) == ' ', "superclass name is not 'NIL     '");
+    CHECK(r8(0x7054) == 8 && r8(0x7055) == 'T' && r8(0x7056) == ' ', "class name is not 'TSHAPE  '");
+    CHECK(r32(OUT) == 4, "Bump(4) = %u, want 4", r32(OUT));
+    CHECK(r16(OUT + 4) == 4, "count after Bump = %u, want 4 at -2 of the unit's data", r16(OUT + 4));
+    CHECK(r8(0x7BF9) == 1, "flag is not at -7 of the unit's data");
+    CHECK(r16(0x7BE6) == 7, "the IMPLEMENTATION variable is not at -26, below the class's slice table");
+    CHECK(r32(0x7020) == 0x12344 && r32(0x7024) == 0x12344, "SELF was not the last argument pushed ($%X, $%X)",
+          r32(0x7020), r32(0x7024));
+    CHECK(r16(OUT + 6) == 75, "Draw(5, r): r = %u, want 75", r16(OUT + 6));
+    CHECK(r32(0x7BFA) == 27, "total = %u, want Area(9) = 27", r32(0x7BFA));
+    CHECK(r16(0x7BFE) == 1044, "count = %u, want 4 + Grow(40) + Reset's 1000 through the method table", r16(0x7BFE));
+    CHECK(r32(OUT + 8) == STACK, "stack not balanced after method calls (SP=$%X)", r32(OUT + 8));
+}
+
+static void test_intrinsic_unit_and_class(void) {
+    printf("test_intrinsic_unit_and_class\n");
+    test_iu_number_of = test_iu_table;
+    test_stack_probe = true;
+    parser_t p;
+    codegen_t *cg = compile_only(CLASS_PASCAL, &p);
+    CHECK(cg->num_errors == 0, "%d codegen errors", cg->num_errors);
+    CHECK(cg->apple_iu_number == 3 && !cg->apple_iu_shared, "unit number %d, want 3", cg->apple_iu_number);
+    CHECK(cg->apple_iu_data_size == 26, "unit data is %d bytes, want 26", cg->apple_iu_data_size);
+    CHECK(strcmp(cg->apple_unit_entry, "shapes") == 0, "unit entry is '%s', want 'shapes'", cg->apple_unit_entry);
+    /* Apple's method call: JSR (A5), then slice and method number. */
+    static const uint8_t draw[] = { 0x4E, 0x95, 0x01, 0x01 }, area[] = { 0x4E, 0x95, 0x01, 0x02 };
+    static const uint8_t reset[] = { 0x4E, 0x95, 0x00, 0x01 }, grow[] = { 0x4E, 0x95, 0x00, 0x02 };
+    CHECK(code_has(cg, draw, 4) && code_has(cg, area, 4), "ABSTRACT methods are not called as slice 1, methods 1 and 2");
+    CHECK(code_has(cg, reset, 4) && code_has(cg, grow, 4), "implemented methods are not called as slice 0, methods 1 and 2");
+    /* SELF straight from the unit's data: MOVEA.L $208(A5),A0 ; MOVE.L -12(A0),-(SP) ; JSR (A5). */
+    static const uint8_t self[] = { 0x20, 0x6D, 0x02, 0x08, 0x2F, 0x28, 0xFF, 0xF4, 0x4E, 0x95 };
+    CHECK(code_has(cg, self, sizeof(self)), "SELF is not pushed last, from -12 of unit 3's data pointer");
+    /* Class-init: PEA name; PEA super; MOVEA.L $208(A5),A0; PEA -20(A0); MOVE.W #2/#2/#4,-(SP). */
+    static const uint8_t init[] = { 0x20, 0x6D, 0x02, 0x08, 0x48, 0x68, 0xFF, 0xEC,
+                                    0x3F, 0x3C, 0x00, 0x02, 0x3F, 0x3C, 0x00, 0x02, 0x3F, 0x3C, 0x00, 0x04 };
+    CHECK(code_has(cg, init, sizeof(init)), "class-init does not pass the slice table and the three counts");
+    /* Every routine starts TST.W -$1000-locals(SP); Run has 4 bytes of locals. */
+    int probes = 0;
+    bool run_probe = false;
+    for (uint32_t i = 0; i + 8 <= cg->code_size; i += 2)
+        if (cg->code[i] == 0x4A && cg->code[i + 1] == 0x6F && cg->code[i + 4] == 0x4E && cg->code[i + 5] == 0x56) {
+            probes++;
+            if (cg->code[i + 2] == 0xEF && cg->code[i + 3] == 0xFC && cg->code[i + 6] == 0xFF && cg->code[i + 7] == 0xFC)
+                run_probe = true;
+        }
+    CHECK(probes == 6, "%d stack probes, want 6 (two routines, two methods, class-init, unit entry)", probes);
+    CHECK(run_probe, "Run does not start TST.W -$1004(SP) ; LINK A6,#-4");
+    bool all_in_segment = cg->num_seg_extents > 0;
+    uint32_t covered = 0;
+    for (int i = 0; i < cg->num_seg_extents; i++) {
+        if (strcmp(cg->seg_extents[i].seg, "PASIOLIB") != 0) all_in_segment = false;
+        covered += cg->seg_extents[i].end - cg->seg_extents[i].start;
+    }
+    CHECK(all_in_segment && covered == cg->code_size,
+          "a {$S} before the UNIT header must place all the unit's code (%u of %u bytes covered)", covered, cg->code_size);
+    bool method_symbol = false;
+    for (int i = 0; i < cg->num_globals; i++)
+        if (strcasecmp(cg->globals[i].name, "Reset") == 0 || strcasecmp(cg->globals[i].name, "Grow") == 0)
+            method_symbol = true;
+    CHECK(!method_symbol, "a method must not be a linker symbol");
+    codegen_free(cg);
+    free(cg);
+    parser_free(&p);
+
+    linker_t *lk = build(CLASS_HARNESS, CLASS_PASCAL);
+    if (lk) run_both(lk, check_class);
+
+    /* Without the intrinsic directory the same unit keeps its data below A5. */
+    test_iu_number_of = NULL;
+    test_stack_probe = false;
+    cg = compile_only(CLASS_PASCAL, &p);
+    CHECK(cg->num_errors == 0 && cg->apple_iu_number == 0 && cg->apple_iu_data_size == 0,
+          "a unit of a target without intrinsic units must not get unit data");
+    static const uint8_t a5_table[] = { 0x48, 0x6D, 0xFF, 0xEC };          /* PEA -20(A5) */
+    CHECK(code_has(cg, a5_table, 4), "A5-based unit: slice table is not passed as PEA -20(A5)");
+    static const uint8_t probe[] = { 0x4A, 0x6F };
+    CHECK(!code_has(cg, probe, 2), "stack probes must be off unless asked for");
+    codegen_free(cg);
+    free(cg);
+    parser_free(&p);
+
+    test_iu_number_of = test_iu_table;
+    expect_compile_error("an INTRINSIC unit with variables but no number in the directory",
+        "unit nosuch; intrinsic; interface var v: integer; implementation end.\n");
+    expect_compile_error("a class with a superclass",
+        "unit shapes; intrinsic; interface\n"
+        "type TA = subclass of NIL procedure P; end; TB = subclass of TA procedure Q; end;\n"
+        "implementation methods of TA; procedure P; begin end; end; end.\n");
+    expect_compile_error("an OVERRIDE method",
+        "unit shapes; intrinsic; interface\n"
+        "type TA = subclass of NIL procedure P; override; end;\n"
+        "implementation methods of TA; procedure P; begin end; end; end.\n");
+    expect_compile_error("a class with fields",
+        "unit shapes; intrinsic; interface\n"
+        "type TA = subclass of NIL size: integer; procedure P; end;\n"
+        "implementation methods of TA; procedure P; begin end; end; end.\n");
+    expect_compile_error("a class without its METHODS OF block",
+        "unit shapes; intrinsic; interface\n"
+        "type TA = subclass of NIL procedure P; end;\n"
+        "implementation end.\n");
+    expect_compile_error("a call of a method the class does not declare",
+        "unit shapes; intrinsic; interface\n"
+        "type TA = subclass of NIL procedure P; end; var a: TA;\n"
+        "implementation procedure X; begin a.Nope end;\n"
+        "methods of TA; procedure P; begin end; end; end.\n");
+    expect_compile_error("a FILE OF variable",
+        "unit shapes; intrinsic; interface var f: file of integer; implementation end.\n");
+    test_iu_number_of = NULL;
+}
+
+/* ---- record layout Apple's FIB needs, big sets, casts, string temporaries -- */
+
+static const char *LIB_PASCAL =
+    "unit t; interface\n"
+    "type\n"
+    "  kind = (ka, kb, kc, kd, ke, kf, kg, kh, ki);\n"
+    "  date = packed record year: 0..100; day: 0..31; month: 0..12 end;\n"
+    "  entry = packed record\n"
+    "            first: integer;\n"
+    "            status: boolean; filler: 0..1024;\n"
+    "            case fk: kind of\n"
+    "              ka: (vol: integer);\n"
+    "              kb, kc: (last: integer;\n"
+    "                       case boolean of true: (ref: integer;); false: (acc: date;);)\n"
+    "          end;\n"
+    "  fib = record\n"
+    "          w: longint; e1, e2: boolean; st: kind; size: integer;\n"
+    "          case open: boolean of\n"
+    "            true: (blkd: boolean; nw: boolean; un: 0..20; mx: integer;\n"
+    "                   hdr: entry;\n"
+    "                   h4: 0..100;\n"
+    "                   case soft: boolean of\n"
+    "                     true: (maxb, nxtb: integer; buf: packed array[0..5] of char))\n"
+    "        end;\n"
+    "  pfib = ^fib; plong = ^longint; s20 = string[20];\n"
+    "  bigset = set of 0..255;\n"
+    "procedure Fill(p: pfib);\n"
+    "procedure Sets(var res: integer; c: integer);\n"
+    "procedure Casts(a: longint; var res: longint);\n"
+    "procedure Strs(var dst: s20);\n"
+    "procedure Hold(procedure cb(x: integer); var res: longint);\n"
+    "implementation\n"
+    "var f: file; after: integer;\n"
+    "procedure Take(s: s20; var d: s20); begin d := s end;\n"
+    "procedure Bump(var l: longint); begin l := l + 1 end;\n"
+    "procedure Fill;\n"
+    "begin\n"
+    "  p^.un := 4; p^.hdr.fk := kc; p^.hdr.filler := 1000; p^.hdr.status := true;\n"
+    "  p^.hdr.acc.year := 99; p^.hdr.acc.day := 30; p^.hdr.acc.month := 11;\n"
+    "  p^.soft := true; p^.nxtb := $1234; p^.size := sizeof(fib); p^.mx := sizeof(entry);\n"
+    "  p^.maxb := p^.hdr.filler + ord(p^.hdr.fk) + p^.hdr.acc.day + p^.hdr.acc.year;\n"
+    "  p^.hdr.filler := 0; p^.hdr.acc.day := 1;\n"
+    "  after := 5\n"
+    "end;\n"
+    "procedure Sets; var s, t: bigset;\n"
+    "begin\n"
+    "  s := [$80, $84..$86, 255, 0]; t := s; res := 0;\n"
+    "  if c in s then res := res + 1;\n"
+    "  if 255 in t then res := res + 2;\n"
+    "  if $83 in s then res := res + 4;\n"
+    "  if 0 in t then res := res + 8\n"
+    "end;\n"
+    "procedure Casts; var q: plong;\n"
+    "begin q := plong(a); res := plong(a)^; Bump(longint(q)); res := res + ord4(q) - a end;\n"
+    "procedure Strs;\n"
+    "begin dst := 'ab'; Take(concat(dst, concat('cd', dst)), dst) end;\n"
+    "procedure Hold(procedure cb(x: integer); var res: longint); var pp: plong;\n"
+    "begin pp := @cb; res := ord4(pp) end;\n"
+    "end.\n";
+
+/* %_CAT as PASLIBDOC documents it: the strings' addresses (first pushed
+ * first), the result's address, the count; every register preserved. */
+static const char *LIB_HARNESS =
+    "        .PROC   HARNESS\n"
+    "        .REF    FILL,SETS,CASTS,STRS,HOLD\n"
+    "        .DEF    %_CAT\n"
+    "        LEA     $7400,A5\n"
+    "        PEA     $7800\n"
+    "        JSR     FILL\n"
+    "        PEA     $7000\n"
+    "        MOVE.W  #$85,-(SP)\n"
+    "        JSR     SETS\n"
+    "        PEA     $7002\n"
+    "        MOVE.W  #300,-(SP)\n"
+    "        JSR     SETS\n"
+    "        PEA     $7004\n"
+    "        MOVE.W  #-1,-(SP)\n"
+    "        JSR     SETS\n"
+    "        MOVE.L  #$CAFE0001,$17800\n"
+    "        MOVE.L  #$00017800,-(SP)\n"
+    "        PEA     $7008\n"
+    "        JSR     CASTS\n"
+    "        PEA     $7040\n"
+    "        JSR     STRS\n"
+    "        MOVE.L  #$00123456,-(SP)\n"
+    "        CLR.L   -(SP)\n"
+    "        PEA     $700C\n"
+    "        JSR     HOLD\n"
+    "        MOVE.L  SP,$7010\n"
+    "DONE    BRA.S   DONE\n"
+    "%_CAT   MOVE.L  A0,$7F00\n"
+    "        MOVE.L  A1,$7F04\n"
+    "        MOVE.L  A2,$7F08\n"
+    "        MOVE.L  D0,$7F0C\n"
+    "        MOVE.L  D1,$7F10\n"
+    "        MOVE.L  D2,$7F14\n"
+    "        MOVE.L  (SP)+,$7F20\n"
+    "        MOVE.W  (SP)+,D0\n"
+    "        MOVEA.L (SP)+,A1\n"
+    "        MOVE.L  A1,$7F24\n"
+    "        ADDQ.L  #1,A1\n"
+    "        MOVE.W  D0,D1\n"
+    "        LSL.W   #2,D1\n"
+    "        MOVEA.L SP,A2\n"
+    "        ADDA.W  D1,A2\n"
+    "        MOVE.L  A2,$7F28\n"
+    "        MOVEQ   #0,D2\n"
+    "CAT1    MOVEA.L -(A2),A0\n"
+    "        MOVEQ   #0,D1\n"
+    "        MOVE.B  (A0)+,D1\n"
+    "        ADD.W   D1,D2\n"
+    "        BRA.S   CAT3\n"
+    "CAT2    MOVE.B  (A0)+,(A1)+\n"
+    "CAT3    DBRA    D1,CAT2\n"
+    "        SUBQ.W  #1,D0\n"
+    "        BNE.S   CAT1\n"
+    "        MOVEA.L $7F24,A1\n"
+    "        MOVE.B  D2,(A1)\n"
+    "        MOVEA.L $7F28,SP\n"
+    "        MOVE.L  $7F20,-(SP)\n"
+    "        MOVEA.L $7F00,A0\n"
+    "        MOVEA.L $7F04,A1\n"
+    "        MOVEA.L $7F08,A2\n"
+    "        MOVE.L  $7F0C,D0\n"
+    "        MOVE.L  $7F10,D1\n"
+    "        MOVE.L  $7F14,D2\n"
+    "        RTS\n"
+    "        .END\n";
+
+static void check_lib(uint32_t base) {
+    (void)base;
+    /* Offsets as in Apple's FIB: the arms start right after a one-byte tag. */
+    CHECK(r8(REC + 13) == 4, "un is not at 13: variant arms must start right after the tag at 10");
+    CHECK(r16(REC + 8) == 36, "sizeof(fib) = %u, want 36", r16(REC + 8));
+    CHECK(r16(REC + 14) == 8, "sizeof(entry) = %u, want 8 (bit fields share a word; nested arms overlap)", r16(REC + 14));
+    /* status in bit 15, filler in 14..4, the 4-bit fk in 3..0 (Apple's DirEntry: nine file kinds). */
+    CHECK(r16(REC + 18) == 0x8002, "status/filler/fk word = $%04X, want $8002 after filler := 0", r16(REC + 18));
+    CHECK(r16(REC + 22) == 0xC61B, "date word = $%04X, want $C61B (year 99, day 1, month 11)", r16(REC + 22));
+    CHECK(r8(REC + 25) == 1, "the nested CASE's tag `soft` is not at 25");
+    CHECK(r16(REC + 26) == 1131, "maxb = %u, want 1000 + 2 + 30 + 99 read back from the bit fields", r16(REC + 26));
+    CHECK(r16(REC + 28) == 0x1234, "nxtb is not at 28");
+    CHECK(r16(0x7400 - 82) == 5, "the variable after an 80-byte FILE is not at -82(A5)");
+    CHECK(r16(OUT) == 11, "set of 0..255 with $85: %u, want 11", r16(OUT));
+    CHECK(r16(OUT + 2) == 10, "300 IN a set of 0..255: %u, want 10 (not a member)", r16(OUT + 2));
+    CHECK(r16(OUT + 4) == 10, "-1 IN a set of 0..255: %u, want 10 (not a member)", r16(OUT + 4));
+    CHECK(r32(OUT + 8) == 0xCAFE0002, "cast: $%X, want $CAFE0002 (pointer cast above $7FFF, cast as VAR argument)",
+          r32(OUT + 8));
+    CHECK(memcmp(ram + 0x7040, "\006abcdab", 7) == 0, "nested CONCAT as a string argument gave length %u", r8(0x7040));
+    CHECK(r32(OUT + 12) == 0x123456, "@procedural-parameter = $%X, want the routine address $123456", r32(OUT + 12));
+    CHECK(r32(OUT + 16) == STACK, "stack not balanced (SP=$%X)", r32(OUT + 16));
+}
+
+static void test_library_constructs(void) {
+    printf("test_library_constructs\n");
+    linker_t *lk = build(LIB_HARNESS, LIB_PASCAL);
+    if (lk) run_both(lk, check_lib);
+    parser_t p;
+    codegen_t *cg = compile_only(LIB_PASCAL, &p);
+    /* The set constant as Apple stores it: element e in bit e mod 8 of the
+     * byte e div 8 back from the last. [$80,$84..$86,255,0]: byte 0 = $80
+     * (255), byte 15 = $71, byte 31 = $01. */
+    bool found = false;
+    for (uint32_t i = 0; i + 32 <= cg->code_size; i += 2)
+        if (cg->code[i] == 0x80 && cg->code[i + 15] == 0x71 && cg->code[i + 31] == 0x01 && cg->code[i + 16] == 0) {
+            found = true;
+            for (int k = 1; k < 31; k++)
+                if (k != 15 && cg->code[i + k] != 0) found = false;
+            if (found) break;
+        }
+    CHECK(found, "the 32-byte set constant is not in the code in Apple's representation");
+    codegen_free(cg);
+    free(cg);
+    parser_free(&p);
+}
+
+/* ---- Apple's own library units, when the sources are there -------------- */
+
+#define LIBPL_DIR "/LISA_OS/LIBS/LIBPL/"
+
+static char *slurp(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    char *buf = calloc(1, 1 << 20);
+    size_t n = buf ? fread(buf, 1, (1 << 20) - 1, f) : 0;
+    fclose(f);
+    if (buf) buf[n] = '\0';
+    return buf;
+}
+
+/* Compile syscall, psyscall, an empty PASLIB and the four Pascal units of
+ * IOSPASLIB, each seeing the ones before it, and compare what the library
+ * file of Apple's Lisa OS 3.0 records: the size of each unit's data. */
+static void test_iospaslib_units(void) {
+    printf("test_iospaslib_units\n");
+    const char *root = getenv("LISA_SOURCE");
+    if (!root) root = "Lisa_Source";
+    static const char *const files[] = {
+        "/LISA_OS/LIBS/LIBOS/libos-syscall.text.unix.txt",
+        "/LISA_OS/LIBS/LIBOS/libos-psyscall.text.unix.txt",
+        NULL,   /* PASLIB: an empty unit, absent from Apple's release */
+        LIBPL_DIR "libpl-UCLASCAL.TEXT.unix.txt",
+        LIBPL_DIR "libpl-BLKIOINTR.TEXT.unix.txt",
+        LIBPL_DIR "libpl-BLOCKIO.TEXT.unix.txt",
+        LIBPL_DIR "libpl-PASHEAP.TEXT.unix.txt",
+    };
+    static const int want_data[] = { 0, 0, 0, 0x4E, 0xD8, 0x5C4, 0x22 };
+    static const char *const want_entry[] = { "", "", "", "", "blkiointr", "blockio", "" };
+    enum { NFILES = 7, MAXG = 16384, MAXT = 4096, MAXS = 8192 };
+    char path[1024];
+    snprintf(path, sizeof(path), "%s%s", root, files[5]);
+    FILE *probe = fopen(path, "rb");
+    if (!probe) {
+        printf("  SKIPPED: Apple's sources not found under '%s' (set LISA_SOURCE)\n", root);
+        return;
+    }
+    fclose(probe);
+
+    cg_symbol_t *globals = calloc(MAXG, sizeof(cg_symbol_t));
+    type_desc_t *types = calloc(MAXT, sizeof(type_desc_t));
+    cg_proc_sig_t *sigs = calloc(MAXS, sizeof(cg_proc_sig_t));
+    static lex_symbol_t symbols[LEX_MAX_SYMBOLS];
+    int nglobals = 0, ntypes = 0, nsigs = 0, nsymbols = 0, a5_top = 0;
+    /* The units stay allocated: later ones point into their type tables. */
+    codegen_t *units[NFILES];
+    parser_t *parsers[NFILES];
+    char *sources[NFILES];
+    for (int u = 0; u < NFILES; u++) {
+        if (files[u]) {
+            snprintf(path, sizeof(path), "%s%s", root, files[u]);
+            sources[u] = slurp(path);
+        } else {
+            snprintf(path, sizeof(path), "PASLIB");
+            sources[u] = strdup("UNIT PASLIB; INTRINSIC; INTERFACE IMPLEMENTATION END.\n");
+        }
+        parsers[u] = calloc(1, sizeof(parser_t));
+        units[u] = calloc(1, sizeof(codegen_t));
+        if (!sources[u] || !parsers[u] || !units[u] || !globals || !types || !sigs) {
+            CHECK(false, "cannot read %s", path);
+            return;
+        }
+        parser_init(parsers[u], sources[u], path);
+        snprintf(parsers[u]->lex.source_root, sizeof(parsers[u]->lex.source_root), "%s", root);
+        for (int i = 0; i < nsymbols; i++) lexer_define_symbol(&parsers[u]->lex, symbols[i].name, symbols[i].value);
+        parsers[u]->lex.strict_symbols = true;
+        ast_node_t *ast = parser_parse(parsers[u]);
+        CHECK(ast && parsers[u]->num_errors == 0 && parsers[u]->lex.include_failures == 0 &&
+              !parsers[u]->lex.undefined_symbol[0], "%s: %d parse errors, %d missing includes, undefined symbol '%s'",
+              path, parsers[u]->num_errors, parsers[u]->lex.include_failures, parsers[u]->lex.undefined_symbol);
+        if (!ast) return;
+        nsymbols = 0;
+        for (int i = 0; i < parsers[u]->lex.num_symbols && nsymbols < LEX_MAX_SYMBOLS; i++)
+            symbols[nsymbols++] = parsers[u]->lex.symbols[i];
+        codegen_t *cg = units[u];
+        codegen_init(cg);
+        codegen_set_apple_abi(cg);
+        cg->apple_global_top = &a5_top;
+        cg->apple_unit_id = u + 1;
+        cg->apple_iu_number_of = test_iu_table;
+        cg->apple_stack_probe = true;
+        strncpy(cg->current_file, path, sizeof(cg->current_file) - 1);
+        cg->imported_globals = globals;
+        cg->imported_globals_count = nglobals;
+        cg->imported_types = types;
+        cg->imported_types_count = ntypes;
+        cg->imported_proc_sigs = sigs;
+        cg->imported_proc_sigs_count = nsigs;
+        codegen_generate(cg, ast);
+        CHECK(cg->num_errors == 0, "%s: %d codegen errors (first: %s)", ast->name, cg->num_errors,
+              cg->num_errors ? cg->errors[0] : "");
+        CHECK(cg->apple_iu_data_size == want_data[u], "%s: unit data is $%X bytes, Apple's library says $%X",
+              ast->name, cg->apple_iu_data_size, want_data[u]);
+        CHECK(strcmp(cg->apple_unit_entry, want_entry[u]) == 0, "%s: unit entry '%s', want '%s'",
+              ast->name, cg->apple_unit_entry, want_entry[u]);
+        uint32_t covered = 0;
+        bool named = true;
+        for (int i = 0; i < cg->num_seg_extents; i++) {
+            covered += cg->seg_extents[i].end - cg->seg_extents[i].start;
+            if (!cg->seg_extents[i].seg[0]) named = false;
+        }
+        CHECK(covered == cg->code_size && named, "%s: %u of %u bytes of code are in a named segment",
+              ast->name, covered, cg->code_size);
+        for (int i = 0; i < cg->num_globals && nglobals < MAXG; i++)
+            if (!cg->globals[i].is_external && !cg->globals[i].is_forward) globals[nglobals++] = cg->globals[i];
+        for (int i = 0; i < cg->num_types && ntypes < MAXT; i++) types[ntypes++] = cg->types[i];
+        for (int i = 0; i < cg->num_proc_sigs && nsigs < MAXS; i++)
+            if (!cg->proc_sigs[i].owner_scope) sigs[nsigs++] = cg->proc_sigs[i];
+    }
+    CHECK(a5_top == 0, "%d bytes of A5 globals: every variable of the library belongs to an intrinsic unit", a5_top);
+    /* Offsets read out of Apple's compiled code (iospaslib.obj). */
+    static const struct { int unit; const char *name; int offset; } vars[] = {
+        { 3, "pFinishedProc", -0x44 }, { 3, "authorOfUnit", -0x45 }, { 3, "numMethods", -0x26 },
+        { 4, "IORslt", -2 }, { 4, "PConsWindow", -0x1A }, { 4, "PInWindow", -0x1C },
+        { 4, "PInputfile", -0x6E }, { 4, "POutputfile", -0xC0 }, { 4, "PasTerm", -0xC4 },
+        { 5, "initflag", -1 }, { 5, "inputfile", -0x244 }, { 5, "outputfile", -0x488 },
+        { 5, "consoleRefnum", -0x594 }, { 5, "shellProcessid", -0x59A }, { 5, "tracefence", -0x5C4 },
+        { 6, "HerrResult", -0x1A }, { 6, "plinitok", -0x1F }, { 6, "hdebug", -0x22 }, { 6, "heapstart", -0x14 },
+    };
+    for (size_t i = 0; i < sizeof(vars) / sizeof(vars[0]); i++)
+        CHECK(global_offset(units[vars[i].unit], vars[i].name) == vars[i].offset, "%s at -$%X, Apple has it at -$%X",
+              vars[i].name, -global_offset(units[vars[i].unit], vars[i].name), -vars[i].offset);
+    /* blockio's PasTerm.VGotoxy(x, y): unit 102's pointer, PasTerm at -$C4, slice 1 method 3. */
+    static const uint8_t gotoxy[] = { 0x20, 0x6D, 0x03, 0x94, 0x2F, 0x28, 0xFF, 0x3C, 0x4E, 0x95, 0x01, 0x03 };
+    CHECK(code_has(units[5], gotoxy, sizeof(gotoxy)), "blockio does not call PasTerm.VGotoxy the way Apple's code does");
+    /* blkiointr's class-init: PEA -$D4 of unit 102's data, then 2, 10, 4. */
+    static const uint8_t init[] = { 0x20, 0x6D, 0x03, 0x94, 0x48, 0x68, 0xFF, 0x2C,
+                                    0x3F, 0x3C, 0x00, 0x02, 0x3F, 0x3C, 0x00, 0x0A, 0x3F, 0x3C, 0x00, 0x04 };
+    CHECK(code_has(units[4], init, sizeof(init)), "blkiointr's class-init differs from Apple's");
+    for (int u = 0; u < NFILES; u++) {
+        codegen_free(units[u]);
+        free(units[u]);
+        parser_free(parsers[u]);
+        free(parsers[u]);
+        free(sources[u]);
+    }
+    free(globals);
+    free(types);
+    free(sigs);
+}
+
+/* ---- constructs Apple's system.shell needs ----------------------------- */
+
+/* Expected values are what Apple's compiled shell does with the same
+ * source: string assignments move no more than the source holds, a bit
+ * field alone in its byte is the whole byte (HWINT's KeyEvent.key), and
+ * a WITH record is located once even when the body's calls change the
+ * index. */
+static const char *SHELL_PASCAL =
+    "unit t; interface\n"
+    "type e_name = string[32]; s2 = string[2]; s8 = string[8];\n"
+    "     kev = packed record key: 0..127; ascii: char; state: integer end;\n"
+    "     item = record tag, val: integer end;\n"
+    "     port = record bits: array[1..54] of integer end;\n"
+    "var idx: integer; items: array[0..3] of item; pp: ^port;\n"
+    "procedure Lit(var s, t: e_name; var w: s2);\n"
+    "procedure Widen(var big: e_name; var small: s8);\n"
+    "procedure Narrow(var small: s8; var big: e_name);\n"
+    "procedure SetKey(var k: kev);\n"
+    "function GetKey(var k: kev): integer;\n"
+    "procedure WithCall;\n"
+    "procedure WithNested;\n"
+    "procedure Go(x, y: integer);\n"
+    "implementation\n"
+    "procedure Go; begin gotoxy(x, y + 1); new(pp) end;\n"
+    "procedure Lit; begin s := '#'; t := ''; w := 'XX' end;\n"
+    "procedure Widen; begin big := small end;\n"
+    "procedure Narrow; begin small := big end;\n"
+    "procedure SetKey; begin k.key := 6; k.ascii := 'A'; k.state := 258 end;\n"
+    "function GetKey; begin GetKey := k.key end;\n"
+    "procedure Bump; begin idx := idx + 1 end;\n"
+    "procedure WithCall;\n"
+    "begin idx := 1; with items[idx] do begin tag := 11; Bump; val := 22 end end;\n"
+    "procedure WithNested;\n"
+    "var j: integer; loc: array[0..3] of item;\n"
+    "  procedure Step; begin j := j + 1 end;\n"
+    "begin\n"
+    "  j := 0; loc[0].val := 0; loc[1].val := 0;\n"
+    "  with loc[j] do begin Step; val := 33 end;\n"
+    "  items[3].tag := loc[0].val; items[3].val := loc[1].val\n"
+    "end;\n"
+    "end.\n";
+
+static const char *SHELL_HARNESS =
+    "        .PROC   HARNESS\n"
+    "        .REF    LIT,WIDEN,NARROW,SETKEY,GETKEY,WITHCALL,WITHNESTED,GO\n"
+    "        .DEF    %_GOTOXY,%_NEW\n"
+    "        LEA     $7F00,A5\n"
+    "        LEA     $7800,A0\n"
+    "        MOVE.W  #255,D0\n"
+    "FILL    MOVE.B  #$EE,(A0)+\n"
+    "        DBRA    D0,FILL\n"
+    "        PEA     $7800\n"               /* s */
+    "        PEA     $7830\n"               /* t */
+    "        PEA     $7860\n"               /* w */
+    "        JSR     LIT\n"
+    "        MOVE.L  #$03616263,$7880\n"    /* small = 'abc' */
+    "        PEA     $7890\n"
+    "        PEA     $7880\n"
+    "        JSR     WIDEN\n"
+    "        MOVE.L  #$20515253,$78C0\n"    /* big = 32 chars starting 'QRS' */
+    "        PEA     $78B0\n"
+    "        PEA     $78C0\n"
+    "        JSR     NARROW\n"
+    "        PEA     $7870\n"
+    "        JSR     SETKEY\n"
+    "        MOVE.B  #8,$7878\n"            /* an event as LIBHW writes it: key code in the whole byte */
+    "        CLR.W   -(SP)\n"
+    "        PEA     $7878\n"
+    "        JSR     GETKEY\n"
+    "        MOVE.W  (SP)+,$7000\n"
+    "        JSR     WITHCALL\n"
+    "        JSR     WITHNESTED\n"
+    "        MOVE.W  #3,-(SP)\n"
+    "        MOVE.W  #4,-(SP)\n"
+    "        JSR     GO\n"
+    "        MOVE.L  SP,$7004\n"
+    "DONE    BRA.S   DONE\n"
+    /* %_GOTOXY (source-osintpaslib): the X word, then the Y word. */
+    "%_GOTOXY MOVE.L (SP)+,A0\n"
+    "        MOVE.W  (SP)+,$700A\n"
+    "        MOVE.W  (SP)+,$7008\n"
+    "        JMP     (A0)\n"
+    /* %_NEW(var ptr; size: integer), as PASHEAP declares it. */
+    "%_NEW   MOVE.L  (SP)+,A0\n"
+    "        MOVE.W  (SP)+,$700C\n"
+    "        MOVE.L  (SP)+,A1\n"
+    "        MOVE.L  #$00123456,(A1)\n"
+    "        JMP     (A0)\n"
+    "        .END\n";
+
+static void check_shell(uint32_t base) {
+    (void)base;
+    CHECK(r8(0x7800) == 1 && r8(0x7801) == '#' && r8(0x7802) == 0xEE,
+          "s := '#' wrote %02X %02X %02X, want 01 23 and nothing after", r8(0x7800), r8(0x7801), r8(0x7802));
+    CHECK(r8(0x7830) == 0 && r8(0x7831) == 0xEE, "t := '' wrote %02X %02X, want 00 and nothing after",
+          r8(0x7830), r8(0x7831));
+    CHECK(r8(0x7860) == 2 && r8(0x7861) == 'X' && r8(0x7862) == 'X' && r8(0x7863) == 0xEE,
+          "w := 'XX' wrote %02X %02X %02X %02X", r8(0x7860), r8(0x7861), r8(0x7862), r8(0x7863));
+    /* string[32] := string[8] moves the 10 bytes of the source. */
+    CHECK(r32(0x7890) == 0x03616263 && r8(0x7899) == 0xEE && r8(0x789A) == 0xEE,
+          "big := small: %08X, byte 9/10 = %02X %02X (want the source's 10 bytes only)",
+          r32(0x7890), r8(0x7899), r8(0x789A));
+    /* string[8] := string[32] moves the 10 bytes the target has. */
+    CHECK(r32(0x78B0) == 0x20515253 && r8(0x78B9) == 0xEE && r8(0x78BA) == 0xEE,
+          "small := big: %08X, byte 9/10 = %02X %02X", r32(0x78B0), r8(0x78B9), r8(0x78BA));
+    CHECK(r8(0x7870) == 6 && r8(0x7871) == 'A' && r16(0x7872) == 258,
+          "KeyEvent bytes %02X %02X %04X, want 06 41 0102 (key is the whole first byte)",
+          r8(0x7870), r8(0x7871), r16(0x7872));
+    CHECK(r16(OUT) == 8, "k.key read %u from a byte holding 8", r16(OUT));
+    /* items at -18(A5): the WITH kept items[1] although Bump moved idx to 2. */
+    CHECK(r16(0x7F00 - 18 + 4) == 11 && r16(0x7F00 - 18 + 6) == 22 && r16(0x7F00 - 18 + 10) == 0,
+          "with items[idx]: items[1] = (%u, %u), items[2].val = %u; want (11, 22), 0",
+          r16(0x7F00 - 18 + 4), r16(0x7F00 - 18 + 6), r16(0x7F00 - 18 + 10));
+    CHECK(r16(0x7F00 - 18 + 12) == 33 && r16(0x7F00 - 18 + 14) == 0,
+          "with loc[j] and a nested routine changing j: loc[0].val = %u, loc[1].val = %u; want 33, 0",
+          r16(0x7F00 - 18 + 12), r16(0x7F00 - 18 + 14));
+    /* Apple's shell: MOVE.W x,-(SP) ; MOVE.W y,-(SP) ; %_GOTOXY, and for
+     * New(myPort): PEA myPort ; MOVE.W #108,-(SP) ; %_NEW. pp is at -22(A5). */
+    CHECK(r16(OUT + 8) == 3 && r16(OUT + 10) == 5, "gotoxy(3, 4 + 1) passed X=%u Y=%u", r16(OUT + 8), r16(OUT + 10));
+    CHECK(r16(OUT + 12) == 108 && r32(0x7F00 - 22) == 0x123456,
+          "new(pp) passed size %u and stored $%X through its first argument; want 108, $123456",
+          r16(OUT + 12), r32(0x7F00 - 22));
+    CHECK(r32(OUT + 4) == STACK, "stack not balanced (SP=$%X)", r32(OUT + 4));
+}
+
+static bool has_reloc(const codegen_t *cg, const char *sym) {
+    for (int i = 0; i < cg->num_relocs; i++)
+        if (strcmp(cg->relocs[i].symbol, sym) == 0) return true;
+    return false;
+}
+
+/* Stand-ins for the runtime a main program needs. %_CAT as documented in
+ * source-osintpaslib: the N source addresses, the result address, N. */
+static const char *MAIN_HARNESS =
+    "        .PROC   HARNESS\n"
+    "        .REF    MAINENTR\n"
+    "        .DEF    %_BEGIN,%_INIT,%_TERM,%_END,%_CAT\n"
+    "        CLR.L   -(SP)\n"
+    "        CLR.L   -(SP)\n"
+    "        MOVE.L  #$400,-(SP)\n"         /* becomes 16(A5): bytes of globals */
+    "        CLR.L   -(SP)\n"
+    "        CLR.L   -(SP)\n"
+    "        JSR     MAINENTR\n"
+    "        MOVE.L  SP,$7010\n"
+    "DONE    BRA.S   DONE\n"
+    "%_BEGIN\n"
+    "%_INIT\n"
+    "%_TERM\n"
+    "%_END   RTS\n"
+    "%_CAT   MOVE.L  (SP)+,A2\n"
+    "        MOVE.W  (SP)+,D2\n"
+    "        MOVE.L  (SP)+,A1\n"
+    "        MOVE.W  D2,D1\n"
+    "        LSL.W   #2,D1\n"
+    "        LEA     0(SP,D1.W),A3\n"
+    "        CLR.W   D3\n"
+    "        LEA     1(A1),A4\n"
+    "CATNEXT MOVE.L  -(A3),A0\n"
+    "        CLR.W   D0\n"
+    "        MOVE.B  (A0)+,D0\n"
+    "        ADD.W   D0,D3\n"
+    "        BRA.S   CATTEST\n"
+    "CATCOPY MOVE.B  (A0)+,(A4)+\n"
+    "CATTEST DBRA    D0,CATCOPY\n"
+    "        SUBQ.W  #1,D2\n"
+    "        BNE.S   CATNEXT\n"
+    "        MOVE.B  D3,(A1)\n"
+    "        ADDA.W  D1,SP\n"
+    "        JMP     (A2)\n"
+    "        .END\n";
+
+/* WITH and CONCAT in a main program body: it has no frame, so their
+ * temporaries are hidden program variables below A5. */
+static const char *MAIN_PASCAL =
+    "program t;\n"
+    "type rec = record a, b: integer end; pi = ^integer; str = string[40];\n"
+    "var i: integer; arr: array[0..3] of rec; s, u: str; out: pi;\n"
+    "procedure Bump; begin i := i + 1 end;\n"
+    "procedure Take(x: str); begin out := pointer(28680); out^ := length(x) end;\n"
+    "begin\n"
+    "  i := 1; arr[2].b := 0;\n"
+    "  with arr[i] do begin a := 5; Bump; b := 7 end;\n"
+    "  out := pointer(28672); out^ := arr[1].a * 100 + arr[1].b;\n"
+    "  out := pointer(28674); out^ := arr[2].b;\n"
+    "  s := 'ab'; u := concat(s, 'cd', s);\n"
+    "  out := pointer(28676); out^ := length(u);\n"
+    "  out := pointer(28678); out^ := ord(u[6]);\n"
+    "  Take(concat(u, '!'))\n"
+    "end.\n";
+
+static void check_main(uint32_t base) {
+    (void)base;
+    CHECK(r16(OUT) == 507, "main-body WITH: arr[1] gives %u, want 507", r16(OUT));
+    CHECK(r16(OUT + 2) == 0, "main-body WITH wrote arr[2].b = %u", r16(OUT + 2));
+    CHECK(r16(OUT + 4) == 6 && r16(OUT + 6) == 'b', "main-body CONCAT: length %u, last char %u; want 6, 'b'",
+          r16(OUT + 4), r16(OUT + 6));
+    CHECK(r16(OUT + 8) == 7, "CONCAT as an argument in the main body: length %u, want 7", r16(OUT + 8));
+    CHECK(r32(OUT + 16) == STACK - 20, "main program left SP=$%X, want $%X", r32(OUT + 16), STACK - 20);
+}
+
+/* One compile pass of MAIN_PASCAL; `first` is the earlier pass, if any. */
+static codegen_t *compile_main_pass(parser_t *p, int *global_top, codegen_t *first) {
+    parser_init(p, MAIN_PASCAL, "prog");
+    ast_node_t *ast = parser_parse(p);
+    codegen_t *cg = calloc(1, sizeof(codegen_t));
+    codegen_init(cg);
+    codegen_set_apple_abi(cg);
+    cg->apple_global_top = global_top;
+    cg->apple_unit_id = 1;
+    cg->apple_main_program = true;
+    if (first) {
+        cg->imported_globals = first->globals;
+        cg->imported_globals_count = first->num_globals;
+    }
+    strncpy(cg->current_file, "prog", sizeof(cg->current_file) - 1);
+    if (ast) codegen_generate(cg, ast);
+    return cg;
+}
+
+static void test_shell_constructs(void) {
+    printf("test_shell_constructs\n");
+    linker_t *lk = build(SHELL_HARNESS, SHELL_PASCAL);
+    if (lk) run_both(lk, check_shell);
+
+    parser_t p;
+    codegen_t *cg = compile_only(
+        "unit t; interface implementation\n"
+        "procedure P; begin halt end;\n"
+        "end.\n", &p);
+    CHECK(cg->num_errors == 0, "%d codegen errors", cg->num_errors);
+    /* Apple's heapError: a call of %_HALT with nothing pushed. */
+    static const uint8_t spin[] = { 0x60, 0xFC };
+    CHECK(has_reloc(cg, "%_HALT") && !code_has(cg, spin, sizeof(spin)), "HALT does not call %%_HALT");
+    codegen_free(cg);
+    free(cg);
+    parser_free(&p);
+    expect_compile_error("NEW with variant tags",
+        "unit t; interface implementation\n"
+        "type r = record case boolean of true: (a: integer); false: (b: longint) end;\n"
+        "var q: ^r;\n"
+        "procedure P; begin new(q, true) end;\n"
+        "end.\n");
+    expect_compile_error("a literal longer than the string it is assigned to",
+        "unit t; interface implementation\n"
+        "var s: string[2];\n"
+        "procedure P; begin s := 'abc' end;\n"
+        "end.\n");
+
+    /* Two passes, as the build makes them: the second finds the temporaries
+     * where the first put them and allocates nothing more. */
+    parser_t p1, p2;
+    int top = 0;
+    codegen_t *c1 = compile_main_pass(&p1, &top, NULL);
+    int top1 = top;
+    codegen_t *c2 = compile_main_pass(&p2, &top, c1);
+    CHECK(c1->num_errors == 0 && c2->num_errors == 0, "main program: %d and %d codegen errors",
+          c1->num_errors, c2->num_errors);
+    /* i, arr, s, u, out = 2 + 16 + 42 + 42 + 4; then one WITH address and two 256-byte strings. */
+    CHECK(top1 == 106 + 4 + 256 + 256, "main-body temporaries: %d bytes of globals, want %d", top1, 106 + 4 + 512);
+    CHECK(top == top1, "the second pass allocated %d more bytes of globals", top - top1);
+    CHECK(c1->code_size == c2->code_size && memcmp(c1->code, c2->code, c1->code_size) == 0,
+          "the two passes generated different code");
+    /* The WITH address is kept below A5: MOVE.L A0,-110(A5). */
+    static const uint8_t with_store[] = { 0x2B, 0x48, 0xFF, 0x92 };
+    CHECK(code_has(c2, with_store, sizeof(with_store)), "no MOVE.L A0,-110(A5) for the main body's WITH");
+    if (c2->num_errors == 0 && c2->program_entry >= 0) {
+        lk = calloc(1, sizeof(linker_t));
+        linker_init(lk);
+        lk->position_independent = true;
+        cg_symbol_t *syms = calloc((size_t)c2->num_globals + 1, sizeof(cg_symbol_t));
+        memcpy(syms, c2->globals, (size_t)c2->num_globals * sizeof(cg_symbol_t));
+        strcpy(syms[c2->num_globals].name, "MAINENTR");
+        syms[c2->num_globals].offset = c2->program_entry;
+        bool ok = load_asm(lk, "harness", MAIN_HARNESS, true) &&
+                  linker_load_codegen(lk, "prog", c2->code, c2->code_size, syms, c2->num_globals + 1,
+                                      c2->relocs, c2->num_relocs);
+        if (ok) lk->modules[lk->num_modules - 1]->is_program = true;
+        ok = ok && load_asm(lk, "runtime", RUNTIME_ASM, true) && linker_link(lk);
+        CHECK(ok, "main program did not link (%d errors)", linker_get_error_count(lk));
+        free(syms);
+        if (ok) run_both(lk, check_main);
+        else { linker_free(lk); free(lk); }
+    }
+    codegen_free(c1); free(c1); parser_free(&p1);
+    codegen_free(c2); free(c2); parser_free(&p2);
+}
+
+/* ---- gap-fill routines (gapfill/LIBPL) --------------------------------- */
+
+static char *read_text(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) { CHECK(false, "cannot open %s (run the tests from the repo root)", path); return NULL; }
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    rewind(f);
+    char *text = calloc((size_t)n + 1, 1);
+    if (fread(text, 1, (size_t)n, f) != (size_t)n) { CHECK(false, "short read of %s", path); }
+    fclose(f);
+    return text;
+}
+
+static linker_t *link_asm(const char *a_name, const char *a, const char *b_name, const char *b) {
+    linker_t *lk = calloc(1, sizeof(linker_t));
+    linker_init(lk);
+    lk->position_independent = true;
+    bool ok = load_asm(lk, a_name, a, true);
+    if (ok) lk->modules[0]->is_program = true;
+    if (!ok || (b && !load_asm(lk, b_name, b, true)) || !linker_link(lk)) {
+        CHECK(false, "%s: build failed (%d link errors)", a_name, linker_get_error_count(lk));
+        linker_free(lk);
+        free(lk);
+        return NULL;
+    }
+    return lk;
+}
+
+static void check_pwrii(uint32_t base) {
+    (void)base;
+    static const int32_t want[] = { 243, 1, -8, 0, 1, 7, 1024, 16 };
+    for (int i = 0; i < 8; i++)
+        CHECK((int32_t)r32(OUT + 4 * (uint32_t)i) == want[i], "%%I_PWRII case %d = %d, want %d",
+              i, (int32_t)r32(OUT + 4 * (uint32_t)i), want[i]);
+    CHECK(r32(OUT + 32) == STACK, "%%I_PWRII left SP at $%X, want $%X", r32(OUT + 32), STACK);
+    CHECK(r32(OUT + 36) == 0x11111111 && r32(OUT + 40) == 0x22222222 && r32(OUT + 44) == 0x33333333,
+          "%%I_PWRII changed D0-D2: %08X %08X %08X", r32(OUT + 36), r32(OUT + 40), r32(OUT + 44));
+}
+
+/* Our %I_PWRII against stub multiply/divide with Apple's stack interface. */
+static void test_gapfill_pwrii(void) {
+    printf("test_gapfill_pwrii\n");
+    char *body = read_text("gapfill/LIBPL/LIBPL-PWRII.TEXT");
+    if (!body) return;
+    static const struct { int base, exp; } cases[] = {
+        {3, 5}, {2, 0}, {-2, 3}, {2, -1}, {1, -3}, {7, 1}, {2, 10}, {-4, 2} };
+    char src[8192];
+    int n = snprintf(src, sizeof(src),
+        "        .PROC   MATH\n"
+        "        MOVE.L  #$11111111,D0\n"
+        "        MOVE.L  #$22222222,D1\n"
+        "        MOVE.L  #$33333333,D2\n");
+    for (int i = 0; i < 8; i++)
+        n += snprintf(src + n, sizeof(src) - (size_t)n,
+            "        MOVE.L  #%d,-(SP)\n"
+            "        MOVE.L  #%d,-(SP)\n"
+            "        JSR     %%I_PWRII\n"
+            "        MOVE.L  (SP)+,$%X\n", cases[i].base, cases[i].exp, OUT + 4 * i);
+    n += snprintf(src + n, sizeof(src) - (size_t)n,
+        "        MOVE.L  SP,$%X\n"
+        "        MOVE.L  D0,$%X\n"
+        "        MOVE.L  D1,$%X\n"
+        "        MOVE.L  D2,$%X\n"
+        "PARK    BRA.S   PARK\n"
+        "%%I_MUL4 MOVE.L  D0,-(SP)\n"
+        "        MOVE.L  8(SP),D0\n"
+        "        MULS    14(SP),D0\n"
+        "        MOVE.L  D0,12(SP)\n"
+        "        MOVE.L  (SP)+,D0\n"
+        "        MOVE.L  (SP)+,(SP)\n"
+        "        RTS\n"
+        "%%I_DIV4 MOVE.L  D0,-(SP)\n"
+        "        MOVE.L  12(SP),D0\n"
+        "        DIVS    10(SP),D0\n"
+        "        EXT.L   D0\n"
+        "        MOVE.L  D0,12(SP)\n"
+        "        MOVE.L  (SP)+,D0\n"
+        "        MOVE.L  (SP)+,(SP)\n"
+        "        RTS\n", OUT + 32, OUT + 36, OUT + 40, OUT + 44);
+    snprintf(src + n, sizeof(src) - (size_t)n, "%s", body);
+    free(body);
+    linker_t *lk = link_asm("pwrii", src, NULL, NULL);
+    if (lk) run_both(lk, check_pwrii);
+}
+
+static void check_pasmem(uint32_t base) {
+    (void)base;
+    CHECK(r32(OUT) == 0x00123456, "%%_MEMAV returned %08X, want 00123456", r32(OUT));
+    CHECK(r16(OUT + 4) == 6153, "%%_HEAPRES returned %d, want 6153", r16(OUT + 4));
+    CHECK(r32(OUT + 6) == STACK, "PASMEM left SP at $%X, want $%X", r32(OUT + 6), STACK);
+    CHECK(r32(OUT + 10) == 0x44444444 && r32(OUT + 14) == 0x00005555,
+          "PASMEM did not preserve registers: D3=%08X A2=%08X", r32(OUT + 10), r32(OUT + 14));
+}
+
+/* Our %_MEMAV/%_HEAPRES: result appears on the stack, registers survive
+ * Pascal callees that clobber them. */
+static void test_gapfill_pasmem(void) {
+    printf("test_gapfill_pasmem\n");
+    char *body = read_text("gapfill/LIBPL/LIBPL-PASMEM.TEXT");
+    if (!body) return;
+    char harness[2048];
+    snprintf(harness, sizeof(harness),
+        "        .PROC   HARNESS\n"
+        "        .DEF    %%_PHWORD,%%_HHEAPR\n"
+        "        .REF    %%_MEMAV,%%_HEAPRE\n"
+        "        MOVE.L  #$44444444,D3\n"
+        "        MOVE.L  #$5555,A2\n"
+        "        JSR     %%_MEMAV\n"
+        "        MOVE.L  (SP)+,$%X\n"
+        "        JSR     %%_HEAPRE\n"
+        "        MOVE.W  (SP)+,$%X\n"
+        "        MOVE.L  SP,$%X\n"
+        "        MOVE.L  D3,$%X\n"
+        "        MOVE.L  A2,$%X\n"
+        "PARK    BRA.S   PARK\n"
+        "%%_PHWORD MOVE.L #$123456,4(SP)\n"
+        "        MOVEQ   #0,D3\n"
+        "        SUBA.L  A2,A2\n"
+        "        RTS\n"
+        "%%_HHEAPR MOVE.W #6153,4(SP)\n"
+        "        MOVEQ   #0,D3\n"
+        "        SUBA.L  A2,A2\n"
+        "        RTS\n"
+        "        .END\n", OUT, OUT + 4, OUT + 6, OUT + 10, OUT + 14);
+    linker_t *lk = link_asm("harness", harness, "pasmem", body);
+    free(body);
+    if (lk) run_both(lk, check_pasmem);
+}
+
 int main(void) {
+    test_shell_constructs();
+    test_intrinsic_unit_and_class();
+    test_library_constructs();
+    test_iospaslib_units();
     test_asm_apple_assembler_rules();
     test_size_peepholes();
     test_longint_index_odd_element();
@@ -1887,6 +2882,8 @@ int main(void) {
     test_asm_apple_mode_fixes();
     test_boot_miscompiles();
     test_asm_boot_fixes();
+    test_gapfill_pwrii();
+    test_gapfill_pasmem();
     if (failures) {
         printf("%d failure(s)\n", failures);
         return 1;

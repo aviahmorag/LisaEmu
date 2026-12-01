@@ -241,6 +241,7 @@ static ast_node_t *parse_statement(parser_t *p);
 static ast_node_t *parse_type(parser_t *p);
 static void parse_declarations(parser_t *p, ast_node_t *parent);
 static ast_node_t *parse_compound_statement(parser_t *p);
+static ast_node_t *parse_param_list(parser_t *p);
 
 /* ========================================================================
  * Expression parser (precedence climbing)
@@ -351,6 +352,12 @@ static ast_node_t *parse_factor(parser_t *p) {
                 /* Function/procedure call */
                 ast_node_t *call = ast_new(AST_FUNC_CALL, n->line);
                 strncpy(call->name, n->name, sizeof(call->name) - 1);
+                if (n->type == AST_FIELD_ACCESS && n->num_children == 1) {
+                    /* obj.Method(args): keep the object as child 0. */
+                    strncpy(call->str_val, "METHOD", sizeof(call->str_val) - 1);
+                    ast_add_child(call, n->children[0]);
+                    n->num_children = 0;
+                }
                 ast_free(n);
                 if (!check(p, TOK_RPAREN)) {
                     do {
@@ -662,6 +669,12 @@ static ast_node_t *parse_statement(parser_t *p) {
         /* Bare identifier = procedure call with no args */
         ast_node_t *call = ast_new(AST_CALL, lhs->line);
         strncpy(call->name, lhs->name, sizeof(call->name) - 1);
+        if (lhs->type == AST_FIELD_ACCESS && lhs->num_children == 1) {
+            /* obj.Method: keep the object as child 0. */
+            strncpy(call->str_val, "METHOD", sizeof(call->str_val) - 1);
+            ast_add_child(call, lhs->children[0]);
+            lhs->num_children = 0;
+        }
         ast_free(lhs);
         return call;
     }
@@ -681,6 +694,100 @@ static ast_node_t *parse_statement(parser_t *p) {
 /* ========================================================================
  * Type parser
  * ======================================================================== */
+
+/* The variant part of a record, collected flat: `fields` in source order,
+ * `arm_start` the index where each parenthesized arm begins. `path` is the
+ * chain of arm ids (unique within the record) enclosing the current field;
+ * it is written to each field's str_val so a layout that honors nesting
+ * can rebuild it. */
+typedef struct {
+    ast_node_t *fields[256];
+    int num_fields;
+    int arm_start[64];
+    int num_arms;
+    int next_arm_id;
+    char path[8];
+} variant_parse_t;
+
+/* Parse `[tag :] type OF arm; arm; ...` after CASE. At depth 0 the tag is
+ * added to the record `n`; a nested CASE's tag is a field of the enclosing
+ * arm, marked int_val = 1 (the legacy layout never had it and skips it). */
+static void parse_variant_part(parser_t *p, ast_node_t *n, variant_parse_t *vp, int depth) {
+    if (CURTYPE(p) == TOK_IDENT) {
+        /* Tagged form is `IDENT COLON TYPE OF`, untagged `TYPE OF`. */
+        token_t peek = lexer_peek(&p->lex);
+        if (peek.type == TOK_COLON) {
+            ast_node_t *tag_field = ast_new(AST_FIELD, p->lex.line);
+            strncpy(tag_field->name, CUR(p).str_val, sizeof(tag_field->name) - 1);
+            advance(p); /* consume tag ident */
+            advance(p); /* consume ':' */
+            ast_add_child(tag_field, parse_type(p));
+            if (depth == 0) {
+                ast_add_child(n, tag_field);
+            } else {
+                tag_field->int_val = 1;
+                memcpy(tag_field->str_val, vp->path, (size_t)depth);
+                if (vp->num_fields < 256) vp->fields[vp->num_fields++] = tag_field;
+            }
+        }
+    }
+    /* Skip remaining discriminant type tokens up to OF */
+    while (!check(p, TOK_OF) && !check(p, TOK_END) && !check(p, TOK_EOF) && !BAILED(p))
+        advance(p);
+    match(p, TOK_OF);
+
+    while (!check(p, TOK_END) && !check(p, TOK_EOF) && !BAILED(p)) {
+        /* Skip variant labels: const [, const]... : */
+        while (!check(p, TOK_COLON) && !check(p, TOK_END) && !check(p, TOK_EOF) &&
+               !(depth > 0 && check(p, TOK_RPAREN)) && !BAILED(p))
+            advance(p);
+        if (!match(p, TOK_COLON)) break;
+
+        /* Variant arm fields in parentheses: (field1: type1; ...) */
+        if (match(p, TOK_LPAREN)) {
+            if (vp->num_arms < 64)
+                vp->arm_start[vp->num_arms++] = vp->num_fields;
+            if (depth < (int)sizeof(vp->path) - 1) vp->path[depth] = (char)(++vp->next_arm_id);
+            while (!check(p, TOK_RPAREN) && !check(p, TOK_CASE) &&
+                   !check(p, TOK_END) && !check(p, TOK_EOF) && !BAILED(p)) {
+                /* Parse field: name[, name] : type */
+                if (CURTYPE(p) == TOK_IDENT) {
+                    ast_node_t *field = ast_new(AST_FIELD, p->lex.line);
+                    strncpy(field->name, CUR(p).str_val, sizeof(field->name) - 1);
+                    advance(p);
+                    while (match(p, TOK_COMMA)) {
+                        strncat(field->name, ",", sizeof(field->name) - strlen(field->name) - 1);
+                        if (CURTYPE(p) == TOK_IDENT) {
+                            strncat(field->name, CUR(p).str_val, sizeof(field->name) - strlen(field->name) - 1);
+                            advance(p);
+                        }
+                    }
+                    if (match(p, TOK_COLON)) {
+                        ast_add_child(field, parse_type(p));
+                    }
+                    memcpy(field->str_val, vp->path, (size_t)depth + 1);
+                    if (vp->num_fields < 256)
+                        vp->fields[vp->num_fields++] = field;
+                    match(p, TOK_SEMICOLON);
+                } else {
+                    advance(p); /* skip unexpected tokens */
+                }
+            }
+            if (match(p, TOK_CASE)) {
+                if (depth + 1 >= (int)sizeof(vp->path) - 1)
+                    parser_error(p, "variant parts nested too deeply");
+                else
+                    parse_variant_part(p, n, vp, depth + 1);
+            }
+            vp->path[depth] = '\0';
+            match(p, TOK_RPAREN);
+        } else {
+            /* No parentheses — skip to next variant or END */
+        }
+        match(p, TOK_SEMICOLON);
+    }
+}
+
 
 static ast_node_t *parse_type(parser_t *p) {
     if (BAILED(p)) return ast_new(AST_TYPE_IDENT, p->lex.line);
@@ -732,117 +839,29 @@ static ast_node_t *parse_type(parser_t *p) {
         }
         /* Variant part (CASE tag OF ...) */
         if (match(p, TOK_CASE)) {
-            /* CASE [tag :] type OF variant_list
-             * Parse variant fields so the record gets correct sizing.
-             * We collect all fields from all variants — this may overcount
-             * (variants overlap in memory) but never undercounts, which is
-             * critical: undercounting causes LINK A6,#0 → stack corruption.
-             *
-             * P82b: emit the TAG field as a regular fixed field before the
-             * variant region. Without it, kernel code like
-             * `if next_sdb^.sdbtype = free` compiles to a field lookup that
-             * misses (codesdb has no "sdbtype" field in our record) and
-             * field_off defaults to 0 — silently comparing memchain.fwd_link
-             * bytes against the enum ordinal and sending CLEAR_SPACE's
-             * inner while loop into infinite spin. */
-            if (CURTYPE(p) == TOK_IDENT) {
-                /* Peek one token: tag form is `IDENT COLON TYPE OF`, untagged
-                 * is `TYPE OF` (one IDENT then OF). lexer_peek fills lookahead
-                 * without consuming the current token. */
-                token_t peek = lexer_peek(&p->lex);
-                if (peek.type == TOK_COLON) {
-                    ast_node_t *tag_field = ast_new(AST_FIELD, p->lex.line);
-                    strncpy(tag_field->name, CUR(p).str_val, sizeof(tag_field->name) - 1);
-                    advance(p); /* consume tag ident */
-                    advance(p); /* consume ':' */
-                    ast_add_child(tag_field, parse_type(p));
-                    ast_add_child(n, tag_field);
-                }
-            }
-            /* Skip remaining discriminant type tokens up to OF */
-            while (!check(p, TOK_OF) && !check(p, TOK_END) && !check(p, TOK_EOF) && !BAILED(p))
-                advance(p);
-            match(p, TOK_OF);
+            /* The tag is a regular fixed field before the variant region
+             * (P82b: `next_sdb^.sdbtype` must be found by name). */
+            variant_parse_t vp;
+            memset(&vp, 0, sizeof(vp));
+            parse_variant_part(p, n, &vp, 0);
 
-            /* Emit a sentinel marker before the variant fields so the type
-             * builder knows the variant region starts here (and can lay out
-             * arms with overlapping offsets). */
+            /* Sentinels mark the variant region and its arms so the type
+             * builder can overlap them. The list is flat: a nested CASE's
+             * arms follow their enclosing arm (the legacy layout depends on
+             * exactly that); each field's own nesting is in its str_val. */
             ast_node_t *vbeg = ast_new(AST_FIELD, p->lex.line);
             strncpy(vbeg->name, "__variant_begin__", sizeof(vbeg->name) - 1);
             ast_add_child(n, vbeg);
-
-            /* Collect fields from ALL variant arms and add them to the
-             * record. Different arms overlap in memory at the same starting
-             * offset (the "variant offset" = sum of fixed fields). Type
-             * descriptors downstream don't model overlap, but the codegen
-             * needs to find every variant field by name — otherwise code
-             * like `with rec do begin freechain.fwd_link := ... end`
-             * silently drops stores when `freechain` is in a smaller arm.
-             * Correct Pascal layout sets the overlap offset per arm; our
-             * compromise is to mark variant fields with a flag so the
-             * offset-assignment pass can reset them to the variant offset.
-             * For now we just emit them all and rely on the first arm
-             * providing the most relevant layout. */
-            ast_node_t *all_variant_fields[256];
-            int num_variant_fields = 0;
-            int arm_start_indices[64]; /* index in all_variant_fields where each arm begins */
-            int num_arms = 0;
-
-            while (!check(p, TOK_END) && !check(p, TOK_EOF) && !BAILED(p)) {
-                /* Skip variant labels: const [, const]... : */
-                while (!check(p, TOK_COLON) && !check(p, TOK_END) && !check(p, TOK_EOF) && !BAILED(p))
-                    advance(p);
-                if (!match(p, TOK_COLON)) break;
-
-                /* Variant arm fields in parentheses: (field1: type1; ...) */
-                if (match(p, TOK_LPAREN)) {
-                    if (num_arms < 64)
-                        arm_start_indices[num_arms++] = num_variant_fields;
-                    while (!check(p, TOK_RPAREN) && !check(p, TOK_CASE) &&
-                           !check(p, TOK_END) && !check(p, TOK_EOF) && !BAILED(p)) {
-                        /* Parse field: name[, name] : type */
-                        if (CURTYPE(p) == TOK_IDENT) {
-                            ast_node_t *field = ast_new(AST_FIELD, p->lex.line);
-                            strncpy(field->name, CUR(p).str_val, sizeof(field->name) - 1);
-                            advance(p);
-                            while (match(p, TOK_COMMA)) {
-                                strncat(field->name, ",", sizeof(field->name) - strlen(field->name) - 1);
-                                if (CURTYPE(p) == TOK_IDENT) {
-                                    strncat(field->name, CUR(p).str_val, sizeof(field->name) - strlen(field->name) - 1);
-                                    advance(p);
-                                }
-                            }
-                            if (match(p, TOK_COLON)) {
-                                ast_add_child(field, parse_type(p));
-                            }
-                            if (num_variant_fields < 256)
-                                all_variant_fields[num_variant_fields++] = field;
-                            match(p, TOK_SEMICOLON);
-                        } else {
-                            advance(p); /* skip unexpected tokens */
-                        }
-                    }
-                    match(p, TOK_RPAREN);
-                } else {
-                    /* No parentheses — skip to next variant or END */
-                }
-                match(p, TOK_SEMICOLON);
-            }
-
-            /* Add variant-arm fields, with __variant_arm__ sentinels
-             * between arms so the type builder can reset offset to the
-             * variant start at each arm boundary (proper Pascal variant
-             * record layout — arms overlap in memory). */
-            for (int ai = 0; ai < num_arms; ai++) {
-                int arm_begin = arm_start_indices[ai];
-                int arm_end = (ai + 1 < num_arms) ? arm_start_indices[ai + 1] : num_variant_fields;
+            for (int ai = 0; ai < vp.num_arms; ai++) {
+                int arm_begin = vp.arm_start[ai];
+                int arm_end = (ai + 1 < vp.num_arms) ? vp.arm_start[ai + 1] : vp.num_fields;
                 if (ai > 0) {
                     ast_node_t *vsep = ast_new(AST_FIELD, p->lex.line);
                     strncpy(vsep->name, "__variant_arm__", sizeof(vsep->name) - 1);
                     ast_add_child(n, vsep);
                 }
                 for (int fi = arm_begin; fi < arm_end; fi++)
-                    ast_add_child(n, all_variant_fields[fi]);
+                    ast_add_child(n, vp.fields[fi]);
             }
             ast_node_t *vend = ast_new(AST_FIELD, p->lex.line);
             strncpy(vend->name, "__variant_end__", sizeof(vend->name) - 1);
@@ -866,36 +885,25 @@ static ast_node_t *parse_type(parser_t *p) {
             if (check(p, TOK_END)) break;
 
             if (check(p, TOK_PROCEDURE) || check(p, TOK_FUNCTION)) {
-                /* Method declaration in class */
+                /* Method declaration: its full signature, then an optional
+                 * ABSTRACT / OVERRIDE / DEFAULT attribute kept in str_val. */
                 bool is_func = check(p, TOK_FUNCTION);
                 advance(p);
                 ast_node_t *m = ast_new(is_func ? AST_FUNC_DECL : AST_PROC_DECL, p->lex.line);
-                /* Method name: ClassName.MethodName */
                 strncpy(m->name, CUR(p).str_val, sizeof(m->name) - 1);
                 advance(p);
-
-                /* Parameters */
-                if (check(p, TOK_LPAREN)) {
-                    /* Skip params for class declaration (they're just signatures) */
-                    int depth = 1;
-                    advance(p);
-                    while (depth > 0 && !check(p, TOK_EOF)) {
-                        if (check(p, TOK_LPAREN)) depth++;
-                        if (check(p, TOK_RPAREN)) depth--;
-                        if (depth > 0) advance(p);
-                    }
-                    match(p, TOK_RPAREN);
-                }
-
-                /* Return type for functions */
-                if (is_func && match(p, TOK_COLON)) {
-                    advance(p); /* skip return type name */
-                }
-
+                if (check(p, TOK_LPAREN))
+                    ast_add_child(m, parse_param_list(p));
+                if (is_func && match(p, TOK_COLON))
+                    ast_add_child(m, parse_type(p));
                 match(p, TOK_SEMICOLON);
-                /* OVERRIDE keyword */
-                match_ident(p, "OVERRIDE");
-                match(p, TOK_SEMICOLON);
+                static const char *const attrs[] = { "ABSTRACT", "OVERRIDE", "DEFAULT" };
+                for (int ai = 0; ai < 3; ai++) {
+                    if (!match_ident(p, attrs[ai])) continue;
+                    strncpy(m->str_val, attrs[ai], sizeof(m->str_val) - 1);
+                    match(p, TOK_SEMICOLON);
+                    break;
+                }
 
                 ast_add_child(n, m);
             } else if (check(p, TOK_IDENT)) {
@@ -1293,10 +1301,25 @@ static void parse_methods_section(parser_t *p, ast_node_t *parent) {
         } else if (check(p, TOK_FUNCTION)) {
             advance(p);
             parse_proc_or_func(p, methods, true);
+        } else if (check(p, TOK_BEGIN)) {
+            /* The class's creation block: BEGIN ... (the END below closes it). */
+            ast_node_t *init = ast_new(AST_BLOCK, p->lex.line);
+            advance(p);
+            while (!check(p, TOK_END) && !check(p, TOK_EOF) && !BAILED(p)) {
+                ast_add_child(init, parse_statement(p));
+                match(p, TOK_SEMICOLON);
+            }
+            ast_add_child(methods, init);
+            break;
         } else {
             /* Might be stray directives or other declarations */
             advance(p);
         }
+    }
+    /* `END;` closes the METHODS block; the unit's own `END.` is not ours. */
+    if (check(p, TOK_END) && lexer_peek(&p->lex).type == TOK_SEMICOLON) {
+        advance(p);
+        advance(p);
     }
     ast_add_child(parent, methods);
 }
@@ -1318,8 +1341,12 @@ static ast_node_t *parse_unit(parser_t *p) {
     if (CURTYPE(p) == TOK_IDENT &&
         strncasecmp(CUR(p).str_val, "INTRINSIC", 9) == 0) {
         advance(p);
-        /* Skip optional qualifier (SHARED, RESIDENT, etc.) */
-        while (CURTYPE(p) == TOK_IDENT) advance(p);
+        /* int_val: 1 = INTRINSIC, 2 = INTRINSIC SHARED. */
+        unit->int_val = 1;
+        while (CURTYPE(p) == TOK_IDENT) {
+            if (strcasecmp(CUR(p).str_val, "SHARED") == 0) unit->int_val = 2;
+            advance(p);
+        }
         match(p, TOK_SEMICOLON);
     }
 
@@ -1347,6 +1374,7 @@ static ast_node_t *parse_unit(parser_t *p) {
         while (check(p, TOK_METHODS) && !BAILED(p)) {
             advance(p); /* consume METHODS */
             parse_methods_section(p, impl);
+            parse_declarations(p, impl);
         }
 
         ast_add_child(unit, impl);
@@ -1446,15 +1474,28 @@ ast_node_t *parser_parse(parser_t *p) {
     /* Get first token */
     advance(p);
 
-    skip_directives(p, NULL);
+    /* A {$S segment} ahead of the UNIT/PROGRAM header still applies to the
+     * code that follows (libpl-PASHEAP): the last one is kept in the
+     * root's str_val. */
+    ast_node_t *leading = ast_new(AST_FRAGMENT, p->lex.line);
+    char leading_segment[sizeof(leading->str_val)] = "";
+    skip_directives(p, leading);
+    for (int i = 0; i < leading->num_children; i++) {
+        const char *d = leading->children[i]->str_val;
+        if (d[0] == '$' && (d[1] == 'S' || d[1] == 's') && (d[2] == ' ' || d[2] == '\t'))
+            snprintf(leading_segment, sizeof(leading_segment), "%s", d);
+    }
+    ast_free(leading);
 
     if (check(p, TOK_EOF)) {
         /* Empty file (e.g., only {$SETC} directives) — not an error */
         p->root = ast_new(AST_FRAGMENT, p->lex.line);
     } else if (match(p, TOK_UNIT)) {
         p->root = parse_unit(p);
+        memcpy(p->root->str_val, leading_segment, sizeof(leading_segment));
     } else if (match(p, TOK_PROGRAM)) {
         p->root = parse_program(p);
+        memcpy(p->root->str_val, leading_segment, sizeof(leading_segment));
     } else if (check(p, TOK_PROCEDURE) || check(p, TOK_FUNCTION) ||
                check(p, TOK_CONST) || check(p, TOK_TYPE) || check(p, TOK_VAR) ||
                check(p, TOK_BEGIN) || check(p, TOK_LABEL) ||

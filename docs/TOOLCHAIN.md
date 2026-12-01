@@ -278,17 +278,131 @@ ALEX-LINK-LIBHW):
   the global size, code size, entry offset and first filesystem block
   patched into the boot block header. Given Apple's `system.bt_Profile` it
   reproduces the reference disk's boot blocks byte for byte. The code must
-  fit 29 blocks (14,848 bytes); ours is 14,720.
+  fit 29 blocks (14,848 bytes); ours is 14,584.
 - **`system.lld`.** LIBHW's DRIVERS plus the dummy program DRVRMAIN. Our
-  DRIVERS is byte-identical to the code in Apple's file. Apple links
-  DRVRMAIN against the intrinsic IOSPASLIB; ours uses OSINTPASLIB until
-  intrinsic libraries exist (the program is never executed).
+  DRIVERS is byte-identical to the code in Apple's file. DRVRMAIN is
+  linked against the intrinsic library IOSPASLIB as Apple's is (its four
+  runtime calls are intrinsic call words; the file carries the UnitTable
+  and SegmentTable; its segment is at $240000). The program is never
+  executed.
 - **A target names its sources.** A module on an Apple-ABI target's list
   is compiled even when the general file filter calls it a utility
   (DRVRMAIN).
 
 `make substituted-image` builds everything and writes
 `build/substituted.image`; `docs/SUBSTITUTION.md` is the scoreboard.
+
+### Intrinsic libraries (`lib_segments` targets) and programs that use them
+
+Established from Apple's files on the reference disk (`iospaslib.obj`,
+`Sys1Lib.Obj`, `Intrinsic.Lib`, `system.shell`, `system.lld`), the kernel's
+loader (OS/LOAD, LOAD1, LOAD2, PMMAKE, OBJIO) and LIBPL's link scripts.
+`scripts/lisaobj.py` parses and re-emits every block type; its tests round
+trip every object file on the disk byte for byte.
+
+- **Shared segments.** An intrinsic library's code is in shared segments
+  with system-wide numbers; segment n is mapped at n*$20000 in every
+  process and its CodeBlock header is loaded too, so code offset 0 runs at
+  n*$20000+8. Unit and segment numbers are assigned with IUManager and
+  exist only in `Intrinsic.Lib`; `compile_targets.c` carries the LOS 3.0
+  assignments (`INTRINSIC_UNITS`, `INTRINSIC_SEGMENTS`). Segment names are
+  case-sensitive.
+- **Jump table.** A shared segment starts with one `JMP d16(PC)` per entry
+  point: the 4-byte slots are the addresses other code calls. The entries
+  are every `.PROC`/`.FUNC`/`.DEF` name of the assembly, every routine
+  declared in a unit's INTERFACE, and the unit entries (below). Slots are
+  ordered by the 8-character link name: ASCII, except that a space sorts
+  after every other character and `%` after everything but a space (2,127
+  adjacent pairs in Apple's libraries agree; `%` against a space or `_`
+  never occurs there, so that part is our choice). Link names are upper
+  case except a unit entry, which keeps the source's case (`blockio`). The
+  order is ABI: programs carry the slot addresses. Our `iospaslib.obj` has
+  Apple's 269 entries at Apple's addresses.
+- **Calls.** Inside a segment, `JSR d16(PC)`. To another shared segment, or
+  from a program into a library, a 4-byte line-A word with a 24-bit
+  absolute address: `$A0` IUJSR, `$A4` IUJMP, `$AC` IUPEA (push the
+  address), and `$A8000000 + n<<23 + address/2` to load the address into An
+  (what `@proc` becomes; Apple's files use A0). The address is the target's
+  jump-table slot, or the routine itself when it is not an entry (Apple's
+  SgPASini calls CLAFail in PASIOLIB with `IUJSR $C044BE`). The handler is
+  the CodeBlock inside `Intrinsic.Lib`; the kernel installs it on the
+  line-1010 vector (LOAD: Setup_IUInfo). The linker rewrites
+  `JSR/JMP/PEA/LEA sym(PC)` in place; any other reference to another
+  segment is a link error.
+- **Unit data.** Intrinsic unit n has a pointer at `$200+4*(n-1)(A5)` to
+  the top of its variables (negative offsets from it). A regular intrinsic
+  unit's variables are in the process's stack segment, a shared unit's
+  (`INTRINSIC SHARED`) in the shared data segment; the kernel builds the
+  pointer table from the sizes in `Intrinsic.Lib` (LOAD1: Build_DPT). The
+  program's jump table follows the pointers: `$200+4*maxunit(A5)`.
+- **Library file.** VersionCtrl; SegLocation (file offset and size of each
+  segment's CodeBlock, by segment number); `$93` (file offset of each
+  UnitBlock); UnitTable; SegmentTable; one UnitBlock (`$92`: data size,
+  type, interface text) per unit; then per segment ModuleName (`IntrinSg` +
+  name), one EntryPoint (`$82`) per slot, CodeBlock, EndBlock. The kernel
+  reads only the code, at the location `Intrinsic.Lib` gives.
+- **`Intrinsic.Lib`.** VersionCtrl, UnitLocation (unit, number, file, type,
+  data size), SegLocation (segment, number, file, location, sizes), the
+  library file names, the trap handler. `lisaobj.install_library` rewrites
+  one library's rows from the library file (IUManager's install); doing
+  that with Apple's own libraries returns Apple's directory unchanged.
+- **Packed code.** A segment whose SizePacked is 0 is loaded as is
+  (libraries on the disk are stored that way), so we never pack.
+  `lisaobj.py` unpacks Apple's `$A0` blocks (OS/UNPACK, `SYSTEM.UNPACK`).
+- **Programs.** A target with `link_libraries` resolves names its own
+  modules do not define against the libraries' entries (IUJSR etc.), and
+  its object file carries the libraries' UnitTable and SegmentTable. A
+  library is one linked earlier in the build, or Apple's own through an
+  entry table (`lisaobj.py entries`, `LISAEMU_APPLE_LIBRARIES`). Units
+  whose code is in a library are compiled for their INTERFACE only
+  (`interface_only`: the source is cut after IMPLEMENTATION). A user
+  program's segments are MMU segments 1 up (`system.shell`: $20000,
+  $40000), its jump table is at `$200+4*maxunit(A5)` (JTLaddr
+  `$F80100+4*maxunit`), entry 0 the main program. Our main program is
+  `LINK A5,#0` with every program variable and main-body temporary in the
+  file's DataSize (Apple's uses `LINK A5,#-MainSize`); the loader reserves
+  both the same way.
+- **Built-ins in user programs** (from Apple's shell): `gotoxy(x, y)`
+  pushes X, then Y, and calls `%_GOTOXY`; `new(p)` is `PEA p; MOVE.W
+  #size,-(SP); %_NEW`; `HALT` calls `%_HALT`.
+- **More layout and semantics found with the shell.** A bit field alone
+  in its byte of a PACKED record is the whole byte (HWINT's
+  `KeyEvent.key`; Apple: `CMPI.B #6,-$C(A6)`). A string assignment copies
+  the source's declared size or the target's, whichever is smaller, and a
+  literal its length + 1. WITH takes its record's address once when the
+  body makes a call that could change what the address depends on.
+- **Stack probe.** Code that runs on a user stack starts every routine
+  with `TST.W -(n+$1000)(SP)`, n being the frame known at the prologue
+  (locals and by-value copies); the OS grows the stack on that access. The
+  kernel and drivers have none.
+- **Unit entry.** A unit that implements a class, or USES one that has an
+  entry, gets a routine named after the unit: `LINK A6,#0; JSR %_UNIT; JSR`
+  the used units' entries, then its class-init routines; `UNLK; RTS`
+  (`blkiointr`, `blockio`; UClascal and pasheap have none).
+- **Clascal subset** (what BLKIOINTR's TTerminal needs; the rest is a
+  compile error). A method call pushes the arguments, then SELF, then
+  `JSR (A5)` followed by the word `slice<<8 | method`. Methods without an
+  attribute number the class's even slice, ABSTRACT ones the odd slice,
+  CREATE takes no slot. The class's slice table is 12 bytes of unit data
+  after the interface variables. A class-init routine is `PEA name; PEA
+  super; PEA table; MOVE.W #even/#odd/#size; JSR %_CLASS; JSR` each method
+  `; JSR %_CLASS; UNLK; RTS` and the two `STRING[8]` names (UCLASCAL's
+  %_PGM2 walks this code, so the bytes are ABI). In a method SELF is at
+  8(A6) and counts in the callee's pop.
+- **Records** (from Apple's InitIOFile and the 578-byte FIB): variant arms
+  start right after the tag with no word alignment; nested CASEs nest and
+  their tag is a field; PACKED bit fields fill 16-bit words from the high
+  end and may cross a byte boundary; an empty record field is word
+  aligned; an untyped `FILE` variable is 80 bytes.
+- **Sets over 32 elements** are stored with element e in bit e mod 8 of
+  the byte e div 8 back from the last byte; a constant constructor is
+  copied from code and IN is a range check plus `BTST`. Other operations
+  on such sets are compile errors (IOSPASLIB needs none).
+- **Not reproduced.** No `{$R+}` range checks (Apple's CHK instructions).
+  The UnitBlock's interface text (what the Workshop
+  compiler reads when a program USES the unit) has our comment stripping
+  but not the source-page padding of Apple's files, and the `{$D+}` routine
+  names after each routine are not emitted. Neither is read by the OS.
 
 ### Apple's assembler, as observed
 

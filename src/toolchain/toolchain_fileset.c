@@ -7,6 +7,8 @@
 
 #include <string.h>
 #include <strings.h>
+#include <stdlib.h>
+#include <ctype.h>
 
 bool tc_should_skip_dir(const char *name) {
     if (strcasecmp(name, "BUILD") == 0) return true;
@@ -126,4 +128,71 @@ bool tc_should_skip_file(const char *name) {
     if (strcasestr(name, "TKALERT") != NULL) return true;
 
     return false;
+}
+
+void tc_truncate_to_interface(char *source) {
+    for (char *p = source; *p; p++) {
+        if (*p == '{') { while (*p && *p != '}') p++; if (!*p) return; continue; }
+        if (*p == '(' && p[1] == '*') {
+            p += 2;
+            while (*p && !(*p == '*' && p[1] == ')')) p++;
+            if (!*p) return;
+            p++;
+            continue;
+        }
+        if (*p == '\'') { p++; while (*p && *p != '\'' && *p != '\n') p++; if (!*p) return; continue; }
+        if (strncasecmp(p, "IMPLEMENTATION", 14) == 0 && !isalnum((unsigned char)p[14]) && p[14] != '_' &&
+            (p == source || (!isalnum((unsigned char)p[-1]) && p[-1] != '_'))) {
+            /* The text after the word is at least as long as " END." in every real unit. */
+            if (strlen(p + 14) >= 6) memcpy(p + 14, " END.", 6);
+            return;
+        }
+    }
+}
+
+char *tc_excerpt_text(const char *text, const char *from_mark, const char *to_mark, const char *prelude,
+                      const char *const *replace, const char *append) {
+    const char *from = from_mark ? strstr(text, from_mark) : text;
+    const char *to = !from ? NULL : to_mark ? strstr(from + (from_mark ? strlen(from_mark) : 0), to_mark) : NULL;
+    if (from && !to_mark) {
+        for (const char *e = from; (e = strcasestr(e, ".END")) != NULL; e += 4)
+            if (!isalnum((unsigned char)e[4])) to = e;
+    }
+    if (!from || !to) return NULL;
+    while (from > text && from[-1] != '\n') from--;
+    while (to > from && to[-1] != '\n') to--;
+
+    /* Every replacement can only grow the text by its own length. */
+    size_t cap = strlen(prelude ? prelude : "") + strlen(append ? append : "") + 32;
+    size_t longest = 0;
+    for (const char *const *r = replace; r && r[0]; r += 2)
+        if (strlen(r[1]) > longest) longest = strlen(r[1]);
+    cap += (size_t)(to - from) * (longest + 1);
+    char *out = malloc(cap);
+    if (!out) return NULL;
+    size_t n = 0;
+    if (prelude) { strcpy(out, prelude); n = strlen(prelude); }
+    const char *p = from;
+    while (p < to) {
+        bool replaced = false;
+        for (const char *const *r = replace; r && r[0]; r += 2) {
+            size_t len = strlen(r[0]);
+            if ((size_t)(to - p) >= len && strncmp(p, r[0], len) == 0) {
+                memcpy(out + n, r[1], strlen(r[1]));
+                n += strlen(r[1]);
+                p += len;
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) out[n++] = *p++;
+    }
+    out[n++] = '\n';
+    for (const char *m = append; m && *m; m++) {
+        if (*m == '\r') { out[n++] = '\n'; if (m[1] == '\n') m++; }
+        else out[n++] = *m;
+    }
+    if (!append) { strcpy(out + n, "        .END\n"); n += strlen("        .END\n"); }
+    out[n] = '\0';
+    return out;
 }

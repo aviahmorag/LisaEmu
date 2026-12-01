@@ -1,0 +1,42 @@
+; %I_PWRII: long integer raised to a long integer power.
+; Apple's release has no source for it; this one is written to the calling
+; interface of the routine in Apple's library: the base is pushed first, then
+; the exponent; the result replaces the base; all registers are preserved.
+; A negative exponent gives 1 div (base ** -exponent).
+; Assembled inside PASMATH's .PROC so it can reach %I_MUL4 and %I_DIV4.
+
+        .DEF    %I_PWRII
+
+%I_PWRII
+        MOVEM.L D0-D2,-(SP)         ; exponent now at 16(SP), base at 20(SP)
+        MOVE.L  20(SP),D0           ; D0 = base ** (2 ** k)
+        MOVE.L  16(SP),D1           ; D1 = exponent bits still to use
+        BPL.S   PW.POS
+        NEG.L   D1
+PW.POS  MOVEQ   #1,D2               ; D2 = result so far
+PW.BIT  LSR.L   #1,D1
+        BCC.S   PW.SKIP
+        MOVE.L  D2,-(SP)
+        MOVE.L  D0,-(SP)
+        JSR     %I_MUL4
+        MOVE.L  (SP)+,D2
+PW.SKIP TST.L   D1
+        BEQ.S   PW.DONE             ; no squaring past the last bit
+        MOVE.L  D0,-(SP)
+        MOVE.L  D0,-(SP)
+        JSR     %I_MUL4
+        MOVE.L  (SP)+,D0
+        BRA.S   PW.BIT
+PW.DONE TST.L   16(SP)
+        BPL.S   PW.OUT
+        MOVEQ   #1,D0
+        MOVE.L  D0,-(SP)
+        MOVE.L  D2,-(SP)
+        JSR     %I_DIV4
+        MOVE.L  (SP)+,D2
+PW.OUT  MOVE.L  D2,20(SP)
+        MOVEM.L (SP)+,D0-D2
+        MOVE.L  (SP)+,(SP)          ; drop the exponent, keep the return address
+        RTS
+
+        .END

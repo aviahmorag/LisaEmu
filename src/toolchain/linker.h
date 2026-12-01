@@ -47,6 +47,10 @@ typedef struct {
     int module_idx;          /* Which module defines this */
     int segment_idx;         /* Which segment */
     bool resolved;
+    /* Intrinsic library link: the symbol gets a jump-table entry under
+     * this 8-character link name (linker_export_symbol). */
+    bool exported;
+    char link_name[9];
     /* P88: symbol is a Pascal CONST — value is the literal constant, not
      * a module-relative offset. Phase-2 must not add base_addr to it.
      * Without this, e.g. `logrealmem = $AA0000` got relocated to
@@ -104,6 +108,22 @@ typedef struct {
     int module_count;        /* Number of modules */
 } link_segment_t;
 
+/* A shared segment of an intrinsic library and its system-wide number. */
+typedef struct { const char *name; int number; } link_lib_seg_t;
+
+/* One jump-table entry of an intrinsic library segment. */
+typedef struct {
+    int seg;                 /* index into out_segs */
+    char link_name[9];       /* as linked: upper case, a unit's body in source case */
+    char user_name[9];       /* upper case */
+    uint32_t slot;           /* offset of the entry's JMP within the segment's code */
+    uint32_t target;         /* offset of the routine within the segment's code */
+} link_lib_entry_t;
+
+/* An entry of an already linked intrinsic library: its 8-character link
+ * name in upper case and the logical address of its jump-table slot. */
+typedef struct { char name[9]; uint32_t address; } link_import_t;
+
 /* Linker state */
 typedef struct {
     /* Loaded modules */
@@ -145,9 +165,36 @@ typedef struct {
         uint32_t size;
     } out_segs[LINK_MAX_SEGMENTS];
     int num_out_segs;
+    /* Bytes between the kernel's jump-table position ($200 off A5) and
+     * this program's: 4 per intrinsic unit number for a user program,
+     * whose unit data pointers come first. */
+    int32_t jt_a5_extra;
     /* Jump table: entry 0 is the main program. */
     struct { int seg; uint32_t offset; } *jt;
     int num_jt;
+
+    /* Intrinsic library link (needs position_independent): every segment
+     * starts with a jump table of `JMP d16(PC)` to its exported entries,
+     * ordered as Apple's linker orders them; a reference to another
+     * segment becomes an intrinsic call word with the absolute address of
+     * the target's jump-table slot, or of the routine itself when it is not
+ * an entry (JSR, JMP, PEA and LEA can be rewritten). `lib_segments` ends with a NULL name
+     * and gives the output order; `segment_map` is NULL-terminated
+     * {from, to} pairs applied to piece segment names first. */
+    bool intrinsic_lib;
+    const link_lib_seg_t *lib_segments;
+    const char *const *segment_map;
+    int out_seg_number[LINK_MAX_SEGMENTS];
+    link_lib_entry_t *lib_entries;
+    int num_lib_entries;
+
+    /* Position-independent program link (one segment or segmented): entries
+     * of intrinsic libraries the program may call. A reference to a name no module
+     * defines becomes an intrinsic call word with the entry's address.
+     * `imports_used` counts the references resolved that way. */
+    const link_import_t *imports;
+    int num_imports;
+    int imports_used;
 
     /* Error tracking */
     int num_errors;
@@ -171,6 +218,19 @@ bool linker_load_codegen(linker_t *lk, const char *name,
  * Ranges must be ascending and non-overlapping; uncovered code goes to
  * the blank segment. */
 bool linker_set_module_pieces(linker_t *lk, int mod_idx, const link_piece_t *pieces, int num_pieces);
+
+/* Intrinsic library link: give `name` a jump-table entry. `keep_case`
+ * keeps the name's case in the link name (a unit's body); other link
+ * names are upper case. False if no module defines the symbol. */
+bool linker_export_symbol(linker_t *lk, const char *name, bool keep_case);
+
+/* Order of two 8-character link names in a library segment's jump table
+ * (<0, 0, >0). Apple's linker: ASCII, except that a space sorts after
+ * every other character and '%' after everything but a space. */
+int linker_entry_name_cmp(const char *a, const char *b);
+
+/* Logical address of code offset `offset` of shared segment `number`. */
+uint32_t linker_shared_seg_address(int number, uint32_t offset);
 
 /* Segmented link: A5 offset of jump-table entry `index` in a program of
  * `num_segments` segments (see LOADER.TEXT BUILD_SYSGLOBAL). */

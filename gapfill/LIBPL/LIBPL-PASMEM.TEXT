@@ -1,0 +1,34 @@
+; PASMEM: the assembly halves of MEMAVAIL and HEAPRESULT.
+; Apple's release has no PASMEM source; this one is written from the
+; interface in libpl-PASLIBDOC (section 9: no parameters, result returned on
+; the stack, all registers preserved) and from libpl-PASHEAP, which says the
+; Pascal functions %_phwordsavail and %_HHeapRes do the work.
+;
+; The compiler calls these without reserving a result slot, so each routine
+; opens one beneath its own return address.
+
+        .PROC   %%%MEM
+        .DEF    %_MEMAV,%_HEAPRE
+        .REF    %_PHWORD,%_HHEAPR
+
+%_MEMAV
+        SUBQ.L  #4,SP               ; room for the long result
+        MOVEM.L D0-D7/A0-A6,-(SP)   ; 60 bytes
+        MOVE.L  64(SP),60(SP)       ; return address moves below the result
+        CLR.L   -(SP)
+        JSR     %_PHWORD
+        MOVE.L  (SP)+,64(SP)
+        MOVEM.L (SP)+,D0-D7/A0-A6
+        RTS
+
+%_HEAPRE
+        SUBQ.L  #2,SP               ; room for the word result
+        MOVEM.L D0-D7/A0-A6,-(SP)   ; 60 bytes
+        MOVE.L  62(SP),60(SP)       ; return address moves below the result
+        CLR.W   -(SP)
+        JSR     %_HHEAPR
+        MOVE.W  (SP)+,64(SP)
+        MOVEM.L (SP)+,D0-D7/A0-A6
+        RTS
+
+        .END

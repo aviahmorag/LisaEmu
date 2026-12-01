@@ -37,6 +37,9 @@
 #define CODEGEN_LEGACY_MAX_FIELDS 64
 #define CODEGEN_MAX_PROC_LABELS 32
 #define CODEGEN_MAX_LOCAL_FIXUPS 512
+#define CODEGEN_MAX_VARIANT_DEPTH 4
+#define CODEGEN_MAX_CLASSES 8
+#define CODEGEN_MAX_METHODS 64
 
 /* Type kinds */
 typedef enum {
@@ -57,6 +60,7 @@ typedef enum {
     TK_SUBRANGE,
     TK_PROC,        /* procedure type */
     TK_FUNC,        /* function type */
+    TK_CLASS,       /* Apple ABI: Clascal object reference (a 4-byte handle) */
 } type_kind_t;
 
 /* Type descriptor */
@@ -91,7 +95,12 @@ typedef struct type_desc {
          * booleans in packed records — e.g. pmem's BootVol/NormCont share
          * byte 4 (bits 7-4 and 3-0 respectively). */
         unsigned char bit_offset;   /* LSB position within the byte, 0..7 */
-        unsigned char bit_width;    /* 0 = whole-byte; 1..7 = bit-packed */
+        unsigned char bit_width;    /* 0 = whole-byte; 1..15 = bit-packed */
+        /* Apple ABI: the variant arms enclosing the field, outermost first
+         * (ids unique within the record, 0-terminated; all 0 = fixed part).
+         * Arms of one CASE overlap; a nested CASE starts where the fields
+         * of its enclosing arm end. */
+        unsigned char vpath[CODEGEN_MAX_VARIANT_DEPTH];
     } fields[CODEGEN_MAX_FIELDS];
     int num_fields;
     /* P82: variant layout bookkeeping. variant_start is the offset at which
@@ -141,6 +150,10 @@ typedef struct {
     /* Apple ABI: a by-value aggregate parameter lives in a frame copy at
      * `offset`; the caller's pointer is in the argument slot at this offset. */
     int value_copy_from;
+    /* Apple ABI: a variable of intrinsic unit `iu_number` (0 = none).
+     * `offset` is then relative to that unit's data pointer, which the
+     * system keeps at $200 + 4*(iu_number-1) off A5, not relative to A5. */
+    int iu_number;
 } cg_symbol_t;
 
 /* Local scope for variables */
@@ -212,6 +225,17 @@ typedef struct {
      * static link at `param_frame_off` and the routine address 4 above. */
     bool is_proc_param;
     int param_frame_off;
+    /* Apple ABI, Clascal: a method of class `method_class`. Never found as
+     * a plain procedure; called through the method table as slice
+     * `method_level`, entry `method_number` (1-based). SELF is one more
+     * 4-byte argument, pushed last. */
+    char method_class[32];
+    int method_level;
+    int method_number;
+    bool method_abstract;
+    /* Apple ABI: the initialization entry of a unit (named after it). A
+     * unit that USES such a unit gets one too and calls it. */
+    bool is_unit_body;
 } cg_proc_sig_t;
 
 /* Relocation */
@@ -332,6 +356,10 @@ typedef struct {
      * give it Apple's main-program preamble and record where it starts. */
     bool apple_main_program;
     int32_t program_entry;      /* code offset of the preamble, or -1 */
+    /* Apple ABI: temporaries the main program body has taken so far. They
+     * are hidden program variables ("%T1", ...) below A5, counted in
+     * *apple_global_top like the declared ones. */
+    int apple_main_temps;
     /* Apple ABI: source of cg_scope_t.id. */
     int next_scope_id;
     /* Apple ABI: bytes of FOR limits and CASE selectors the current
@@ -376,6 +404,56 @@ typedef struct {
      * labels, char-var assignments, char comparisons. */
     bool char_literal_context;
     bool apple_literal_as_string;   /* Apple ABI: a 1-char literal here is a string, not a CHAR */
+
+    /* ---- Apple ABI: intrinsic units (set by the caller before generating) ----
+     * `apple_iu_number_of` returns the system-wide number INTRINSIC.LIB
+     * gives the intrinsic unit `name` (first 8 characters significant), or
+     * 0 if it has none. NULL = the target has no intrinsic units: a unit
+     * declared INTRINSIC keeps its variables below A5 like any other.
+     * With it set, the variables of a unit declared INTRINSIC live in the
+     * unit's own data area, reached through the pointer at
+     * $200 + 4*(number-1) off A5, at negative offsets from it, and
+     * routine addresses are taken with `PEA sym(PC)` (which a linker can
+     * turn into the intrinsic-call form) instead of LEA. */
+    int (*apple_iu_number_of)(const char *name);
+    /* Results, valid after codegen_generate(): this unit's intrinsic number
+     * (0 = not an intrinsic unit), whether it is SHARED, and the even size
+     * in bytes of its data area. */
+    int apple_iu_number;
+    bool apple_iu_shared;
+    int apple_iu_data_size;
+    int apple_iu_top;               /* bytes allocated so far (internal) */
+    bool apple_in_iu;               /* compiling a unit declared INTRINSIC under apple_iu_number_of (internal) */
+    /* Apple ABI: start every procedure with `TST.W -(locals+$1000)(SP)`,
+     * as Apple's compiler does for code that runs on a user stack (the OS
+     * grows the stack on that access). Set by the caller; off for the
+     * kernel and drivers. */
+    bool apple_stack_probe;
+    /* Result: name of this unit's initialization entry, as written in the
+     * source ("" = the unit has none). It is a global symbol of the module. */
+    char apple_unit_entry[64];
+
+    /* Apple ABI, Clascal: the classes this unit declares. */
+    struct {
+        char name[32];
+        char super[32];
+        int level;                  /* slice number of its own even slice: 0 for SUBCLASS OF NIL */
+        int even_methods, odd_methods;
+        int object_size;            /* bytes of an object's data, the class pointer included */
+        int stp_offset;             /* slice table's offset from the unit's data pointer */
+        int stp_iu;                 /* intrinsic unit number that offset is relative to (0 = A5) */
+        struct {
+            char name[64];
+            int level, number;      /* slice and 1-based entry */
+            bool abstract;
+            int32_t entry;          /* code offset of the body, -1 = none in this unit */
+        } methods[CODEGEN_MAX_METHODS];
+        int num_methods;
+        bool implemented;           /* a METHODS OF block was compiled */
+        int32_t init_entry;         /* code offset of the class-init routine, -1 = none */
+    } classes[CODEGEN_MAX_CLASSES];
+    int num_classes;
+    char apple_method_class[32];    /* class whose METHODS block is being compiled, or "" */
 } codegen_t;
 
 /* Public API */

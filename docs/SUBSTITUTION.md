@@ -33,14 +33,15 @@ The reference disk has 389 files (3,871,068 bytes) plus the boot blocks.
 
 | | Files | Bytes (Apple's versions) |
 |---|---|---|
-| Ours | 15 + the boot blocks | 273,408 + 11,512 |
-| Apple's | 374 | 3,597,660 |
+| Ours | 17 + the boot blocks | 328,704 + 11,512 |
+| Updated (directory rows rewritten for our library) | 1 (`Intrinsic.Lib`) | 5,120 |
+| Apple's | 371 | 3,537,244 |
 
-A boot to the desktop reads 31 files (1,279,626 bytes) and the boot blocks.
-Of those, 5 files (209,920 bytes) and the boot blocks are ours: the loader,
-the kernel, the low-level drivers and the three configurable drivers the
-boot loads. Everything after the kernel is up (shell, libraries, Desktop
-Manager, fonts, data) is still Apple's.
+A boot to the desktop reads 31 files and the boot blocks. Of those, 7 files
+and the boot blocks are ours: the loader, the kernel, the low-level
+drivers, the three configurable drivers the boot loads, the Pascal runtime
+library `iospaslib.obj` and `system.shell` (the Environments window). The
+other libraries, the Desktop Manager, fonts and data are still Apple's.
 
 Which files a boot reads is measured, not guessed: `LISA_DISKTRACE=<file>`
 records every block the guest reads and `scripts/lisafs.py usage <image>
@@ -58,25 +59,34 @@ reads; for those the evidence is the comparison with Apple's binary only.
 
 | File | Target | Our bytes of code (Apple's) | Boot runs it | Evidence |
 |---|---|---|---|---|
-| boot blocks (loader) | `SYSTEM.BT_PROFILE.REAL` | 14,720 (11,512) | yes | Screen. RAM at frame 150: 153/153 windows of ours, 41/119 of Apple's. `lisafs.py bootwrite` given Apple's `system.bt_Profile` reproduces Apple's boot blocks byte for byte. |
-| `system.os` | `SYSTEM.OS.REAL` | 301,602 (181 K) | yes | Screen. RAM: 3132/3141 windows of ours, 105/1881 of Apple's. |
-| `system.lld` | `SYSTEM.LLD.REAL` | 9,506 (9,506) | yes | Screen. The 9,454 bytes of LIBHW DRIVERS are byte-identical to Apple's file, so RAM cannot tell them apart; the only window that differs (the tail) is ours in RAM, and the trace shows the 19 pages of our file read (Apple's has 20). See the deviation below. |
-| `system.cd_Profile` | `SYSTEM.CD_PROFILE.REAL` | 6,608 (5,422) | yes | Screen. RAM: 68/68 ours, 33/56 Apple's. |
-| `system.cd_Console` | `SYSTEM.CD_CONSOLE.REAL` | 6,046 (4,646) | yes | Screen. RAM: 61/61 ours, 22/43 Apple's. |
-| `system.cd_Sony` | `SYSTEM.CD_SONY.REAL` | 4,788 (3,314) | yes | Screen. RAM: 49/49 ours, 8/34 Apple's. |
+| boot blocks (loader) | `SYSTEM.BT_PROFILE.REAL` | 14,584 (11,512) | yes | Screen. RAM at frame 150: 153/153 windows of ours, 41/119 of Apple's. `lisafs.py bootwrite` given Apple's `system.bt_Profile` reproduces Apple's boot blocks byte for byte. |
+| `system.os` | `SYSTEM.OS.REAL` | 297,390 (181 K) | yes | Screen. RAM: 3132/3141 windows of ours, 105/1881 of Apple's. |
+| `system.lld` | `SYSTEM.LLD.REAL` | 9,496 (9,506) | yes | Screen. The 9,454 bytes of LIBHW DRIVERS are byte-identical to Apple's file, so RAM cannot tell them apart. The dummy program DRVRMAIN is linked against our IOSPASLIB as Apple's is against theirs: same block sequence (VersionCtrl, UnitTable, Executable, SegmentTable, ...), same segment address ($240000) and jump-table entry ($2424F6), four intrinsic call words. The program is never executed, by Apple's file or ours. |
+| `iospaslib.obj` | `IOSPASLIB` | 44,262 (30,488) | yes | Screen (6000 and 9000 frames), both on the full substituted image and with this file as the only change to Apple's disk. RAM: 61/61 windows of our PASLIB1 and 324/324 of our PASIOLIB; Apple's 35/56 and 15/211 (the shared windows are assembly that is identical). All 269 entry points have the names and addresses of Apple's file (`make_substituted_image.py` refuses a library that moves one). Unit data sizes equal Apple's ($4E, $D8, $5C4, $22). The assembly modules match Apple's code instruction for instruction (2,178 of 2,182 instructions lie in a run of four that also occurs in Apple's file; the other four are at the edges of such runs). The third segment, SgPASini (Clascal class initialization), is not loaded by the boot: not run. See the notes on its sources. |
+| `system.shell` | `SYSTEM.SHELL.REAL` | 11,106 (7,338) | yes | Screen: the Environments window at frame 1800 is byte-identical to the one Apple's shell draws, and the scripted click on Start reaches the byte-identical desktop at 6000 and 9000 frames. RAM at frame 1800: 43/43 and 72/72 windows of our two segments, 3/31 and 4/44 of Apple's. Calls into the libraries were compared with Apple's unpacked shell routine by routine (same sequence, same argument sizes). It is linked against our IOSPASLIB and against **Apple's** `Sys1Lib.Obj` (entry addresses read from the reference disk at build time), stored unpacked. The alert, set-default, power-off and restart paths are not exercised by the boot. |
+| `Intrinsic.Lib` | (updated) | n/a | yes | Not built from source: Apple's directory with the rows of `iospaslib.obj` (segment locations and sizes, unit data sizes) rewritten from our file by `lisaobj.install_library`. The same operation on Apple's own libraries returns Apple's directory byte for byte. The trap handler code in it is Apple's. |
+| `system.cd_Profile` | `SYSTEM.CD_PROFILE.REAL` | 6,606 (5,422) | yes | Screen. RAM: 68/68 ours, 33/56 Apple's. |
+| `system.cd_Console` | `SYSTEM.CD_CONSOLE.REAL` | 5,866 (4,646) | yes | Screen. RAM: 61/61 ours, 22/43 Apple's. |
+| `system.cd_Sony` | `SYSTEM.CD_SONY.REAL` | 4,784 (3,314) | yes | Screen. RAM: 49/49 ours, 8/34 Apple's. |
 | `system.bt_Profile` (file) | `SYSTEM.BT_PROFILE.REAL` | as the boot blocks | no | The file is what the OS copies into the boot blocks; the boot blocks themselves are verified above. |
-| `system.bt_Sony` | `SYSTEM.BT_SONY.REAL` | 14,630 (11,442) | no | Not run. Assembly matches Apple's: LDMICRO 248/249 instructions, LDASM 651/652, OSINTPASLIB 244/244, PASMATH 89/90, SERNUM 161/162. The Pascal (LOADER, LDLFS) is the same code that boots from the ProFile. |
-| `system.bt_Priam Disk` | `SYSTEM.BT_PRIAM.REAL` | 14,070 (10,954) | no | Not run. LDPRAM 120/120, LDASM 652/652, the rest as above. |
+| `system.bt_Sony` | `SYSTEM.BT_SONY.REAL` | 14,494 (11,442) | no | Not run. Assembly matches Apple's: LDMICRO 248/249 instructions, LDASM 651/652, OSINTPASLIB 244/244, PASMATH 89/90, SERNUM 161/162. The Pascal (LOADER, LDLFS) is the same code that boots from the ProFile. |
+| `system.bt_Priam Disk` | `SYSTEM.BT_PRIAM.REAL` | 13,934 (10,954) | no | Not run. LDPRAM 120/120, LDASM 652/652, the rest as above. |
 | `system.cd_2 Port Card` | `SYSTEM.CD_2PORT.REAL` | 1,334 (834) | no | Not run. DRIVERASM 76/76; the Pascal unit is not comparable instruction by instruction. |
-| `system.cd_Archive Tape` | `SYSTEM.CD_ARCHIVE.REAL` | 5,242 (3,558) | no | Not run. ARCHIVEASM 311/352 (see the note on versions). |
-| `system.cd_Modem A` | `SYSTEM.CD_MODEMA.REAL` | 15,222 (7,684) | no | Not run. MODEMASM 453/453, OSINTPASLIB 103/104. |
-| `system.cd_Parallel Cable` | `SYSTEM.CD_PARALLEL.REAL` | 3,582 (2,286) | no | Not run. PRINTASM 90/90. |
-| `system.cd_Priam Card` | `SYSTEM.CD_PRIAMCARD.REAL` | 1,774 (1,380) | no | Not run. PRIAMCARDASM 159/159. |
-| `system.cd_Priam Disk` | `SYSTEM.CD_PRIAMDISK.REAL` | 3,948 (3,154) | no | Not run. PRIAMASM 414/446 (see the note on versions). |
-| `system.cd_Serial Cable` | `SYSTEM.CD_SERIAL.REAL` | 13,950 (7,008) | no | Not run. RSASM 463/463, OSINTPASLIB 103/104. |
+| `system.cd_Archive Tape` | `SYSTEM.CD_ARCHIVE.REAL` | 5,224 (3,558) | no | Not run. ARCHIVEASM 311/352 (see the note on versions). |
+| `system.cd_Modem A` | `SYSTEM.CD_MODEMA.REAL` | 13,556 (7,684) | no | Not run. MODEMASM 453/453, OSINTPASLIB 103/104. |
+| `system.cd_Parallel Cable` | `SYSTEM.CD_PARALLEL.REAL` | 3,366 (2,286) | no | Not run. PRINTASM 90/90. |
+| `system.cd_Priam Card` | `SYSTEM.CD_PRIAMCARD.REAL` | 1,768 (1,380) | no | Not run. PRIAMCARDASM 159/159. |
+| `system.cd_Priam Disk` | `SYSTEM.CD_PRIAMDISK.REAL` | 3,942 (3,154) | no | Not run. PRIAMASM 414/446 (see the note on versions). |
+| `system.cd_Serial Cable` | `SYSTEM.CD_SERIAL.REAL` | 12,070 (7,008) | no | Not run. RSASM 463/463, OSINTPASLIB 103/104. |
 
 Notes:
 
+- **Stale counts.** The RAM window counts quoted for the loader, the
+  kernel and the drivers were measured before this milestone's compiler
+  fixes (record layout, string assignment, WITH) changed their code. Their
+  screens were verified again on the current build; the window counts were
+  not re-measured. The counts for `iospaslib.obj` and `system.shell` are
+  current.
 - **Not run means not proven.** The seven drivers and two loaders the boot
   does not read have never executed. Their assembly agrees with Apple's and
   their Pascal comes from the compiler that builds the kernel and the
@@ -86,15 +96,43 @@ Notes:
   tables) the unmatched instructions are data tables or lines that differ
   between the two releases, as far as was checked; this was read, not
   proven line by line.
-- **Deviation in `system.lld`.** Apple links the dummy program DRVRMAIN
-  against the intrinsic library IOSPASLIB, so its four runtime calls are
-  intrinsic references (`A022 xxxx` words) and the file carries the
-  intrinsic unit tables. Ours takes the same four entries from OSINTPASLIB
-  and has no such tables. The loader enters the file at its first byte and
-  never runs that program, with Apple's file or ours. This goes away when
-  we build intrinsic libraries.
+- **Sources of `iospaslib.obj` that Apple's release lacks.** LIBPL's link
+  list names PASMISC, PASMOVE, PASRANGE, PASMEM and the unit PASLIB, and
+  Apple's library has `%I_PWRII`; none of these files is in `Lisa_Source`.
+  PASMISC, PASMOVE and PASRANGE are built from the sections of
+  OS/OSINTPASLIB that carry those names (the same text, with its
+  `libproducing` conditionals selecting the application variant), with two
+  edits taken from Apple's binary: `gotoxy` is `%_FGOTOXY`, and `%_IOERR`
+  is a lone RTS. PASMEM (`%_MEMAV`, `%_HEAPRES`: 62 bytes), PWRII
+  (`%I_PWRII`: 98 bytes) and the empty unit PASLIB are missing from
+  Apple's release: ours are in `gapfill/LIBPL/` (see `gapfill/README.md`),
+  tested in `make test`. PASMATH is OS/PASMATH (LIBPL's own copy
+  is also missing).
+- **Differences from Apple's `iospaslib.obj`.** No `{$D+}` routine names
+  and no `{$R+}` range checks in the Pascal code; the unit data pointer is
+  reloaded at each use instead of being kept in A4; the UnitBlocks'
+  interface text is the 3.1 source's, without Apple's page padding. The
+  largest segment, PASIOLIB, is 31,134 bytes of the 32,767 the loader
+  allows.
+- **Programs against Apple's libraries.** Until SYS1LIB is ours, a program
+  that uses it is linked with the entry addresses of Apple's `Sys1Lib.Obj`
+  (`lisaobj.py entries`, run by `make substituted-image`; the toolchain
+  finds the table through `LISAEMU_APPLE_LIBRARIES`). Without the reference
+  disk such a target is reported as not built.
+- **Packed code.** We store code unpacked; the loader takes a segment
+  whose packed size is 0 as is (Apple's own shell, unpacked and put back,
+  boots to the same desktop). `SYSTEM.UNPACK` is therefore only needed by
+  Apple's remaining files.
+- **Range checks.** Apple compiled the shell's main program with `{$R+}`
+  (CHK instructions, `%_SRCHK` calls); our code has no range checks.
+- **Slots are ABI.** Every Apple-built program and library on the disk
+  calls IOSPASLIB by the absolute address of a jump-table slot, so a
+  substituted library must give each entry Apple's address. That holds
+  because the source's interface routines and assembly names are the same
+  269 and the linker orders them as Apple's does; it would not survive a
+  change to that set.
 - **Size.** Our Pascal code is about 1.5 times Apple's. The boot loader
-  must fit 29 boot blocks (14,848 bytes) and has 128 bytes to spare.
+  must fit 29 boot blocks (14,848 bytes) and has 264 bytes to spare.
 - **Globals.** Our loader asks for 12,122 bytes of globals where Apple's
   asks for 8,778: we allocate the variables of every unit on the USES
   lists, Apple only those of linked units.
@@ -109,14 +147,12 @@ tool, needs capstone).
 
 | File | Bytes | What it is | Source | What it needs |
 |---|---|---|---|---|
-| `iospaslib.obj` | 47,616 | Pascal runtime, intrinsic library | LIBS/LIBPL | Intrinsic linking: the `+I` link, unit and segment tables ($92, $9A, $9B, $9C blocks), `Intrinsic.Lib`. First library to do; `system.lld`'s deviation and every program below depend on it. |
-| `Intrinsic.Lib` | 5,120 | Directory of the intrinsic libraries | generated by IUManager | To be regenerated from our libraries. |
-| `system.shell` | 7,680 | Environments window | APPS/APEW | Links against IOSPASLIB and SYS1LIB; packed code ($A0 blocks, `SYSTEM.UNPACK`). |
-| `Sys1Lib.Obj` | 275,968 | QuickDraw, fonts, windows, storage, alerts | LIBS (LIBSM, LIBQD, LIBFM, LIBWM, LIBAM, ...) | Intrinsic linking; the largest library the boot reads. |
+| `Intrinsic.Lib` | 5,120 | Directory of the intrinsic libraries, and the intrinsic-call trap handler | generated by IUManager; no source for the handler found | Rows are rewritten per substituted library. Writing it from nothing needs the handler's source. |
+| `Sys1Lib.Obj` | 275,968 | QuickDraw, fonts, windows, storage, alerts | LIBS (LIBSM, LIBQD, LIBFM, LIBWM, LIBAM, ...) | Next. The library machinery exists (IOSPASLIB); this needs its 34 units and their assembly to compile, 23 segments each within 32,759 bytes, and all 854 entries at Apple's addresses. |
 | `Sys2Lib.Obj` | 134,656 | More system units | LIBS (LIBPM, LIBTE, LIBFE, ...) | As above. |
 | `PRLib.Obj`, `System.Print` | 52,224 | Printing | LIBS/LIBPR | As above. |
 | `shell.Office System` | 120,832 | Desktop Manager | APPS/APDM | Links against the libraries. |
-| `SYSTEM.UNPACK` | 1,024 | Word table for packed code | generated by the packing tool | Regenerate, or ship unpacked code. |
+| `SYSTEM.UNPACK` | 1,024 | Word table for packed code | generated by the packing tool | Not needed by our files (stored unpacked); needed while any packed Apple file remains. |
 | `system.cdd` | 1,536 | Device configuration | generated | Data, not code. |
 | `system.debug`, `system.debug2` | 49,152 | LisaBug | not in `Lisa_Source` | No source: left out of the final system. A disk with both files deleted boots to the identical desktop, with no debugger stops (2026-12-01). |
 | `font.lib`, `font.heur`, phrase and button files | about 320,000 | Fonts and resources | data | Data; origin of each not determined yet. |
@@ -146,10 +182,10 @@ the mount table hold the boot loader (ours on the substituted image).
 | 13 | `system.cd_Profile` | 5632 | executable object file | 11/11 pages | yes (LISA_OS/OS, LIBHW) | **ours** |
 | 14 | `system.cd_Sony` | 3584 | executable object file | 7/7 pages | yes (LISA_OS/OS, LIBHW) | **ours** |
 | 15 | `system.IUDirectory` | 0 | data | no | generated at run time | Apple's |
-| 16 | `system.lld` | 10240 | executable object file | 20/20 pages | yes (LISA_OS/OS, LIBHW) | **ours** |
+| 16 | `system.lld` | 10240 | executable, intrinsic references | 20/20 pages | yes (LISA_OS/OS, LIBHW) | **ours** |
 | 17 | `system.os` | 185344 | executable object file | 333/362 pages | yes (LISA_OS/OS, LIBHW) | **ours** |
 | 18 | `SYSTEM.UNPACK` | 1024 | unpacking table | 2/2 pages | generated (PACKSEG word table) | Apple's |
-| 19 | `iospaslib.obj` | 47616 | library / intrinsic library | 52/93 pages | yes (LISA_OS/LIBS/LIBPL) | Apple's |
+| 19 | `iospaslib.obj` | 47616 | library / intrinsic library | 52/93 pages | mostly (LISA_OS/LIBS/LIBPL, OS; three small files are not in the release) | **ours** |
 | 20 | `IOSFPLIB.Obj` | 66048 | library / intrinsic library | no | yes (LISA_OS/LIBS/LIBFP) | Apple's |
 | 21 | `LCORBGLIB.OBJ` | 123392 | library / intrinsic library | no | not determined | Apple's |
 | 22 | `ObjIOLib.Obj` | 59392 | library / intrinsic library | no | not determined | Apple's |
@@ -169,7 +205,7 @@ the mount table hold the boot loader (ours on the substituted image).
 | 36 | `CIBTNDATA` | 3072 | data | no | data (resources; not determined) | Apple's |
 | 37 | `CNBTNDATA` | 2560 | data | no | data (resources; not determined) | Apple's |
 | 38 | `DWBTNDATA` | 3072 | data | no | data (resources; not determined) | Apple's |
-| 39 | `Intrinsic.Lib` | 5120 | object file | 10/10 pages | generated (IUManager directory of the libraries) | Apple's |
+| 39 | `Intrinsic.Lib` | 5120 | object file | 10/10 pages | generated (IUManager directory of the libraries) | Apple's, rows of our libraries rewritten |
 | 40 | `PARBTNDATA` | 2560 | data | 5/5 pages | data (resources; not determined) | Apple's |
 | 41 | `shell.Office System` | 120832 | executable, packed code, intrinsic references | 146/236 pages | yes (APPS/APDM) | Apple's |
 | 42 | `SYSTEM.BADPAGEMSG.LOTUS` | 1024 | data | no | data (resources; not determined) | Apple's |
@@ -195,7 +231,7 @@ the mount table hold the boot loader (ours on the substituted image).
 | 62 | `{T13}PHRASE` | 2142 | data | no | data (resources; not determined) | Apple's |
 | 63 | `font.lib` | 264070 | data | 34/516 pages | data (LISA_OS/FONTS has font files) | Apple's |
 | 64 | `system.cd_Modem A` | 8192 | executable object file | no | yes (LISA_OS/OS, LIBHW) | **ours** |
-| 65 | `system.shell` | 7680 | executable, packed code, intrinsic references | 15/15 pages | yes (APPS/APEW) | Apple's |
+| 65 | `system.shell` | 7680 | executable, packed code, intrinsic references | 15/15 pages | yes (APPS/APEW) | **ours** (unpacked) |
 | 66 | `{T11}obj` | 31232 | executable, packed code, intrinsic references | no | application tool file (not determined) | Apple's |
 | 67 | `{T12}obj` | 23552 | executable, packed code, intrinsic references | no | application tool file (not determined) | Apple's |
 | 68 | `System.PrData` | 2048 | data | 4/4 pages | data (resources; not determined) | Apple's |

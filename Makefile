@@ -67,7 +67,15 @@ clean:
 
 # Apple's reference disk with every file we build from source put in
 # (docs/SUBSTITUTION.md). Builds all targets first; any failure stops here.
+# Programs are linked against Apple's libraries where ours do not exist
+# yet; their entry tables come from the reference disk.
+APPLE_LIBRARIES = $(BUILDDIR)/apple_libraries
+
 substituted-image: $(TARGET)
+	mkdir -p $(APPLE_LIBRARIES)
+	python3 scripts/lisafs.py extract "$(REFERENCE_IMAGE)" Sys1Lib.Obj $(APPLE_LIBRARIES)/Sys1Lib.Obj
+	python3 scripts/lisaobj.py entries $(APPLE_LIBRARIES)/Sys1Lib.Obj $(APPLE_LIBRARIES)/SYS1LIB.entries
+	LISAEMU_APPLE_LIBRARIES=$(APPLE_LIBRARIES) \
 	./$(TARGET) --headless $(LISA_SOURCE) 1 > $(BUILDDIR)/toolchain.out 2> $(BUILDDIR)/toolchain.log || \
 		{ grep -E "^ERROR|error:" $(BUILDDIR)/toolchain.log | head -20; exit 1; }
 	python3 scripts/make_substituted_image.py "$(REFERENCE_IMAGE)" $(BUILDDIR)/LisaOS.lisa $(BUILDDIR)/substituted.image
@@ -155,9 +163,15 @@ TEST_APPLE_ABI = $(BUILDDIR)/test_apple_abi
 $(TEST_APPLE_ABI): $(TOOLDIR)/test_apple_abi.c $(TOOLDIR)/pascal_lexer.c $(TOOLDIR)/pascal_parser.c $(TOOLDIR)/pascal_codegen.c $(TOOLDIR)/asm68k.c $(TOOLDIR)/linker.c $(SRCDIR)/m68k.c $(SRCDIR)/boot_progress.c | $(BUILDDIR)
 	$(CC) $(CFLAGS) -Wno-unused-but-set-variable -o $@ $^
 
-test: $(TEST_NESTED_RECOVER) $(TEST_APPLE_ABI) $(TEST_PROFILE) $(TEST_FLOPPY) $(TEST_MMU) $(TEST_M68K)
+TEST_INTRINSIC = $(BUILDDIR)/test_intrinsic
+
+$(TEST_INTRINSIC): $(TOOLDIR)/test_intrinsic.c $(TOOLDIR)/linker.c $(TOOLDIR)/intrinsic_lib.c $(TOOLDIR)/toolchain_fileset.c $(TOOLDIR)/linker.h $(TOOLDIR)/intrinsic_lib.h $(TOOLDIR)/toolchain_fileset.h | $(BUILDDIR)
+	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
+
+test: $(TEST_NESTED_RECOVER) $(TEST_APPLE_ABI) $(TEST_INTRINSIC) $(TEST_PROFILE) $(TEST_FLOPPY) $(TEST_MMU) $(TEST_M68K)
 	@./$(TEST_NESTED_RECOVER)
 	@./$(TEST_APPLE_ABI) 2>/dev/null
+	@./$(TEST_INTRINSIC) 2>/dev/null
 	@./$(TEST_PROFILE)
 	@./$(TEST_FLOPPY)
 	@./$(TEST_MMU)

@@ -1,0 +1,311 @@
+/* Tests for the intrinsic library link and the library file writer. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "linker.h"
+#include "pascal_codegen.h"
+#include "intrinsic_lib.h"
+#include "toolchain_fileset.h"
+
+static int failures = 0;
+
+#define CHECK(cond, ...) do { \
+        if (!(cond)) { printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); failures++; } \
+    } while (0)
+
+static uint32_t be32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+
+static void add_module(linker_t *lk, const char *name, const uint8_t *code, uint32_t size,
+                       const char *seg, const char *const *defs, const uint32_t *def_offs, int ndefs,
+                       const char *const *refs, const uint32_t *ref_offs, int nrefs) {
+    cg_symbol_t syms[8];
+    cg_reloc_t rels[8];
+    memset(syms, 0, sizeof(syms));
+    memset(rels, 0, sizeof(rels));
+    for (int i = 0; i < ndefs; i++) {
+        snprintf(syms[i].name, sizeof(syms[i].name), "%s", defs[i]);
+        syms[i].offset = (int)def_offs[i];
+        syms[i].is_global = true;
+    }
+    for (int i = 0; i < nrefs; i++) {
+        snprintf(rels[i].symbol, sizeof(rels[i].symbol), "%s", refs[i]);
+        rels[i].offset = ref_offs[i];
+        rels[i].size = 2;
+        rels[i].pc_relative = true;
+    }
+    if (!linker_load_codegen(lk, name, code, size, syms, ndefs, rels, nrefs)) { failures++; return; }
+    link_piece_t piece;
+    memset(&piece, 0, sizeof(piece));
+    piece.end = size;
+    snprintf(piece.seg, sizeof(piece.seg), "%s", seg);
+    if (!linker_set_module_pieces(lk, lk->num_modules - 1, &piece, 1)) failures++;
+}
+
+static void test_entry_order(void) {
+    /* Pairs that are adjacent, in this order, in Apple's libraries. */
+    static const char *const ordered[][2] = {
+        {"PT2RECT", "PTINRECT"}, {"%_GOTOXY", "%_GOTO"}, {"SIZEOFCP", "blkioint"},
+        {"blockio", "%R_C"}, {"YIELD_CP", "%I_DIV4"}, {"%S_NE", "%_ADJ"},
+        {"INFO_PRO", "INFO"}, {"%_NEWL", "%_NEW"}, {"COMP44", "COMPARE"},
+    };
+    for (size_t i = 0; i < sizeof(ordered) / sizeof(ordered[0]); i++) {
+        CHECK(linker_entry_name_cmp(ordered[i][0], ordered[i][1]) < 0, "%s before %s", ordered[i][0], ordered[i][1]);
+        CHECK(linker_entry_name_cmp(ordered[i][1], ordered[i][0]) > 0, "%s after %s", ordered[i][1], ordered[i][0]);
+    }
+    CHECK(linker_entry_name_cmp("INFO", "INFO    ") == 0, "padding does not matter");
+    CHECK(linker_entry_name_cmp("ABCDEFGHX", "ABCDEFGHY") == 0, "only 8 characters count");
+}
+
+/* Segment ALPHA (number 17): `AAA` calls `bbb` in BETA and `HELP` in ALPHA.
+ * Segment BETA (number 96): `bbb` (a unit body, case kept), `%_X` jumps to
+ * ALPHA's unexported `AAAHID`, reached by its own address. */
+static void test_library_link(void) {
+    static const uint8_t alpha[] = {
+        0x4E, 0xBA, 0, 0,       /* 0: AAA: JSR bbb */
+        0x4E, 0xBA, 0, 0,       /* 4: JSR HELP */
+        0x48, 0x7A, 0, 0,       /* 8: PEA %_X */
+        0x4E, 0x75,             /* 12: RTS */
+        0x4E, 0x71, 0x4E, 0x75, /* 14: HELP */
+        0x70, 0x07, 0x4E, 0x75, /* 18: AAAHID */
+        0x4E, 0x71, 0x4E, 0x75, /* 22: DEAD (nothing reaches it) */
+    };
+    static const uint8_t beta[] = {
+        0x4E, 0x75,             /* 0: bbb */
+        0x4E, 0xFA, 0, 0,       /* 2: %_X: JMP AAAHID */
+    };
+    static const link_lib_seg_t segs[] = { {"BETA", 96}, {"ALPHA", 17}, {NULL, 0} };
+    static const char *const map[] = { "OLDBETA", "BETA", NULL };
+
+    linker_t *lk = calloc(1, sizeof(linker_t));
+    linker_init(lk);
+    lk->position_independent = true;
+    lk->intrinsic_lib = true;
+    lk->lib_segments = segs;
+    lk->segment_map = map;
+
+    /* ALPHA's module in three pieces so DEAD can be dropped. */
+    {
+        cg_symbol_t syms[4];
+        cg_reloc_t rels[3];
+        memset(syms, 0, sizeof(syms));
+        memset(rels, 0, sizeof(rels));
+        const char *names[] = {"AAA", "HELP", "AAAHID", "DEAD"};
+        const int offs[] = {0, 14, 18, 22};
+        for (int i = 0; i < 4; i++) { snprintf(syms[i].name, 64, "%s", names[i]); syms[i].offset = offs[i]; syms[i].is_global = true; }
+        const char *refs[] = {"bbb", "HELP", "%_X"};
+        const uint32_t roffs[] = {2, 6, 10};
+        for (int i = 0; i < 3; i++) { snprintf(rels[i].symbol, 64, "%s", refs[i]); rels[i].offset = roffs[i]; rels[i].size = 2; rels[i].pc_relative = true; }
+        CHECK(linker_load_codegen(lk, "alpha", alpha, sizeof(alpha), syms, 4, rels, 3), "load alpha");
+        link_piece_t pieces[4];
+        memset(pieces, 0, sizeof(pieces));
+        const uint32_t starts[] = {0, 14, 18, 22, sizeof(alpha)};
+        for (int i = 0; i < 4; i++) { pieces[i].start = starts[i]; pieces[i].end = starts[i + 1]; snprintf(pieces[i].seg, 16, "ALPHA"); }
+        CHECK(linker_set_module_pieces(lk, 0, pieces, 4), "alpha pieces");
+    }
+    {
+        const char *defs[] = {"bbb", "%_X"};
+        const uint32_t doffs[] = {0, 2};
+        const char *refs[] = {"AAAHID"};
+        const uint32_t roffs[] = {4};
+        add_module(lk, "beta", beta, sizeof(beta), "OLDBETA", defs, doffs, 2, refs, roffs, 1);
+    }
+    CHECK(linker_export_symbol(lk, "AAA", false), "export AAA");
+    CHECK(linker_export_symbol(lk, "bbb", true), "export bbb");
+    CHECK(linker_export_symbol(lk, "%_X", false), "export %%_X");
+    CHECK(!linker_export_symbol(lk, "NOSUCH", false), "exporting an undefined name fails");
+
+    bool ok = linker_link(lk);
+    CHECK(ok, "library links (%d errors: %s)", lk->num_errors, lk->num_errors ? lk->errors[0] : "");
+    if (ok) {
+        CHECK(lk->num_out_segs == 2, "two segments");
+        /* BETA: entries bbb (lower case) then %_X; code after the 8-byte table. */
+        const uint8_t *b = lk->out_segs[0].code;
+        CHECK(lk->out_segs[0].size == 8 + sizeof(beta), "BETA size %u", lk->out_segs[0].size);
+        CHECK(be32(b) == 0x4EFA0006 && be32(b + 4) == 0x4EFA0004, "BETA jump table %08X %08X", be32(b), be32(b + 4));
+        /* ALPHA: one entry, AAA; AAAHID is not exported and gets none; DEAD and its 4 bytes gone. */
+        const uint8_t *a = lk->out_segs[1].code;
+        CHECK(lk->out_segs[1].size == 4 + 22, "ALPHA size %u", lk->out_segs[1].size);
+        CHECK(be32(a) == 0x4EFA0002, "ALPHA jump table %08X", be32(a));
+        /* JSR bbb -> IUJSR to BETA's slot 0: segment 96 at $C00000, +8 header. */
+        CHECK(be32(a + 4) == 0xA0C00008, "IUJSR %08X", be32(a + 4));
+        /* JSR HELP stays PC-relative: HELP is 14 bytes into the code, the field at 6. */
+        CHECK(be32(a + 8) == 0x4EBA0008, "same-segment JSR %08X", be32(a + 8));
+        /* PEA %_X -> IUPEA to BETA's slot 1. */
+        CHECK(be32(a + 12) == 0xACC0000C, "IUPEA %08X", be32(a + 12));
+        /* JMP AAAHID from BETA -> IUJMP to the routine itself: segment 17 at $220000, +8, table 4, code offset 18. */
+        CHECK(be32(b + 10) == 0xA422001E, "IUJMP %08X", be32(b + 10));
+
+        lib_unit_t unit;
+        memset(&unit, 0, sizeof(unit));
+        snprintf(unit.name, sizeof(unit.name), "BBB");
+        unit.number = 5; unit.type = 2; unit.data_size = 0x1234;
+        uint32_t tlen = 0;
+        uint8_t *text = pascal_interface_text("{c}\nUNIT bbb; { x }\n INTRINSIC SHARED;\n\n(* gone *) {$U a} uses a;\n"
+                                              "  procedure p; (* multi\nline *)\nIMPLEMENTATION\nend.\n", &tlen);
+        CHECK(text != NULL, "interface text");
+        if (text) {
+            static const char want[] = "INTRINSIC SHARED;\r{$U a} uses a;\rprocedure p;\rIMPLEMENTATION\r\0\0";
+            CHECK(tlen == sizeof(want) - 1 + ((sizeof(want) - 1) & 1) && memcmp(text, want, sizeof(want) - 1) == 0,
+                  "interface text content (%u bytes)", tlen);
+            unit.interface_text = text;
+            unit.interface_len = tlen;
+        }
+        uint32_t size = 0;
+        uint8_t *file = intrinsic_library_build(lk, 3, &unit, 1, &size);
+        CHECK(file != NULL && size % 512 == 0, "library file");
+        if (file) {
+            /* Walk the blocks: types in order, sizes consistent, SegLocation points at the CodeBlocks. */
+            static const uint8_t want_types[] = {0x99, 0x9C, 0x93, 0x9B, 0x9A, 0x92,
+                                                 0x80, 0x82, 0x82, 0x85, 0x81, 0x80, 0x82, 0x85, 0x81};
+            uint32_t at = 0, code_at[2] = {0, 0}, unit_at = 0;
+            int n = 0, codes = 0;
+            while (at + 4 <= size && file[at] != 0) {
+                CHECK(n < 15 && file[at] == want_types[n], "block %d is $%02X", n, file[at]);
+                if (file[at] == 0x85 && codes < 2) code_at[codes++] = at;
+                if (file[at] == 0x92) unit_at = at;
+                at += be32(file + at) & 0xFFFFFF;
+                n++;
+            }
+            CHECK(n == 15 && be32(file + at) == 4, "15 blocks then the end mark");
+            /* SegLocation lists by number: ALPHA (17) first, then BETA (96). */
+            const uint8_t *sl = file + 28 + 6;
+            CHECK(memcmp(sl, "ALPHA   ", 8) == 0 && be32(sl + 20) == code_at[1], "ALPHA location");
+            CHECK(memcmp(sl + 28, "BETA    ", 8) == 0 && be32(sl + 28 + 20) == code_at[0], "BETA location");
+            CHECK(sl[26] * 256 + sl[27] == 8 + 26, "ALPHA unpacked size");
+            CHECK(sl[18] * 256 + sl[19] == 3, "file number");
+            const uint8_t *ui = file + 28 + 4 + 2 + 2 * 28;
+            CHECK(ui[0] == 0x93 && be32(ui + 14) == unit_at, "unit index points at the UnitBlock");
+            CHECK(be32(file + unit_at + 24) == 0x1234 && file[unit_at + 29] == 2, "UnitBlock size and type");
+            /* BETA's first entry: link name in source case, user name upper case. */
+            const uint8_t *ep = file + code_at[0] - 2 * 24;
+            CHECK(memcmp(ep + 4, "bbb     BBB     ", 16) == 0 && be32(ep + 20) == 0xC00008, "EntryPoint block");
+            CHECK(be32(file + code_at[0] + 4) == 0xC00000, "CodeBlock address");
+        }
+        free(file);
+        free(text);
+    }
+    linker_free(lk);
+    free(lk);
+}
+
+static void test_library_link_errors(void) {
+    static const uint8_t code[] = { 0x45, 0xFA, 0, 0, 0x30, 0x3A, 0, 0, 0x4E, 0x75 };   /* LEA other(PC),A2; MOVE.W other(PC),D0 */
+    static const uint8_t other[] = { 0x4E, 0x75 };
+    static const link_lib_seg_t segs[] = { {"ONE", 20}, {"TWO", 21}, {NULL, 0} };
+    linker_t *lk = calloc(1, sizeof(linker_t));
+    linker_init(lk);
+    lk->position_independent = true;
+    lk->intrinsic_lib = true;
+    lk->lib_segments = segs;
+    const char *d1[] = {"FIRST"}, *d2[] = {"OTHER"}, *r2[] = {"OTHER", "OTHER"};
+    const uint32_t zero[] = {0}, at2[] = {2, 6};
+    /* LEA alone links: it becomes the "load address" word for A2 and OTHER's address ($2A0008). */
+    add_module(lk, "m1", code, 4, "ONE", d1, zero, 1, r2, at2, 1);
+    add_module(lk, "m2", other, sizeof(other), "TWO", d2, zero, 1, NULL, NULL, 0);
+    linker_export_symbol(lk, "FIRST", false);
+    CHECK(linker_link(lk), "LEA to another segment links");
+    if (lk->num_errors == 0)
+        CHECK(be32(lk->out_segs[0].code + 4) == (0xA8000000u | (2u << 23) | (0x2A0008u >> 1)),
+              "IULEA %08X", be32(lk->out_segs[0].code + 4));
+    linker_free(lk);
+
+    linker_init(lk);
+    lk->position_independent = true;
+    lk->intrinsic_lib = true;
+    lk->lib_segments = segs;
+    add_module(lk, "m1", code, sizeof(code), "ONE", d1, zero, 1, r2, at2, 2);
+    add_module(lk, "m2", other, sizeof(other), "TWO", d2, zero, 1, NULL, NULL, 0);
+    linker_export_symbol(lk, "FIRST", false);
+    CHECK(!linker_link(lk), "a data read from another segment is a link error");
+    linker_free(lk);
+
+    linker_init(lk);
+    lk->position_independent = true;
+    lk->intrinsic_lib = true;
+    lk->lib_segments = segs;
+    add_module(lk, "m2", other, sizeof(other), "one", d2, zero, 1, NULL, NULL, 0);
+    linker_export_symbol(lk, "OTHER", false);
+    CHECK(!linker_link(lk), "segment names are case-sensitive: 'one' is not 'ONE'");
+    linker_free(lk);
+    free(lk);
+}
+
+/* A one-segment program calling a library entry: the JSR becomes IUJSR. */
+static void test_program_imports(void) {
+    static const uint8_t prog[] = {
+        0x4E, 0xBA, 0, 0,       /* JSR %_BEGIN */
+        0x4E, 0xBA, 0, 0,       /* JSR LOCAL */
+        0x4E, 0x75,
+        0x4E, 0x75,             /* LOCAL */
+    };
+    static const link_import_t imports[] = { {"%_BEGIN", 0x220204}, {"MAKE_FIL", 0x220100} };
+    linker_t *lk = calloc(1, sizeof(linker_t));
+    linker_init(lk);
+    lk->position_independent = true;
+    lk->imports = imports;
+    lk->num_imports = 2;
+    cg_symbol_t syms[2];
+    cg_reloc_t rels[2];
+    memset(syms, 0, sizeof(syms));
+    memset(rels, 0, sizeof(rels));
+    snprintf(syms[0].name, 64, "MAIN"); syms[0].is_global = true;
+    snprintf(syms[1].name, 64, "LOCAL"); syms[1].offset = 10; syms[1].is_global = true;
+    snprintf(rels[0].symbol, 64, "%%_begin"); rels[0].offset = 2; rels[0].size = 2; rels[0].pc_relative = true;
+    snprintf(rels[1].symbol, 64, "LOCAL"); rels[1].offset = 6; rels[1].size = 2; rels[1].pc_relative = true;
+    CHECK(linker_load_codegen(lk, "prog", prog, sizeof(prog), syms, 2, rels, 2), "load program");
+    lk->modules[0]->is_program = true;
+    lk->modules[0]->program_entry_off = 0;
+    bool ok = linker_link(lk);
+    CHECK(ok, "program links (%s)", lk->num_errors ? lk->errors[0] : "");
+    if (ok) {
+        uint32_t size = 0;
+        const uint8_t *out = linker_get_output(lk, &size);
+        CHECK(size == sizeof(prog) && be32(out) == 0xA0220204, "IUJSR %%_BEGIN: %08X", be32(out));
+        CHECK(be32(out + 4) == 0x4EBA0004, "local call stays PC-relative: %08X", be32(out + 4));
+        CHECK(lk->imports_used == 1, "one import used");
+    }
+    linker_free(lk);
+
+    /* Without the import the same reference is unresolved. */
+    linker_init(lk);
+    lk->position_independent = true;
+    CHECK(linker_load_codegen(lk, "prog", prog, sizeof(prog), syms, 2, rels, 2), "load program");
+    lk->modules[0]->is_program = true;
+    lk->modules[0]->program_entry_off = 0;
+    CHECK(!linker_link(lk), "an undefined name with no library entry is a link error");
+    linker_free(lk);
+    free(lk);
+}
+
+static void test_source_text_helpers(void) {
+    char unit[] = "UNIT u; { IMPLEMENTATION in a comment }\nINTERFACE\n const s = 'implementation';\n"
+                  "(* implementation *) x_implementation = 1;\nImplementation\nprocedure p; begin end;\nend.\n";
+    tc_truncate_to_interface(unit);
+    CHECK(strstr(unit, "x_implementation = 1;\nImplementation END.") != NULL, "cut after the keyword: %s", unit);
+    CHECK(strstr(unit, "procedure") == NULL || strstr(unit, "END.") < strstr(unit, "procedure"), "END. precedes the old body");
+
+    static const char text[] = "; File: ONE\nfirst\n; File: TWO\n  jsr gotoxy\nIO: x\n; File: THREE\nlast\n        .END\n";
+    static const char *const replace[] = { "gotoxy", "%_FGOTOXY", "IO: x\n", "", NULL };
+    char *cut = tc_excerpt_text(text, "; File: TWO", "; File: THREE", " .include defs\n", replace, NULL);
+    CHECK(cut && strcmp(cut, " .include defs\n; File: TWO\n  jsr %_FGOTOXY\n\n        .END\n") == 0, "excerpt: %s", cut ? cut : "(null)");
+    free(cut);
+    cut = tc_excerpt_text(text, NULL, NULL, NULL, NULL, "more\rtext\r .END\r");
+    CHECK(cut && strcmp(cut, "; File: ONE\nfirst\n; File: TWO\n  jsr gotoxy\nIO: x\n; File: THREE\nlast\n\nmore\ntext\n .END\n") == 0,
+          "whole file with an appended one: %s", cut ? cut : "(null)");
+    free(cut);
+    CHECK(tc_excerpt_text(text, "; File: TWO", "; File: NONE", NULL, NULL, NULL) == NULL, "a missing end marker fails");
+    CHECK(tc_excerpt_text(text, "; File: NONE", "; File: TWO", NULL, NULL, NULL) == NULL, "a missing start marker fails");
+}
+
+int main(void) {
+    test_source_text_helpers();
+    test_program_imports();
+    test_entry_order();
+    test_library_link();
+    test_library_link_errors();
+    if (failures) { printf("test_intrinsic: %d FAILED\n", failures); return 1; }
+    printf("test_intrinsic: all passed\n");
+    return 0;
+}
