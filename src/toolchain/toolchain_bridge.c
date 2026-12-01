@@ -47,6 +47,18 @@ typedef struct {
 #define should_skip_dir(n)  tc_should_skip_dir(n)
 #define should_skip_file(n) tc_should_skip_file(n)
 
+static bool path_names_module(const char *path, const char *module);
+
+/* Modules an Apple-ABI target names outright; they are sources even when
+ * the general filter calls the file a utility (LIBHW's DRVRMAIN). */
+static const char *const *g_listed_modules = NULL;
+
+static bool is_listed_module(const char *name) {
+    for (const char *const *m = g_listed_modules; m && *m; m++)
+        if (path_names_module(name, *m)) return true;
+    return false;
+}
+
 static int find_source_files(const char *dir, source_file_t *files, int max_files) {
     int count = 0;
     DIR *d = opendir(dir);
@@ -71,7 +83,7 @@ static int find_source_files(const char *dir, source_file_t *files, int max_file
             if (!ext) continue;
 
             /* Skip non-source files */
-            if (should_skip_file(entry->d_name)) continue;
+            if (should_skip_file(entry->d_name) && !is_listed_module(entry->d_name)) continue;
 
             /* Determine if assembly or Pascal by checking file content */
             bool is_asm = (strcasestr(entry->d_name, "ASM") != NULL) ||
@@ -520,7 +532,7 @@ static bool compile_pascal_file_impl(const char *path, linker_t *lk, bool types_
         codegen_set_apple_abi(cg);
         cg->apple_global_top = &g_apple_global_top;
         cg->apple_unit_id = apple_unit_id(path);
-        cg->apple_main_program = g_apple_target && g_apple_target->segment_order;
+        cg->apple_main_program = g_apple_target != NULL;
         if (cg->apple_unit_id == 0) apple_ok = false;
     }
     strncpy(cg->current_file, path, sizeof(cg->current_file) - 1);
@@ -708,9 +720,9 @@ skip_type_export:;
             }
             if (ok) ok = linker_set_module_pieces(lk, lk->num_modules - 1, pieces, cg->num_seg_extents);
             free(pieces);
-            if (ok && ast && ast->type == AST_PROGRAM)
-                lk->modules[lk->num_modules - 1]->program_entry_off = cg->program_entry;
         }
+        if (ok && g_apple_target && ast && ast->type == AST_PROGRAM)
+            lk->modules[lk->num_modules - 1]->program_entry_off = cg->program_entry;
     }
     if (g_apple_abi && (cg->num_errors > 0 || !apple_ok)) ok = false;
 
@@ -722,6 +734,82 @@ skip_type_export:;
 }
 
 static void note_pascaldefs_equates(const asm68k_t *as);
+
+/* A .PROC with no code of its own (OSINTPASLIB's %_TERM in the OS
+ * configuration). Apple's linker makes it an empty module: its entry
+ * points get an address but bring in nothing, in particular not the
+ * procedure that follows in the source. Only single-segment Apple-ABI
+ * links model this. */
+static bool asm_symbol_in_empty_proc(const asm68k_t *as, const asm_symbol_t *s) {
+    if (!g_apple_target || g_apple_target->segment_order || s->external || !s->defined) return false;
+    int i = s->proc_index;
+    if (i < 0 || i >= as->num_proc_starts) return false;
+    uint32_t end = i + 1 < as->num_proc_starts ? as->proc_starts[i + 1] : as->output_size;
+    return end == as->proc_starts[i];
+}
+
+/* One empty linker module per empty .PROC, carrying its entry points. */
+static bool load_empty_procs(linker_t *lk, const char *path, const asm68k_t *as) {
+    for (int i = 0; i < as->num_proc_starts; i++) {
+        cg_symbol_t syms[16];
+        int n = 0;
+        for (int k = 0; k < as->num_symbols; k++) {
+            const asm_symbol_t *s = &as->symbols[k];
+            if (s->proc_index != i || !asm_symbol_in_empty_proc(as, s)) continue;
+            if (!s->exported && s->type != SYM_PROC && s->type != SYM_FUNC) continue;
+            if (n >= 16) { fprintf(stderr, "ERROR: %s: too many entry points in an empty .PROC\n", path); return false; }
+            memset(&syms[n], 0, sizeof(syms[n]));
+            strncpy(syms[n].name, s->name, sizeof(syms[n].name) - 1);
+            syms[n].is_global = true;
+            n++;
+        }
+        if (n == 0) continue;
+        char name[256];
+        snprintf(name, sizeof(name), "%s#%s", path, syms[0].name);
+        if (!linker_load_codegen(lk, name, NULL, 0, syms, n, NULL, 0)) return false;
+        lk->modules[lk->num_modules - 1]->is_kernel = false;
+    }
+    return true;
+}
+
+/* Apple's linker takes each .PROC/.FUNC as a module of its own and leaves
+ * out the unreferenced ones (a driver gets only the OSINTPASLIB routines it
+ * calls). Procedures the assembler joined with a reference it resolved
+ * itself must stay together, so those ranges become one piece. */
+static bool set_asm_proc_pieces(linker_t *lk, int mod_idx, const asm68k_t *as) {
+    int n = as->num_proc_starts;
+    if (n == 0) return true;
+    link_piece_t *pieces = calloc((size_t)n, sizeof(link_piece_t));
+    int *group = calloc((size_t)n, sizeof(int));
+    if (!pieces || !group) { free(pieces); free(group); return false; }
+    for (int i = 0; i < n; i++) group[i] = i;
+    for (int r = 0; r < as->num_local_refs; r++) {
+        int a = -1, b = -1;
+        for (int i = 0; i < n; i++) {
+            if (as->proc_starts[i] <= as->local_refs[r].site) a = i;
+            if (as->proc_starts[i] <= as->local_refs[r].target) b = i;
+        }
+        if (a < 0 || b < 0 || a == b) continue;
+        int lo = a < b ? a : b, hi = a < b ? b : a;
+        for (int i = lo + 1; i <= hi; i++) group[i] = group[lo];
+    }
+    int np = 0;
+    for (int i = 0; i < n; i++) {
+        uint32_t end = i + 1 < n ? as->proc_starts[i + 1] : as->output_size;
+        /* group[] only ever points at an earlier procedure, so chase it. */
+        int g = i;
+        while (group[g] != g) g = group[g];
+        if (g != i) { pieces[np - 1].end = end; continue; }
+        if (end == as->proc_starts[i]) continue;
+        pieces[np].start = as->proc_starts[i];
+        pieces[np].end = end;
+        np++;
+    }
+    bool ok = linker_set_module_pieces(lk, mod_idx, pieces, np);
+    free(pieces);
+    free(group);
+    return ok;
+}
 
 static bool assemble_file(const char *path, linker_t *lk, const char *source_root) {
     asm68k_t *as = calloc(1, sizeof(asm68k_t));
@@ -785,6 +873,7 @@ static bool assemble_file(const char *path, linker_t *lk, const char *source_roo
                     asm_symbol_t *s = &as->symbols[i];
                     if (!s->exported && !s->external &&
                         s->type != SYM_PROC && s->type != SYM_FUNC) continue;
+                    if (asm_symbol_in_empty_proc(as, s)) continue;
                     strncpy(syms[nsyms].name, s->name, 63);
                     syms[nsyms].offset = s->value;
                     /* .PROC/.FUNC are global entry points even without .DEF */
@@ -851,6 +940,8 @@ static bool assemble_file(const char *path, linker_t *lk, const char *source_roo
             if (ok) ok = linker_set_module_pieces(lk, lk->num_modules - 1, pieces, np);
             free(pieces);
         }
+        if (ok && g_apple_target && !g_apple_target->segment_order)
+            ok = set_asm_proc_pieces(lk, lk->num_modules - 1, as) && load_empty_procs(lk, path, as);
         free(syms);
         free(rels);
     }
@@ -876,11 +967,11 @@ static void put32(uint8_t *p, uint32_t v) { put16(p, v >> 16); put16(p + 2, v); 
  *
  * Returns a malloc'd buffer padded to whole 512-byte pages, or NULL. */
 static uint8_t *build_driver_object(const uint8_t *code, uint32_t code_size,
-                                    uint32_t main_entry, uint32_t *out_size) {
+                                    uint32_t main_entry, uint32_t data_size, uint32_t *out_size) {
     enum {
-        VERSION_SIZE = 4 + 24, EXEC_SIZE = 4 + 40 + 2 + 12 + 2 + 6,
+        VERSION_SIZE = 4 + 24, EXEC_SIZE = 4 + 40 + 2 + 12 + 2 + 6 + 6,
         MODNAME_SIZE = 4 + 20, START_SIZE = 4 + 8, CODE_HDR = 8, END_SIZE = 8, EOF_SIZE = 4,
-        SEG_MEMLOC = 0x20000  /* logical address of code segment 1 */
+        SEG_MEMLOC = 0x220000  /* MMU segment 17, where Apple's linker bases segment 1 */
     };
     /* LOADCD reads the block size as a signed 16-bit integer. */
     if (code_size == 0 || (code_size & 1) || code_size + CODE_HDR > 32767) return NULL;
@@ -897,8 +988,8 @@ static uint8_t *build_driver_object(const uint8_t *code, uint32_t code_size,
 
     p[0] = 0x98; put16(p + 2, EXEC_SIZE);                 /* Executable */
     put32(p + 4, 0x00F80100);                             /* JTLaddr */
-    put32(p + 8, 0x16);                                   /* JTSize */
-    put32(p + 12, 0);                                     /* DataSize */
+    put32(p + 8, 0x1C);                                   /* JTSize */
+    put32(p + 12, data_size);                             /* DataSize: unit-level and program variables */
     put32(p + 16, 0);                                     /* MainSize */
     put32(p + 20, 0x100);                                 /* JTSegDelta */
     put32(p + 24, 0x100);                                 /* StkSegDelta */
@@ -913,7 +1004,13 @@ static uint8_t *build_driver_object(const uint8_t *code, uint32_t code_size,
     put32(p + 54, SEG_MEMLOC);                            /*   MemLoc */
     put16(p + 58, 1);                                     /* one jump-table descriptor */
     put16(p + 60, 0x4EF9);                                /*   JMP abs.L */
-    put32(p + 62, SEG_MEMLOC + main_entry);               /*   main program entry */
+    /* The CodeBlock header is loaded with the code (Apple's system.cd_Sony:
+     * main program at code offset $4D0, entry $2204D8); PWBT takes this
+     * address minus 8 as the boot loader's entry offset. */
+    put32(p + 62, SEG_MEMLOC + CODE_HDR + main_entry);
+    put16(p + 66, 0x2258);                                /* jump-table tail: MOVEA.L (A0)+,A1 */
+    put16(p + 68, 0x2F08);                                /*   MOVE.L A0,-(SP) */
+    put16(p + 70, 0x4ED1);                                /*   JMP (A1) */
     p += EXEC_SIZE;
 
     p[0] = 0x80; put16(p + 2, MODNAME_SIZE);              /* ModuleName */
@@ -1226,6 +1323,7 @@ build_result_t toolchain_build(const char *source_dir,
     }
     g_apple_abi = target->apple_abi;
     g_apple_target = target->apple_abi ? target : NULL;
+    g_listed_modules = target->apple_abi ? target->modules : NULL;
     if (g_apple_abi) {
         g_apple_global_top = 0;
         g_num_apple_units = 0;
@@ -1776,7 +1874,12 @@ build_result_t toolchain_build(const char *source_dir,
             }
         } else {
             const uint8_t *code = link_ok ? linker_get_output(lk, &code_size) : NULL;
-            if (code && sources_ok) obj = build_driver_object(code, code_size, lk->program_entry, &obj_size);
+            if (code && sources_ok) {
+                uint32_t data_size = ((uint32_t)g_apple_global_top + 1) & ~1u;
+                obj = build_driver_object(code, code_size, lk->program_entry, data_size, &obj_size);
+                fprintf(stderr, "TARGET '%s': %u bytes of variables, main program at code offset $%X\n",
+                        target->name, data_size, lk->program_entry);
+            }
         }
         char obj_path[512];
         snprintf(obj_path, sizeof(obj_path), "%s/%s", target_dir, target->out_path);

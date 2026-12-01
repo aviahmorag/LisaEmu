@@ -85,7 +85,8 @@ for a reason — don't ask to relax them.
 make                    # Build standalone emulator (SDL2)
 make audit              # Toolchain audit, all 4 stages (primary diagnostic)
 make audit-parser | audit-codegen | audit-asm | audit-linker
-make test               # Toolchain unit tests (test_nested_recover)
+make test               # Toolchain unit tests
+make substituted-image  # Apple's disk with every file we build put in (docs/SUBSTITUTION.md)
 python3 -m unittest discover -s scripts/tests   # Disk-image tool tests
 python3 scripts/lisafs.py ls <image>            # List/extract files from a ProFile image
 ./build/lisaemu --headless Lisa_Source 1000   # Headless boot test (frames)
@@ -175,44 +176,40 @@ hardware, no symbol map, no HLEs/probes):
 Apple's files on a COPY of the reference disk with ours, one at a time.
 The reference disk is a test scaffold only; the deliverable is a system
 built entirely from `Lisa_Source`.
-- **Done (2026-12-01): ProFile driver.** Target `SYSTEM.CD_PROFILE.REAL`
-  (6944 bytes of our code vs Apple's 5422) boots Apple's LOS 3.0 to the
-  desktop. Reproduce:
-  `./build/lisaemu --headless Lisa_Source 1` then
-  `python3 scripts/lisafs.py replace prebuilt/los_compilation_base.image system.cd_profile build/LisaOS.lisa/SYSTEM.CD_PROFILE.REAL/system.cd_Profile .claude-tmp/work.image`
-  and boot `.claude-tmp/work.image` with the headless workflow above.
-- The compiler now has two ABIs behind a per-target flag: legacy (used by
-  the from-source kernel and its HLEs) and **Apple ABI** (Apple's record
-  layout, left-to-right push, callee pops, result in caller-reserved
-  slot, PC-relative, position-independent link, real object files).
-  Whatever Apple-ABI mode cannot express is a compile error.
-- **Done (2026-12-01): the kernel.** Opt-in target `SYSTEM.OS.REAL`
-  (`LISAEMU_BUILD_SYSTEM_OS_REAL=1`; Apple ABI, linked the way Apple's
-  linker does: 24 segments in Apple's order, a jump table at `d(A5)`;
-  319 KB of code vs Apple's 181 KB) on a copy of the reference disk boots
-  Apple's LOS 3.0 to the Office System desktop. The screen is
-  byte-identical to the one Apple's kernel gives at 6000 and at 9000
-  frames, alone and together with our ProFile driver.
-  Reproduce: `sh .claude-tmp/kernel_build.sh && sh .claude-tmp/kernel_boot.sh 6000`
-  (spelled out in `docs/TOOLCHAIN.md`, "Kernel in Apple ABI", with the
-  list of miscompiles the boot exposed).
-- Kernel debugging: `LISA_KMAP=<segments.map>` + `LISA_KTRACE=<file>`
-  (+ `LISA_KARGS=routine,...`) trace our kernel by routine name;
-  `LISA_LDRTRACE=1` logs kernel-to-loader calls and also works under
-  Apple's kernel, so the two runs can be diffed without symbols.
-  `.claude-tmp/tools/asmdiff.py` compares our routines with Apple's
-  `system.os` instruction by instruction (assembly routines must match).
-- Unit-level variables are laid out by rule (A5 downward in declaration
-  order, identifier lists last name first); the build fails if SYSGLOBAL
-  disagrees with any of 31 PASCALDEFS equates.
-- A segment is limited to 32,759 bytes (the loader's 16-bit size); `init`
-  is at 30.6 KB, so a code-size regression there fails the build.
-- **Next:** exercise the desktop on our kernel beyond the boot (dismiss
-  the alert, menus, open icons, launch an application, shut down) and
-  compare with Apple's kernel; then substitute the next files
-  (`system.shell`, the remaining drivers, the libraries). Size (1.76x
-  Apple's): register allocation and short branches.
-- No LOS 3.1-vs-3.0 interface mismatch was found for the driver.
+- **Scoreboard: `docs/SUBSTITUTION.md`** (every file on the disk, whose
+  it is, how it was verified). One step builds it all:
+  `make substituted-image` writes `build/substituted.image`.
+- **Ours and running (2026-12-01):** the boot loader in the boot blocks
+  (`SYSTEM.BT_PROFILE.REAL`), `system.os` (`SYSTEM.OS.REAL`, now in the
+  default build), `system.lld` (`SYSTEM.LLD.REAL`) and the drivers the
+  boot loads (`system.cd_Profile`, `_Console`, `_Sony`). With all of them
+  on the disk the boot reaches the Office System desktop, screen
+  byte-identical to Apple's at 6000 and 9000 frames, and our code (not
+  Apple's) is what is in RAM.
+- **Ours, never run:** the other seven `system.cd_*` drivers and
+  `system.bt_Sony` / `system.bt_Priam Disk`. The boot does not read them;
+  the evidence is that their assembly matches Apple's binaries.
+- The compiler has two ABIs behind a per-target flag: legacy (the
+  from-source kernel and its HLEs) and **Apple ABI** (everything above).
+  Whatever Apple-ABI mode cannot express is a compile error. Conventions,
+  the assembler rules taken from Apple's binaries, and the miscompiles
+  found so far are in `docs/TOOLCHAIN.md`.
+- Tools: `scripts/lisafs.py replace | bootwrite | usage`;
+  `LISA_DISKTRACE=<file>` records the blocks a boot reads (which files the
+  boot uses is measured with it); `LISA_KMAP`/`LISA_KTRACE`/`LISA_KARGS`
+  trace our kernel by routine; `LISA_LDRTRACE=1` logs kernel-to-loader
+  calls. Developer scripts in `.claude-tmp/tools` (`asmdiff.py`,
+  `drvdiff.py`, `seqdiff.py`, `inram.py`; capstone in `.claude-tmp/venv`).
+- Limits to watch: a kernel segment is at most 32,759 bytes; the boot
+  loader must fit 29 boot blocks (14,848 bytes) and is at 14,720. Our
+  Pascal code is about 1.5 times Apple's size.
+- **Next:** intrinsic libraries. Build IOSPASLIB (LIBS/LIBPL) as an
+  intrinsic library (`+I` link, unit/segment tables, `Intrinsic.Lib`),
+  then `system.shell` (APPS/APEW), SYS1LIB, SYS2LIB, PRLIB, the Desktop
+  Manager. `system.lld`'s dummy main program uses OSINTPASLIB until then.
+  LisaBug (`system.debug*`) has no source. Also still open: exercising
+  the desktop beyond the boot on our kernel.
+- No LOS 3.1-vs-3.0 interface mismatch has been found so far.
 
 **Track 3 — from source:**
 - **27/27** kernel milestones reached natively.

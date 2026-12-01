@@ -4505,6 +4505,7 @@ static bool hle_prof_entry(lisa_t *lisa, m68k_t *cpu) {
         cpu->pc += 2;
         return true;
     } else {
+        if (profile_read_hook) profile_read_hook(sector);
         block = lisa->prof.data + (size_t)sector * 532;
     }
 

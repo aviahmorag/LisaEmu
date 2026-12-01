@@ -62,6 +62,8 @@ static bool profile_block_in_range(const profile_t *p, uint32_t block) {
     return block < profile_block_count(p);
 }
 
+void (*profile_read_hook)(uint32_t block);
+
 /* Queue status + block for the host to strobe out. */
 static void profile_do_read(profile_t *p) {
     uint8_t *status = p->out_buf;
@@ -73,6 +75,7 @@ static void profile_do_read(profile_t *p) {
     if (p->block_num == PROFILE_SPARE_TABLE_BLOCK) {
         profile_fill_spare_table(p, sector);
     } else if (profile_block_in_range(p, p->block_num)) {
+        if (profile_read_hook) profile_read_hook(p->block_num);
         memcpy(sector, p->data + (size_t)p->block_num * PROFILE_SECTOR_SIZE,
                PROFILE_SECTOR_SIZE);
     } else {

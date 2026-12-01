@@ -37,7 +37,10 @@ TOOL_OBJECTS = $(patsubst $(TOOLDIR)/%.c,$(BUILDDIR)/%.o,$(TOOL_SOURCES))
 
 TARGET = $(BUILDDIR)/lisaemu
 
-.PHONY: all clean test test-m68k-suite
+.PHONY: all clean test test-m68k-suite substituted-image
+
+REFERENCE_IMAGE ?= prebuilt/los_compilation_base.image
+LISA_SOURCE ?= Lisa_Source
 
 all: $(TARGET)
 
@@ -61,6 +64,13 @@ $(BUILDDIR):
 
 clean:
 	rm -rf $(BUILDDIR)
+
+# Apple's reference disk with every file we build from source put in
+# (docs/SUBSTITUTION.md). Builds all targets first; any failure stops here.
+substituted-image: $(TARGET)
+	./$(TARGET) --headless $(LISA_SOURCE) 1 > $(BUILDDIR)/toolchain.out 2> $(BUILDDIR)/toolchain.log || \
+		{ grep -E "^ERROR|error:" $(BUILDDIR)/toolchain.log | head -20; exit 1; }
+	python3 scripts/make_substituted_image.py "$(REFERENCE_IMAGE)" $(BUILDDIR)/LisaOS.lisa $(BUILDDIR)/substituted.image
 
 # Build without SDL (library only, for testing compilation)
 lib: $(OBJECTS) $(TOOL_OBJECTS)

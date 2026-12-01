@@ -82,6 +82,38 @@ static void test_read_block(void) {
     free(img);
 }
 
+static uint32_t hook_blocks[4];
+static int hook_calls;
+
+static void record_read(uint32_t block) {
+    if (hook_calls < 4) hook_blocks[hook_calls] = block;
+    hook_calls++;
+}
+
+/* The read observer (LISA_DISKTRACE) sees each block read from the image,
+ * not the identity pseudo-block, and changes nothing. */
+static void test_read_hook(void) {
+    printf("test_read_hook\n");
+    uint8_t *img = make_image();
+    profile_t p;
+    profile_init(&p);
+    profile_mount(&p, img, TEST_BLOCKS * PROFILE_SECTOR_SIZE);
+    uint8_t out[PROFILE_STATUS_SIZE + PROFILE_SECTOR_SIZE];
+
+    hook_calls = 0;
+    profile_read_hook = record_read;
+    read_block(&p, 7, out);
+    read_block(&p, PROFILE_SPARE_TABLE_BLOCK, out);
+    read_block(&p, 12, out);
+    profile_read_hook = NULL;
+    read_block(&p, 9, out);
+    CHECK(hook_calls == 2 && hook_blocks[0] == 7 && hook_blocks[1] == 12,
+          "hook saw %d reads (%u, %u), expected blocks 7 and 12", hook_calls, hook_blocks[0], hook_blocks[1]);
+    CHECK(memcmp(out + PROFILE_STATUS_SIZE, img + 9 * PROFILE_SECTOR_SIZE, PROFILE_SECTOR_SIZE) == 0,
+          "reads must be unchanged by the observer");
+    free(img);
+}
+
 static void test_spare_table(void) {
     printf("test_spare_table\n");
     uint8_t *img = make_image();
@@ -207,6 +239,7 @@ static void test_via_timer2(void) {
 
 int main(void) {
     test_read_block();
+    test_read_hook();
     test_spare_table();
     test_write_block();
     test_declined_and_bad_commands();

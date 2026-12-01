@@ -61,6 +61,28 @@ static void kt_describe(FILE *f, uint32_t addr) {
  * open. The loader is the same binary whichever kernel runs, so this
  * compares our kernel with Apple's without needing symbols. */
 static bool kt_loader_trace;
+
+/* LISA_DISKTRACE=<path> lists the ProFile blocks the guest read, in order of
+ * first read; `scripts/lisafs.py usage` turns that into files. */
+#define DT_MAX_BLOCKS 0x10000
+static uint8_t dt_seen[DT_MAX_BLOCKS];
+static uint32_t dt_order[DT_MAX_BLOCKS];
+static int dt_count;
+
+static void dt_read(uint32_t block) {
+    if (block >= DT_MAX_BLOCKS) {
+        fprintf(stderr, "LISA_DISKTRACE: block $%X is beyond the trace table\n", block);
+        exit(1);
+    }
+    if (!dt_seen[block]) { dt_seen[block] = 1; dt_order[dt_count++] = block; }
+}
+
+static bool dt_save(const char *path) {
+    FILE *f = fopen(path, "w");
+    if (!f) { perror(path); return false; }
+    for (int i = 0; i < dt_count; i++) fprintf(f, "%u\n", dt_order[i]);
+    return fclose(f) == 0;
+}
 static uint32_t kt_loader_entry;
 
 static void kt_loader_call(m68k_t *cpu) {
@@ -386,6 +408,8 @@ int main(int argc, char *argv[]) {
         fprintf(stderr, "LISA_KTRACE needs LISA_KMAP=<segments.map>\n");
         return 1;
     }
+    const char *disktrace_path = getenv("LISA_DISKTRACE");
+    if (disktrace_path) profile_read_hook = dt_read;
     kt_loader_trace = getenv("LISA_LDRTRACE") != NULL;
     if (kt_loader_trace && !kmap_path) {
         m68k_trace_insn_hook = kt_insn;
@@ -508,6 +532,7 @@ int main(int argc, char *argv[]) {
             }
             fclose(kf);
         }
+        if (disktrace_path && !dt_save(disktrace_path)) return 1;
         if (kmap_path) {
             printf("\n  PC is ");
             kt_describe(stdout, lisa.cpu.pc & 0xFFFFFF);

@@ -52,6 +52,7 @@ typedef struct {
     bool exported;      /* .DEF */
     bool external;      /* .REF */
     int section;        /* Which section this belongs to */
+    int proc_index;     /* .PROC/.FUNC (index into proc_starts) the label is in; -1 before the first */
 } asm_symbol_t;
 
 /* Relocation entry */
@@ -165,6 +166,14 @@ typedef struct {
      * that references it. */
     uint32_t proc_starts[2048];
     int num_proc_starts;
+    /* pc_relative_refs: Apple's assembler writes `0(An)` as `(An)` and
+     * `MOVE #0,<ea>` as `CLR <ea>` when the zero is known on first sight.
+     * Pass 1 decides per candidate (in order) and pass 2 repeats it, so
+     * both passes size the instruction alike. */
+    uint8_t *zero_fold;
+    int zero_fold_capacity;
+    int zero_fold_seq;
+    int expr_unknown;            /* lookups of not-yet-defined symbols so far */
     /* pc_relative_refs: PC-relative references the assembler resolved
      * itself (pass 2). One that crosses a .SEG boundary cannot work: the
      * two segments are placed apart by the linker. */

@@ -521,98 +521,141 @@ static int pic_defining_module(linker_t *lk, const char *name, int *sym_idx) {
     return sym->module_idx;
 }
 
+static link_piece_t *piece_at(link_module_t *mod, uint32_t offset);
+
+/* The piece that defines a relocation's symbol; reports unresolved names. */
+static link_piece_t *pic_reloc_target(linker_t *lk, link_module_t *from, int r,
+                                      link_module_t **def_mod, int *sym_idx) {
+    const char *name = from->relocs[r].symbol;
+    int def = pic_defining_module(lk, name, sym_idx);
+    if (def < 0) {
+        link_error(lk, "%s+$%X: unresolved external '%s'", from->name, from->relocs[r].offset, name);
+        return NULL;
+    }
+    link_module_t *mod = lk->modules[def];
+    /* An empty module has an address and nothing to keep alive. */
+    if (mod->code_size == 0) return NULL;
+    link_piece_t *p = piece_at(mod, (uint32_t)lk->symbols[*sym_idx].value);
+    if (!p) {
+        link_error(lk, "%s+$%X: '%s' is outside the code of %s",
+                   from->name, from->relocs[r].offset, name, mod->name);
+        return NULL;
+    }
+    *def_mod = mod;
+    return p;
+}
+
 static bool linker_link_pic(linker_t *lk) {
-    bool *live = calloc((size_t)lk->num_modules, sizeof(bool));
-    int *work = calloc((size_t)lk->num_modules, sizeof(int));
-    if (!live || !work) {
+    /* A module nobody split is one piece. */
+    int total_pieces = 0;
+    for (int i = 0; i < lk->num_modules; i++) {
+        link_module_t *mod = lk->modules[i];
+        if (!mod->pieces && mod->code_size > 0 && !linker_set_module_pieces(lk, i, NULL, 0)) return false;
+        for (int k = 0; k < mod->num_pieces; k++) mod->pieces[k].live = false;
+        total_pieces += mod->num_pieces;
+    }
+    link_piece_t **work = calloc((size_t)total_pieces + 1, sizeof(*work));
+    link_module_t **work_mod = calloc((size_t)total_pieces + 1, sizeof(*work_mod));
+    if (!work || !work_mod) {
         link_error(lk, "out of memory");
-        free(live); free(work);
+        free(work); free(work_mod);
         return false;
     }
-
-    /* Roots: the entry module, plus the main program. Apple's linker
-     * keeps the PROGRAM even though a driver is never entered through it. */
     int nwork = 0;
-    int program = lk->modules[0]->is_program ? 0 : -1;  /* a kernel's entry IS its main program */
-    live[0] = true;
-    work[nwork++] = 0;
-    for (int i = 1; i < lk->num_modules; i++) {
-        if (!lk->modules[i]->is_program) continue;
+#define PIC_PUSH(m, p) do { \
+        if (!(p)->live) { (p)->live = true; work[nwork] = (p); work_mod[nwork] = (m); nwork++; } \
+    } while (0)
+
+    /* Roots: the entry (first code of module 0), plus the main program.
+     * Apple's linker keeps the PROGRAM even though a driver is never
+     * entered through it, and drops every routine nothing references. */
+    int program = -1;
+    if (lk->num_modules > 0 && lk->modules[0]->num_pieces > 0)
+        PIC_PUSH(lk->modules[0], &lk->modules[0]->pieces[0]);
+    for (int i = 0; i < lk->num_modules; i++) {
+        link_module_t *mod = lk->modules[i];
+        if (!mod->is_program) continue;
         if (program >= 0) link_error(lk, "more than one main program");
         program = i;
-        live[i] = true;
-        work[nwork++] = i;
+        for (int k = 0; k < mod->num_pieces; k++) PIC_PUSH(mod, &mod->pieces[k]);
     }
     if (program < 0) link_error(lk, "no main program (PROGRAM module) to link");
     while (nwork > 0) {
-        link_module_t *mod = lk->modules[work[--nwork]];
+        nwork--;
+        link_piece_t *p = work[nwork];
+        link_module_t *mod = work_mod[nwork];
         for (int r = 0; r < mod->num_relocs; r++) {
-            const char *name = mod->relocs[r].symbol;
+            uint32_t off = mod->relocs[r].offset;
+            if (off < p->start || off >= p->end) continue;
             if (!mod->relocs[r].pc_relative) {
                 link_error(lk, "%s+$%X: absolute reference to '%s' in a position-independent link",
-                           mod->name, mod->relocs[r].offset, name);
+                           mod->name, off, mod->relocs[r].symbol);
                 continue;
             }
+            link_module_t *dm;
             int sym_idx;
-            int def = pic_defining_module(lk, name, &sym_idx);
-            if (def < 0) {
-                link_error(lk, "%s+$%X: unresolved external '%s'",
-                           mod->name, mod->relocs[r].offset, name);
-                continue;
-            }
-            if (!live[def]) {
-                live[def] = true;
-                work[nwork++] = def;
-            }
+            link_piece_t *t = pic_reloc_target(lk, mod, r, &dm, &sym_idx);
+            if (t) PIC_PUSH(dm, t);
         }
     }
+#undef PIC_PUSH
+    free(work);
+    free(work_mod);
 
     uint32_t addr = 0;
-    for (int i = 0; i < lk->num_modules; i++) {
-        link_module_t *mod = lk->modules[i];
-        mod->is_kernel = live[i];
-        if (!live[i]) continue;
-        if (addr & 1) addr++;
-        mod->base_addr = addr;
-        addr += mod->code_size;
-    }
-    if (addr & 1) addr++;
-
     fprintf(stderr, "=== MODULE MAP (position-independent) ===\n");
     for (int i = 0; i < lk->num_modules; i++) {
         link_module_t *mod = lk->modules[i];
-        if (live[i])
-            fprintf(stderr, "  $%06X-$%06X (%6u bytes) %s\n", mod->base_addr,
-                    mod->base_addr + mod->code_size - 1, mod->code_size, mod->name);
+        uint32_t live_bytes = 0, dead_bytes = 0, first = addr;
+        for (int k = 0; k < mod->num_pieces; k++) {
+            link_piece_t *p = &mod->pieces[k];
+            if (!p->live) { dead_bytes += p->end - p->start; continue; }
+            if (live_bytes == 0) first = addr;
+            p->addr = addr;
+            addr += (p->end - p->start + 1) & ~1u;
+            live_bytes += p->end - p->start;
+        }
+        mod->is_kernel = live_bytes > 0;
+        mod->base_addr = mod->code_size == 0 ? addr : first;
+        if (live_bytes > 0)
+            fprintf(stderr, "  $%06X-$%06X (%6u bytes, %u unreferenced) %s\n", first, addr - 1,
+                    live_bytes, dead_bytes, mod->name);
         else
-            fprintf(stderr, "  (unreferenced, not linked: %u bytes) %s\n",
-                    mod->code_size, mod->name);
+            fprintf(stderr, "  (unreferenced, not linked: %u bytes) %s\n", mod->code_size, mod->name);
     }
     fprintf(stderr, "=== END MODULE MAP (total $%X = %u bytes) ===\n", addr, addr);
 
     for (int i = 0; i < lk->num_symbols; i++) {
         link_symbol_t *sym = &lk->symbols[i];
-        if (sym->type != LSYM_ENTRY || sym->module_idx < 0 ||
-            sym->module_idx >= lk->num_modules || !live[sym->module_idx])
+        if (sym->type != LSYM_ENTRY || sym->is_const || sym->module_idx < 0 ||
+            sym->module_idx >= lk->num_modules)
             continue;
-        if (!sym->is_const) sym->value += (int32_t)lk->modules[sym->module_idx]->base_addr;
+        if (lk->modules[sym->module_idx]->code_size == 0) {
+            sym->value = (int32_t)lk->modules[sym->module_idx]->base_addr;
+            sym->resolved = true;
+            continue;
+        }
+        link_piece_t *p = piece_at(lk->modules[sym->module_idx], (uint32_t)sym->value);
+        if (!p || !p->live) continue;
+        sym->value = (int32_t)(p->addr + ((uint32_t)sym->value - p->start));
         sym->resolved = true;
     }
 
     int out_of_range = 0;
     for (int m = 0; m < lk->num_modules && lk->num_errors == 0; m++) {
         link_module_t *mod = lk->modules[m];
-        if (!live[m]) continue;
         for (int r = 0; r < mod->num_relocs; r++) {
             uint32_t offset = mod->relocs[r].offset;
+            link_piece_t *p = piece_at(mod, offset);
+            if (!p || !p->live) continue;
             int sym_idx;
             (void)pic_defining_module(lk, mod->relocs[r].symbol, &sym_idx);
-            if (mod->relocs[r].size != 2 || offset + 2 > mod->code_size) {
-                link_error(lk, "%s+$%X: PC-relative reference to '%s' must be a 16-bit field inside the module",
+            if (mod->relocs[r].size != 2 || offset + 2 > p->end) {
+                link_error(lk, "%s+$%X: PC-relative reference to '%s' must be a 16-bit field inside the routine",
                            mod->name, offset, mod->relocs[r].symbol);
                 continue;
             }
-            int32_t disp = lk->symbols[sym_idx].value - (int32_t)(mod->base_addr + offset);
+            int32_t disp = lk->symbols[sym_idx].value - (int32_t)(p->addr + (offset - p->start));
             if (disp < -32768 || disp > 32767) {
                 if (out_of_range++ < 5)
                     fprintf(stderr, "linker: %s+$%X: '%s' is %d bytes away, out of 16-bit PC-relative range\n",
@@ -624,30 +667,34 @@ static bool linker_link_pic(linker_t *lk) {
         }
     }
 
-    free(work);
     if (out_of_range > 0)
         link_error(lk, "%d references are out of 16-bit PC-relative range: "
                    "this code does not fit one segment", out_of_range);
-    if (lk->num_errors > 0) {
-        free(live);
-        return false;
-    }
+    if (lk->num_errors > 0) return false;
 
     lk->output = calloc(1, addr ? addr : 1);
     if (!lk->output) {
         link_error(lk, "cannot allocate %u bytes for output", addr);
-        free(live);
         return false;
     }
     lk->output_size = addr;
     lk->output_capacity = addr;
-    for (int i = 0; i < lk->num_modules; i++)
-        if (live[i] && lk->modules[i]->code_size > 0)
-            memcpy(lk->output + lk->modules[i]->base_addr, lk->modules[i]->code,
-                   lk->modules[i]->code_size);
+    for (int i = 0; i < lk->num_modules; i++) {
+        link_module_t *mod = lk->modules[i];
+        for (int k = 0; k < mod->num_pieces; k++) {
+            link_piece_t *p = &mod->pieces[k];
+            if (p->live) memcpy(lk->output + p->addr, mod->code + p->start, p->end - p->start);
+        }
+    }
     lk->segments[0].size = addr;
-    lk->program_entry = lk->modules[program]->base_addr;
-    free(live);
+    /* Without a recorded entry the program module is nothing but its body. */
+    link_module_t *pm = lk->modules[program];
+    lk->program_entry = pm->base_addr;
+    if (pm->program_entry_off >= 0) {
+        link_piece_t *ep = piece_at(pm, (uint32_t)pm->program_entry_off);
+        if (!ep) { link_error(lk, "%s: main program entry is outside the module's code", pm->name); return false; }
+        lk->program_entry = ep->addr + ((uint32_t)pm->program_entry_off - ep->start);
+    }
     return true;
 }
 

@@ -134,6 +134,10 @@ class VolumeTests(unittest.TestCase):
                          [(FILE_A, "alpha.bin", 700, 2), (FILE_B, "Beta.Text", 1024, 2)])
         self.assertEqual(volume.read_file(files[0]), DATA_A)
         self.assertEqual(volume.read_file(files[1]), DATA_B)
+        # Blocks before the MDDF are boot blocks; the MDDF itself is filesystem.
+        boot_block = lisafs.interleave(21) if interleaved else 1
+        self.assertEqual(volume.usage([boot_block, volume.page_block(MDDF_PAGE), volume.page_block(9)]),
+                         {"boot": 1, "fs": 1, FILE_A: 1})
 
     def test_linear_image(self):
         self.check_volume(interleaved=False)
@@ -345,6 +349,113 @@ class CddTests(unittest.TestCase):
             lisafs.parse_cdd(raw)
 
 
+def make_object(code, data_size=0x120, entry=6, segments=1, with_version=True, size_unpacked=None):
+    """An executable object file with one CodeBlock, as Apple's linker lays it out."""
+    mem_loc = 0x220000
+    blocks = b""
+    if with_version:
+        blocks += b"\x99\0\0\x1c" + bytes(24)
+    code_block_size = 8 + len(code)
+    executable = (struct.pack(">iiiiiiiiii", 0x00F80100, 0x1C, data_size, 0, 0x100, 0x100, 0x2800,
+                              0x20000, 0x1000, 0x20000)
+                  + struct.pack(">h", segments)
+                  + struct.pack(">iHHi", 0, 0, code_block_size if size_unpacked is None else size_unpacked,
+                                mem_loc)
+                  + struct.pack(">hHi", 1, 0x4EF9, mem_loc + 8 + entry) + bytes.fromhex("22582f084ed1"))
+    blocks += b"\x98" + (4 + len(executable)).to_bytes(3, "big") + executable
+    blocks += b"\x80\0\0\x18" + b"MainProg        " + bytes(4)
+    blocks += b"\x84\0\0\x0c" + bytes(8)
+    blocks += b"\x85" + code_block_size.to_bytes(3, "big") + struct.pack(">i", mem_loc) + code
+    blocks += b"\x81\0\0\x08" + struct.pack(">i", len(code)) + b"\0\0\0\x04"
+    return blocks
+
+
+BOOT_CODE = (bytes.fromhex("4efa0016aaaa0850") + bytes(8) + bytes(range(256)) * 6)[:1300]
+FS_BLOCK0 = 14      # with the MDDF at logical block 22, the volume starts at block 8
+
+
+def add_boot_block(image, fs_block0=FS_BLOCK0, volume=36):
+    """Give an interleaved test image the boot block PWBT left on a real disk."""
+    data = bytearray(512)
+    data[0:8] = bytes.fromhex("4efa0016aaaa0850")
+    data[14:16] = struct.pack(">H", fs_block0)
+    tag = struct.pack(">HHhH", 0, volume, 0xAAAA - 0x10000, 0x8200) + b"\xff\xff\xff\0\0\0" + b"\xff" * 6
+    image[0:lisafs.BLOCK_SIZE] = lisafs.seal_block(tag + bytes(data))
+    return image
+
+
+class BootTests(unittest.TestCase):
+    def setUp(self):
+        self.volume = lisafs.Volume(bytes(add_boot_block(build_image(interleaved=True))))
+
+    def logical(self, n):
+        block = lisafs.interleave(n)
+        return self.volume.block_tag(block), self.volume.block_data(block)
+
+    def test_parse_object(self):
+        program = lisafs.parse_boot_object(make_object(BOOT_CODE))
+        self.assertEqual((program.code, program.data_size, program.entry), (BOOT_CODE, 0x120, 6))
+        self.assertEqual(lisafs.parse_boot_object(make_object(BOOT_CODE, with_version=False)).entry, 6)
+
+    def test_parse_object_errors(self):
+        for bad, message in (
+            (b"\x85\0\0\x08" + bytes(4), "not executable"),
+            (make_object(BOOT_CODE, segments=2), "one segment"),
+            (make_object(BOOT_CODE, size_unpacked=40), "segment table says 40"),
+            (make_object(BOOT_CODE, entry=5000), "outside"),
+            (make_object(BOOT_CODE, data_size=0x8000), "16-bit"),
+            (make_object(BOOT_CODE)[:60], "bad block size"),
+        ):
+            with self.assertRaisesRegex(lisafs.LisaFSError, message):
+                lisafs.parse_boot_object(bad)
+
+    def test_layout_comes_from_the_boot_block(self):
+        self.assertEqual(self.volume.boot_layout(), (8, FS_BLOCK0))
+
+    def test_write_places_code_as_pwbt_does(self):
+        used = self.volume.write_boot_blocks(lisafs.parse_boot_object(make_object(BOOT_CODE)))
+        self.assertEqual(used, 3)
+        # Block 0 of the device, then the blocks after the mount table (9, 10, ...).
+        code = b"".join(self.logical(n)[1] for n in (0, 9, 10))
+        self.assertEqual(code[:8], BOOT_CODE[:8])
+        self.assertEqual(struct.unpack(">HHHH", code[8:16]), (0x120, len(BOOT_CODE), 6, FS_BLOCK0))
+        self.assertEqual(code[16:len(BOOT_CODE)], BOOT_CODE[16:])
+        self.assertEqual(code[len(BOOT_CODE):], bytes(3 * 512 - len(BOOT_CODE)))
+        for rel, n in enumerate([0] + list(range(9, 8 + FS_BLOCK0 - 1))):
+            tag, data = self.logical(n)
+            self.assertEqual(tag.fileid & 0xFFFF, 0xAAAA if rel == 0 else 0xBBBB)
+            self.assertEqual((tag.volume, tag.relpage, tag.abspage, tag.fwdlink, tag.dataused),
+                             (36, rel, 0xFFFFFF, 0xFFFFFF, 0x8200))
+            raw = self.volume.image[lisafs.interleave(n) * lisafs.BLOCK_SIZE:][:lisafs.BLOCK_SIZE]
+            self.assertEqual(xor_all(raw), 0)
+            if rel >= 3:
+                self.assertEqual(data, bytes(512))
+        # The mount-table block and the filesystem are untouched.
+        self.assertEqual(self.logical(8)[1], bytes(512))
+        self.assertEqual([f.name for f in self.volume.files()], ["alpha.bin", "Beta.Text"])
+
+    def test_code_too_big_raises(self):
+        big = (BOOT_CODE * 6)[:13 * 512 + 2]
+        with self.assertRaisesRegex(lisafs.LisaFSError, "13 boot blocks hold 6656"):
+            self.volume.write_boot_blocks(lisafs.parse_boot_object(make_object(big)))
+        exact = (BOOT_CODE * 6)[:13 * 512]
+        self.assertEqual(self.volume.write_boot_blocks(lisafs.parse_boot_object(make_object(exact))), 13)
+
+    def test_code_without_boot_header_raises(self):
+        with self.assertRaisesRegex(lisafs.LisaFSError, "boot block header"):
+            self.volume.write_boot_blocks(lisafs.parse_boot_object(make_object(bytes(600))))
+
+    def test_disk_without_boot_block_raises(self):
+        volume = lisafs.Volume(bytes(build_image(interleaved=True)))
+        with self.assertRaisesRegex(lisafs.LisaFSError, "not a boot block"):
+            volume.write_boot_blocks(lisafs.parse_boot_object(make_object(BOOT_CODE)))
+
+    def test_inconsistent_boot_block_raises(self):
+        volume = lisafs.Volume(bytes(add_boot_block(build_image(interleaved=True), fs_block0=40)))
+        with self.assertRaisesRegex(lisafs.LisaFSError, "does not fit"):
+            volume.boot_layout()
+
+
 class CliTests(unittest.TestCase):
     def setUp(self):
         os.makedirs(SCRATCH, exist_ok=True)
@@ -408,6 +519,50 @@ class CliTests(unittest.TestCase):
         code, _, err = self.run_cli("replace", self.image, "alpha.bin", new, self.image)
         self.assertEqual(code, 1)
         self.assertIn("refusing to overwrite", err)
+
+    def test_usage_command(self):
+        volume = lisafs.Volume(bytes(build_image(interleaved=True)))
+        trace = os.path.join(self.tmp.name, "blocks")
+        blocks = [lisafs.interleave(3), volume.page_block(MDDF_PAGE), volume.page_block(8),
+                  volume.page_block(8), volume.page_block(12)]
+        with open(trace, "w") as f:
+            f.write("".join(f"{b}\n" for b in blocks))
+        code, out, _ = self.run_cli("usage", self.image, trace)
+        self.assertEqual(code, 0)
+        self.assertEqual([line.split() for line in out.splitlines()],
+                         [["boot", "1", "blocks", "read"], ["fs", "1", "blocks", "read"],
+                          ["5", "1", "of", "2", "pages", "700", "alpha.bin"],
+                          ["6", "1", "of", "2", "pages", "1024", "Beta.Text"]])
+
+    def test_bootwrite_writes_a_copy(self):
+        with open(self.image, "wb") as f:
+            f.write(add_boot_block(build_image(interleaved=True)))
+        with open(self.image, "rb") as f:
+            before = f.read()
+        obj = os.path.join(self.tmp.name, "system.bt_Test")
+        with open(obj, "wb") as f:
+            f.write(make_object(BOOT_CODE))
+        out = os.path.join(self.tmp.name, "out.image")
+        code, _, err = self.run_cli("bootwrite", self.image, obj, out)
+        self.assertEqual(code, 0)
+        self.assertIn("1300 bytes of code in 3 blocks", err)
+        with open(self.image, "rb") as f:
+            self.assertEqual(f.read(), before)
+        with open(out, "rb") as f:
+            volume = lisafs.Volume(f.read())
+        self.assertEqual(volume.block_data(lisafs.interleave(9)), BOOT_CODE[512:1024])
+        self.assertEqual(self.run_cli("bootwrite", self.image, obj, self.image)[0], 1)
+
+    def test_usage_rejects_bad_trace(self):
+        trace = os.path.join(self.tmp.name, "blocks")
+        with open(trace, "w") as f:
+            f.write("12\nxyz\n")
+        code, _, err = self.run_cli("usage", self.image, trace)
+        self.assertEqual(code, 1)
+        self.assertIn("one decimal block number", err)
+        with open(trace, "w") as f:
+            f.write("99999\n")
+        self.assertEqual(self.run_cli("usage", self.image, trace)[0], 1)
 
     def test_errors_exit_non_zero(self):
         bad = os.path.join(self.tmp.name, "bad.image")

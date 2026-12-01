@@ -6,6 +6,15 @@ Usage:
   lisafs.py extract <image> <name-or-fileid> <out-path>
   lisafs.py replace <image> <name-or-fileid> <new-contents> <out-image> [min-pages]
   lisafs.py cdd <system.cdd-file>
+  lisafs.py usage <image> <block-trace>
+  lisafs.py bootwrite <image> <system.bt_* object file> <out-image>
+
+`bootwrite` installs a boot loader into the boot blocks the way the OS's
+write-boot-tracks call does (PWBT in SOURCE-FSINIT1.TEXT); like `replace` it
+writes a modified copy.
+
+`usage` reads a LISA_DISKTRACE file (one block number per line) and prints,
+per file, how many of its data pages a boot read.
 
 `replace` never touches <image>: it writes a modified copy to <out-image>.
 [min-pages] forces an allocation of at least that many pages.
@@ -47,6 +56,17 @@ MDDF_SCAN_BLOCKS = 100
 # remapped in software, so a raw platter dump is not in logical order.
 INTERLEAVE = [0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11]
 DEINTERLEAVE = [INTERLEAVE.index(i) for i in range(16)]
+
+# Boot blocks (PWBT, SOURCE-FSINIT1.TEXT; equates in source-LDEQU.TEXT).
+TAG_BOOT_BLOCK = 0xAAAA
+TAG_BOOT_CODE = 0xBBBB
+BOOT_ID_OFFSET = 4          # .word boot_id after the 4-byte jmp
+BOOT_INFO_OFFSET = 8        # globalsize, codesize, pc_offset, fs_block0 (words)
+BOOT_ID = 0xAAAA
+OBJ_VERSION_CTRL = 0x99
+OBJ_EXECUTABLE = 0x98
+OBJ_CODE_BLOCK = 0x85
+CODE_BLOCK_HEADER = 8
 
 CDD_VERSION = 5
 DEVTYPES = ["diskdev", "pascalbd", "seqdev", "bitbkt", "non_io", "spar1", "spar2", "spar3"]
@@ -140,6 +160,54 @@ def interleave(block: int) -> int:
 
 def deinterleave(block: int) -> int:
     return (block & ~15) + DEINTERLEAVE[block & 15]
+
+
+class BootProgram(NamedTuple):
+    code: bytes
+    data_size: int   # bytes of global variables
+    entry: int       # code offset of the main program
+
+
+def parse_boot_object(obj: bytes) -> BootProgram:
+    """Pull the one code segment out of an executable object file, as PWBT does."""
+    def block(at: int):
+        if at + 4 > len(obj):
+            raise LisaFSError("object file: truncated block header")
+        size = int.from_bytes(obj[at + 1:at + 4], "big")
+        if size < 4 or at + size > len(obj):
+            raise LisaFSError(f"object file: bad block size {size} at offset {at}")
+        return obj[at], obj[at:at + size]
+
+    at = 0
+    kind, body = block(at)
+    if kind == OBJ_VERSION_CTRL:
+        at += len(body)
+        kind, body = block(at)
+    if kind != OBJ_EXECUTABLE:
+        raise LisaFSError("object file is not executable (no Executable block)")
+    if len(body) < 68:
+        raise LisaFSError("object file: Executable block too short")
+    data_size = struct.unpack(">i", body[12:16])[0]
+    segments = struct.unpack(">h", body[44:46])[0]
+    if segments != 1:
+        raise LisaFSError(f"boot code must be one segment, the object file has {segments}")
+    _addr, _packed, size_unpacked, mem_loc = struct.unpack(">iHHi", body[46:58])
+    descriptors, jmp, abs_addr = struct.unpack(">hHi", body[58:66])
+    if descriptors < 1 or jmp != 0x4EF9:
+        raise LisaFSError("object file: no jump-table entry for the main program")
+    while kind != OBJ_CODE_BLOCK:
+        at += len(body)
+        kind, body = block(at)
+    if len(body) != size_unpacked:
+        raise LisaFSError(
+            f"object file: code block is {len(body)} bytes, the segment table says {size_unpacked}")
+    code = body[CODE_BLOCK_HEADER:]
+    entry = abs_addr - mem_loc - CODE_BLOCK_HEADER
+    if not 0 <= entry < len(code):
+        raise LisaFSError(f"object file: main entry {entry} is outside the {len(code)} bytes of code")
+    if not 0 <= data_size <= 0x7FFF or len(code) > 0x7FFF:
+        raise LisaFSError("object file: data or code size does not fit the boot block's 16-bit fields")
+    return BootProgram(bytes(code), data_size, entry)
 
 
 def _pstring(raw: bytes, max_len: int, what: str) -> str:
@@ -380,6 +448,68 @@ class Volume:
                 )
             out += self.page_data(page)
         return bytes(out[:entry.size])
+
+    def usage(self, blocks) -> dict:
+        """Map read block numbers to {owner: pages read}; owner is a file ID,
+        'boot' (before the MDDF) or 'fs' (MDDF, bitmap, s-list, catalog, hints)."""
+        owner = {}
+        for entry in self.files():
+            for addr, count in entry.extents:
+                for page in range(addr, addr + count):
+                    owner[self.page_block(page)] = entry.fileid
+        # Boot blocks precede the MDDF in logical order, which the interleave scatters.
+        logical = deinterleave if self.interleaved else (lambda b: b)
+        first_fs = logical(self.mddf_block)
+        counts = {}
+        for block in blocks:
+            self._check_block(block)
+            key = owner.get(block, "boot" if logical(block) < first_fs else "fs")
+            counts[key] = counts.get(key, 0) + 1
+        return counts
+
+    def _logical_block(self, logical: int) -> int:
+        return interleave(logical) if self.interleaved else logical
+
+    def boot_layout(self):
+        """(first block after the mount table, block of the MDDF), volume-relative as PWBT
+        counts them; read from the boot block already on the disk."""
+        block0 = self._logical_block(0)
+        tag, data = self.block_tag(block0), self.block_data(block0)
+        if tag.fileid & 0xFFFF != TAG_BOOT_BLOCK or \
+                int.from_bytes(data[BOOT_ID_OFFSET:BOOT_ID_OFFSET + 2], "big") != BOOT_ID:
+            raise LisaFSError("block 0 is not a boot block (no $AAAA tag and boot ID)")
+        fs_block0 = int.from_bytes(data[BOOT_INFO_OFFSET + 6:BOOT_INFO_OFFSET + 8], "big")
+        mddf_logical = deinterleave(self.mddf_block) if self.interleaved else self.mddf_block
+        first_block = mddf_logical - fs_block0
+        if fs_block0 < 2 or first_block < 0:
+            raise LisaFSError(f"boot block says the MDDF is at volume block {fs_block0}, "
+                              f"which does not fit an MDDF at disk block {mddf_logical}")
+        return first_block, fs_block0
+
+    def write_boot_blocks(self, program: BootProgram) -> int:
+        """Install `program` in the boot blocks; returns how many blocks carry code."""
+        first_block, fs_block0 = self.boot_layout()
+        blocks = fs_block0 - 1
+        if len(program.code) > blocks * DATA_SIZE:
+            raise LisaFSError(
+                f"boot code is {len(program.code)} bytes; the {blocks} boot blocks hold "
+                f"{blocks * DATA_SIZE}")
+        volume = self.block_tag(self._logical_block(0)).volume
+        code = bytearray(program.code.ljust(blocks * DATA_SIZE, b"\0"))
+        if int.from_bytes(code[BOOT_ID_OFFSET:BOOT_ID_OFFSET + 2], "big") != BOOT_ID:
+            raise LisaFSError("the code does not start with a boot block header (boot ID $AAAA)")
+        code[BOOT_INFO_OFFSET:BOOT_INFO_OFFSET + 8] = struct.pack(
+            ">HHHH", program.data_size, len(program.code), program.entry, fs_block0)
+        for n in range(blocks):
+            # Block 0 of the device, then the blocks after the mount table.
+            block = self._logical_block(0 if n == 0 else first_block + n)
+            self._check_block(block)
+            fileid = TAG_BOOT_BLOCK if n == 0 else TAG_BOOT_CODE
+            tag = build_tag(0, volume, fileid - 0x10000, TAG_HAS_CHECKSUM | DATA_SIZE,
+                            NO_LINK, n, NO_LINK, NO_LINK)
+            off = block * BLOCK_SIZE
+            self.image[off:off + BLOCK_SIZE] = seal_block(tag + bytes(code[n * DATA_SIZE:(n + 1) * DATA_SIZE]))
+        return -(-len(program.code) // DATA_SIZE)
 
     # ---- writing -------------------------------------------------------
 
@@ -642,9 +772,40 @@ def cmd_cdd(cdd_path: str) -> None:
         )
 
 
+def cmd_bootwrite(image_path: str, object_path: str, out_path: str) -> None:
+    if os.path.exists(out_path) and os.path.samefile(image_path, out_path):
+        raise LisaFSError("refusing to overwrite the source image; give a different output path")
+    volume = _load_volume(image_path)
+    with open(object_path, "rb") as f:
+        program = parse_boot_object(f.read())
+    used = volume.write_boot_blocks(program)
+    with open(out_path, "wb") as f:
+        f.write(volume.image)
+    print(
+        f"boot blocks: {len(program.code)} bytes of code in {used} blocks, {program.data_size} bytes "
+        f"of globals, entry at ${program.entry:X}; wrote {out_path}",
+        file=sys.stderr,
+    )
+
+
+def cmd_usage(image_path: str, trace_path: str) -> None:
+    volume = _load_volume(image_path)
+    with open(trace_path) as f:
+        lines = [line.strip() for line in f if line.strip()]
+    if any(not line.isdigit() for line in lines):
+        raise LisaFSError(f"{trace_path}: expected one decimal block number per line")
+    counts = volume.usage(sorted({int(line) for line in lines}))
+    for key in ("boot", "fs"):
+        print(f"{key:>5} {counts.get(key, 0):6d} blocks read")
+    for e in volume.files():
+        if e.fileid in counts:
+            print(f"{e.fileid:5d} {counts[e.fileid]:6d} of {e.blocks:5d} pages  {e.size:9d}  {e.name}")
+
+
 def main(argv: list) -> int:
     commands = {"ls": (cmd_ls, (1,)), "extract": (cmd_extract, (3,)),
-                "replace": (cmd_replace, (4, 5)), "cdd": (cmd_cdd, (1,))}
+                "replace": (cmd_replace, (4, 5)), "cdd": (cmd_cdd, (1,)),
+                "usage": (cmd_usage, (2,)), "bootwrite": (cmd_bootwrite, (3,))}
     if len(argv) < 2 or argv[1] not in commands or len(argv) - 2 not in commands[argv[1]][1]:
         print(__doc__, file=sys.stderr)
         return 2

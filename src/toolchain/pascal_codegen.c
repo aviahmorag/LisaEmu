@@ -47,6 +47,8 @@ static void cg_error(codegen_t *cg, int line, const char *fmt, ...) {
  *
  * Returning true means the caller should NOT emit a call. */
 static bool is_pascal_runtime_stub_proc(const char *name);
+static void emit_ext_l_d0(codegen_t *cg);
+static bool apple_take_zero_load(codegen_t *cg);
 static void apple_unsupported(codegen_t *cg, int line, const char *what, const char *name);
 static bool apple_gen_builtin_call(codegen_t *cg, ast_node_t *node);
 static void set_sig_result_type(cg_proc_sig_t *sig, ast_node_t *decl);
@@ -1485,6 +1487,7 @@ static void gen_expression(codegen_t *cg, ast_node_t *node);
 static void gen_statement(codegen_t *cg, ast_node_t *node);
 static void gen_lvalue_addr(codegen_t *cg, ast_node_t *node);
 static int expr_size(codegen_t *cg, ast_node_t *node);
+static bool apple_index_keeps_a0(codegen_t *cg, uint32_t start);
 static bool apple_expr_keeps_d2(codegen_t *cg, ast_node_t *n);
 static type_desc_t *apple_bit_array(codegen_t *cg, ast_node_t *node);
 static bool apple_is_set_expr(codegen_t *cg, ast_node_t *n);
@@ -1545,7 +1548,7 @@ static bool apple_is_aggregate_operand(codegen_t *cg, ast_node_t *n) {
 static void gen_ptr_expression(codegen_t *cg, ast_node_t *node) {
     if (cg->apple_abi) {
         gen_expression(cg, node);
-        if (expr_size(cg, node) <= 2) emit16(cg, 0x48C0);  /* EXT.L D0 */
+        if (expr_size(cg, node) <= 2) emit_ext_l_d0(cg);  /* EXT.L D0 */
         return;
     }
     uint32_t before = cg->code_size;
@@ -2292,6 +2295,7 @@ static bool peep_take_adda(codegen_t *cg, uint16_t *off) {
     if (!cg->apple_abi || cg->peep_adda_end == 0 || cg->peep_adda_end != cg->code_size) return false;
     *off = (uint16_t)(cg->code[cg->code_size - 2] << 8 | cg->code[cg->code_size - 1]);
     cg->code_size -= 4;
+    cg->const_load_end = 0; cg->ext_l_end = 0;
     cg->peep_adda_end = 0;
     return true;
 }
@@ -2329,7 +2333,7 @@ static bool type_is_signed_byte(type_desc_t *t) {
 }
 static void emit_sign_ext_byte(codegen_t *cg) {
     emit16(cg, 0x4880);  /* EXT.W D0 */
-    emit16(cg, 0x48C0);  /* EXT.L D0 */
+    emit_ext_l_d0(cg);  /* EXT.L D0 */
 }
 
 /* Emit size-appropriate MOVE D0,(A0) — stores value from D0 to address in A0 */
@@ -2384,6 +2388,7 @@ static bool peep_drop_saved_d0(codegen_t *cg, uint32_t push_at) {
     if (i != cg->code_size) return false;
     memmove(&cg->code[push_at], &cg->code[push_at + 2], cg->code_size - (push_at + 2));
     cg->code_size -= 2;
+    cg->const_load_end = 0; cg->ext_l_end = 0;
     if (cg->peep_adda_end > push_at) cg->peep_adda_end -= 2;
     cg->peep_read_end = 0;
     cg->peep_scc_end = 0;
@@ -2397,8 +2402,19 @@ static void emit_branch_if_false(codegen_t *cg) {
     if (cg->apple_abi && cg->peep_scc_end != 0 && cg->peep_scc_end == cg->code_size) {
         int cc = (cg->peep_scc_opcode >> 8) & 0xF;
         cg->code_size -= 8;
+        cg->const_load_end = 0; cg->ext_l_end = 0;
         cg->peep_scc_end = 0;
         emit16(cg, (uint16_t)(0x6000 | ((cc ^ 1) << 8)));  /* B<not cc>.W */
+        return;
+    }
+    if (cg->apple_abi && cg->peep_bytepop_end != 0 && cg->peep_bytepop_end == cg->code_size) {
+        /* A boolean function result: Apple branches on the flags of the
+         * pop itself (`MOVE.B (SP)+,D0; BEQ`). */
+        cg->code_size -= 4;
+        cg->const_load_end = 0; cg->ext_l_end = 0;
+        cg->peep_bytepop_end = 0;
+        emit16(cg, 0x101F);  /* MOVE.B (SP)+,D0 */
+        emit16(cg, 0x6700);  /* BEQ.W */
         return;
     }
     emit16(cg, 0x4A40);  /* TST.W D0 */
@@ -2646,11 +2662,13 @@ static void apple_pop_result(codegen_t *cg, cg_proc_sig_t *sig) {
         emit16(cg, 0x201F);              /* MOVE.L (SP)+,D0 */
     } else if (sig->result_size == 2) {
         emit16(cg, 0x301F);              /* MOVE.W (SP)+,D0 */
+    } else if (sig->result_type_name[0] && type_is_signed_byte(find_type(cg, sig->result_type_name))) {
+        emit16(cg, 0x101F);              /* MOVE.B (SP)+,D0 — pops the word slot */
+        emit_sign_ext_byte(cg);
     } else {
         emit16(cg, 0x7000);              /* MOVEQ #0,D0 */
         emit16(cg, 0x101F);              /* MOVE.B (SP)+,D0 — pops the word slot */
-        if (sig->result_type_name[0] && type_is_signed_byte(find_type(cg, sig->result_type_name)))
-            emit_sign_ext_byte(cg);
+        cg->peep_bytepop_end = cg->code_size;
     }
 }
 
@@ -2732,7 +2750,7 @@ static void apple_sign_ext_bits(codegen_t *cg, type_desc_t *t, int bit_width) {
     emit16(cg, 0xE108 | count);        /* LSL.B #(8-width),D0 */
     emit16(cg, 0xE000 | count);        /* ASR.B #(8-width),D0 */
     emit16(cg, 0x4880);                /* EXT.W D0 */
-    emit16(cg, 0x48C0);                /* EXT.L D0 */
+    emit_ext_l_d0(cg);                /* EXT.L D0 */
 }
 
 static void emit_write_d0_to_a0_bit(codegen_t *cg, int bit_offset, int bit_width) {
@@ -2875,8 +2893,10 @@ static void gen_lvalue_addr(codegen_t *cg, ast_node_t *node) {
                 return;
             }
             emit16(cg, 0x2F08);  /* MOVE.L A0,-(SP) */
+            uint32_t index_at = cg->code_size;
             gen_expression(cg, node->children[i]);
-            emit16(cg, 0x205F);  /* MOVEA.L (SP)+,A0 */
+            if (!apple_index_keeps_a0(cg, index_at))
+                emit16(cg, 0x205F);  /* MOVEA.L (SP)+,A0 */
             /* The index is signed (FSDIR indexes `ptrInvar^[-index]`). */
             bool idx_long = expr_size(cg, node->children[i]) == 4;
             if (array_low != 0) {
@@ -2893,17 +2913,17 @@ static void gen_lvalue_addr(codegen_t *cg, ast_node_t *node) {
             if (elem_size == 1) {
                 emit16(cg, idx_long ? 0xD1C0 : 0xD0C0);  /* ADDA.L/ADDA.W D0,A0 */
             } else if (shift <= 8) {
-                if (!idx_long) emit16(cg, 0x48C0);       /* EXT.L D0 */
+                if (!idx_long) emit_ext_l_d0(cg);       /* EXT.L D0 */
                 if (shift == 1) emit16(cg, 0xD080);      /* ADD.L D0,D0 */
                 else emit16(cg, (uint16_t)(0xE180 | ((shift & 7) << 9)));  /* ASL.L #shift,D0 */
                 emit16(cg, 0xD1C0);  /* ADDA.L D0,A0 */
-            } else if (!idx_long) {
+            } else {
+                /* Apple multiplies the low word even of a longint index
+                 * (loader FINDMAINENTRY: `MOVE.L 12(A6),D0; ADDQ.L #1,D0;
+                 * MULS #12,D0`). */
                 emit16(cg, 0xC1FC);  /* MULS #elem,D0 */
                 emit16(cg, (uint16_t)elem_size);
                 emit16(cg, 0xD1C0);  /* ADDA.L D0,A0 */
-            } else {
-                cg_error(cg, node->line, "a longint index needs an element size that is a power of two (it is %d)", elem_size);
-                return;
             }
         }
     } else if (node->type == AST_ARRAY_ACCESS) {
@@ -3289,12 +3309,136 @@ static bool apple_binop_from_memory(codegen_t *cg, int op, bool use_long,
     if (load != (want | 6) && load != (want | 5)) return false;
     uint16_t disp = (uint16_t)((cg->code[rhs_at + 2] << 8) | cg->code[rhs_at + 3]);
     cg->code_size = save_at;
+    cg->const_load_end = 0; cg->ext_l_end = 0;
     cg->peep_read_end = 0;
     cg->peep_adda_end = 0;
     cg->peep_scc_end = 0;
     emit16(cg, (uint16_t)((base + (use_long ? 0x0040 : 0)) | (load & 0x3F)));  /* op.W/L d16(An),D0 */
     emit16(cg, disp);
     if (cmp) *cmp_done = true;
+    return true;
+}
+
+/* EXT.L D0, unless (Apple ABI) D0 was just loaded with a constant, which
+ * is always a full long. */
+static void emit_ext_l_d0(codegen_t *cg) {
+    if (cg->apple_abi && cg->const_load_end != 0 && cg->const_load_end == cg->code_size) return;
+    /* Nor twice in a row. */
+    if (cg->apple_abi && cg->ext_l_end != 0 && cg->ext_l_end == cg->code_size) return;
+    emit16(cg, 0x48C0);
+    cg->ext_l_end = cg->code_size;
+}
+
+static uint16_t code_word(const codegen_t *cg, uint32_t at);
+
+/* Apple ABI size: the value about to be stored was just loaded as the
+ * literal 0 (`MOVEQ #0,D0`). Take the load back; the caller emits CLR. */
+static bool apple_take_zero_load(codegen_t *cg) {
+    if (!cg->apple_abi || cg->const_load_end == 0 || cg->const_load_end != cg->code_size ||
+        cg->const_load_at + 2 != cg->code_size || code_word(cg, cg->const_load_at) != 0x7000)
+        return false;
+    cg->code_size -= 2;
+    cg->const_load_end = 0; cg->ext_l_end = 0;
+    cg->peep_read_end = 0;
+    cg->peep_adda_end = 0;
+    cg->peep_scc_end = 0;
+    return true;
+}
+
+static uint16_t code_word(const codegen_t *cg, uint32_t at) {
+    return (uint16_t)((cg->code[at] << 8) | cg->code[at + 1]);
+}
+
+static void set_code_word(codegen_t *cg, uint32_t at, uint16_t w) {
+    cg->code[at] = (uint8_t)(w >> 8);
+    cg->code[at + 1] = (uint8_t)w;
+}
+
+/* Push the argument just evaluated into D0 by the code from `start` on;
+ * `push` is MOVE.B/W/L D0,-(SP). Apple ABI size: when that code is one
+ * plain load, push straight from memory (or CLR for a zero) instead. */
+static void emit_push_d0(codegen_t *cg, uint32_t start, uint16_t push) {
+    uint32_t len = cg->code_size - start;
+    if (!cg->apple_abi || len < 2 || len > 6) { emit16(cg, push); return; }
+    uint16_t w0 = code_word(cg, start);
+    uint16_t load = (uint16_t)(push == 0x2F00 ? 0x2000 : push == 0x3F00 ? 0x3000 : 0x1000);
+    uint16_t clr = (uint16_t)(push == 0x2F00 ? 0x42A7 : push == 0x3F00 ? 0x4267 : 0x4227);
+    bool done = false;
+    if (len == 2 && w0 == 0x7000) {                             /* MOVEQ #0,D0 */
+        set_code_word(cg, start, clr);
+        done = true;
+    } else if (len == 2 && w0 == (load | 0x10)) {               /* MOVE (A0),D0 */
+        set_code_word(cg, start, (uint16_t)(push | 0x10));
+        done = true;
+    } else if (len == 4 && (w0 & 0xFFF8) == (load | 0x28) && (w0 & 7) != 7) {  /* MOVE d16(An),D0 */
+        set_code_word(cg, start, (uint16_t)(push | 0x28 | (w0 & 7)));
+        done = true;
+    } else if (push == 0x1F00 && w0 == 0x7000 && len >= 4) {
+        /* A byte load is preceded by MOVEQ #0,D0, which a byte push ignores. */
+        uint16_t w1 = code_word(cg, start + 2);
+        if (len == 4 && w1 == 0x1010) {
+            set_code_word(cg, start, 0x1F10);
+            cg->code_size = start + 2;
+            cg->const_load_end = 0; cg->ext_l_end = 0;
+            done = true;
+        } else if (len == 6 && (w1 & 0xFFF8) == 0x1028 && (w1 & 7) != 7) {
+            set_code_word(cg, start, (uint16_t)(0x1F28 | (w1 & 7)));
+            set_code_word(cg, start + 2, code_word(cg, start + 4));
+            cg->code_size = start + 4;
+            cg->const_load_end = 0; cg->ext_l_end = 0;
+            done = true;
+        }
+    }
+    if (!done) { emit16(cg, push); return; }
+    cg->const_load_end = 0; cg->ext_l_end = 0;
+    cg->peep_read_end = 0;
+    cg->peep_adda_end = 0;
+    cg->peep_scc_end = 0;
+}
+
+/* Push the address just computed into A0 by the code from `start` on.
+ * Apple ABI size: PEA for a frame/global address or a field offset, and a
+ * straight MOVE for a pointer read from memory. */
+static void emit_push_a0(codegen_t *cg, uint32_t start) {
+    uint32_t len = cg->code_size - start;
+    if (!cg->apple_abi) { emit16(cg, 0x2F08); return; }
+    uint16_t w0 = len >= 2 ? code_word(cg, start) : 0;
+    if (len == 4 && (w0 & 0xFFF8) == 0x41E8 && (w0 & 7) != 7) {         /* LEA d16(An),A0 */
+        set_code_word(cg, start, (uint16_t)(0x4868 | (w0 & 7)));         /* PEA d16(An) */
+    } else if (len == 4 && (w0 & 0xFFF8) == 0x2068 && (w0 & 7) != 7) {  /* MOVEA.L d16(An),A0 */
+        set_code_word(cg, start, (uint16_t)(0x2F28 | (w0 & 7)));         /* MOVE.L d16(An),-(SP) */
+    } else if (cg->peep_adda_end != 0 && cg->peep_adda_end == cg->code_size && len >= 4) {
+        set_code_word(cg, cg->code_size - 4, 0x4868);                    /* ADDA.W #off,A0 -> PEA off(A0) */
+    } else {
+        emit16(cg, 0x2F08);                                              /* MOVE.L A0,-(SP) */
+        return;
+    }
+    cg->const_load_end = 0; cg->ext_l_end = 0;
+    cg->peep_read_end = 0;
+    cg->peep_adda_end = 0;
+    cg->peep_scc_end = 0;
+}
+
+/* Apple ABI size: the index expression evaluated by the code from `start`
+ * on, right after `MOVE.L A0,-(SP)`, is one load that leaves A0 alone.
+ * Take the save back; the caller then skips the restore. */
+static bool apple_index_keeps_a0(codegen_t *cg, uint32_t start) {
+    uint32_t len = cg->code_size - start;
+    if (!cg->apple_abi || start < 2 || code_word(cg, start - 2) != 0x2F08) return false;
+    uint32_t at = start;
+    if (len >= 2 && (code_word(cg, at) & 0xFF00) == 0x7000) at += 2;        /* MOVEQ #n,D0 */
+    if (cg->code_size >= at + 4) {
+        uint16_t w = code_word(cg, at);                                      /* MOVE.B/W/L d16(A5|A6),D0 */
+        if (w == 0x102D || w == 0x102E || w == 0x302D || w == 0x302E || w == 0x202D || w == 0x202E) at += 4;
+    }
+    while (cg->code_size >= at + 2 && (code_word(cg, at) == 0x4880 || code_word(cg, at) == 0x48C0)) at += 2;
+    if (at != cg->code_size || len == 0) return false;
+    memmove(&cg->code[start - 2], &cg->code[start], len);
+    cg->code_size -= 2;
+    cg->const_load_end = 0; cg->ext_l_end = 0;
+    cg->peep_read_end = 0;
+    cg->peep_adda_end = 0;
+    cg->peep_scc_end = 0;
     return true;
 }
 
@@ -3364,6 +3508,7 @@ static void gen_expression(codegen_t *cg, ast_node_t *node) {
 
     switch (node->type) {
         case AST_INT_LITERAL:
+            cg->const_load_at = cg->code_size;
             if (node->int_val >= -128 && node->int_val <= 127) {
                 /* MOVEQ #imm,D0 — sets all 32 bits (sign-extended) */
                 emit16(cg, 0x7000 | ((int8_t)node->int_val & 0xFF));
@@ -3377,6 +3522,7 @@ static void gen_expression(codegen_t *cg, ast_node_t *node) {
                 emit16(cg, 0x203C);
                 emit32(cg, (uint32_t)(int32_t)node->int_val);
             }
+            cg->const_load_end = cg->code_size;
             break;
 
         case AST_STRING_LITERAL: {
@@ -3498,12 +3644,14 @@ static void gen_expression(codegen_t *cg, ast_node_t *node) {
                 if (sym->is_const) {
                     /* CONST: emit immediate value */
                     int val = sym->offset;
+                    cg->const_load_at = cg->code_size;
                     if (val >= -128 && val <= 127) {
                         emit16(cg, 0x7000 | (val & 0xFF));  /* MOVEQ #val,D0 */
                     } else {
                         emit16(cg, 0x203C);  /* MOVE.L #imm,D0 */
                         emit32(cg, (uint32_t)val);
                     }
+                    cg->const_load_end = cg->code_size;
                 } else if (sym->is_param && sym->is_var_param) {
                     /* VAR param: dereference pointer at frame + offset */
                     int depth = find_local_depth(cg, node->name);
@@ -3568,7 +3716,7 @@ static void gen_expression(codegen_t *cg, ast_node_t *node) {
                      * junk in low half) instead of count=1. */
                     if (sym->is_param && sz == 2 && sym->offset > 0 &&
                         sym->type && sym->type->kind == TK_INTEGER) {
-                        emit16(cg, 0x48C0); /* EXT.L D0 */
+                        emit_ext_l_d0(cg); /* EXT.L D0 */
                     }
                 } else {
                     /* Global: size-aware load from A5 */
@@ -3858,7 +4006,7 @@ static void gen_expression(codegen_t *cg, ast_node_t *node) {
              * of a 32-bit return value like MMU_BASE → $CC0000 → $0000. */
             if (use_long && expr_size(cg, node->children[0]) <= 2 &&
                 !rhs_has_wide_operand(cg, node->children[0]))
-                emit16(cg, 0x48C0);  /* EXT.L D0 */
+                emit_ext_l_d0(cg);  /* EXT.L D0 */
             /* Apple ABI: the comparison below already has its flags. */
             bool cmp_done = false;
             if (cg->apple_abi && apple_binop_direct(cg, node, use_long, &cmp_done)) {
@@ -3888,11 +4036,22 @@ static void gen_expression(codegen_t *cg, ast_node_t *node) {
                 /* Same for right operand */
                 if (use_long && expr_size(cg, rhs) <= 2 &&
                     !rhs_has_wide_operand(cg, rhs))
-                    emit16(cg, 0x48C0);  /* EXT.L D0 */
+                    emit_ext_l_d0(cg);  /* EXT.L D0 */
                 if (cg->apple_abi && !rhs_complex &&
                     apple_binop_from_memory(cg, node->op, use_long, save_at, rhs_at, &cmp_done)) {
                     if (!cmp_done) break;
                     goto apple_operands_done;
+                }
+                if (cg->apple_abi && use_long &&
+                    (node->op == TOK_STAR || node->op == TOK_DIV || node->op == TOK_SLASH || node->op == TOK_MOD)) {
+                    /* Left is in D2 or already on the stack: push straight
+                     * into PASMATH's argument slots, left first. */
+                    if (!rhs_complex) emit16(cg, 0x2F02);    /* MOVE.L D2,-(SP) */
+                    emit16(cg, 0x2F00);                      /* MOVE.L D0,-(SP) */
+                    emit_jsr_symbol(cg, NULL, node->op == TOK_STAR ? "%I_MUL4" :
+                                              node->op == TOK_MOD ? "%I_MOD4" : "%I_DIV4");
+                    emit16(cg, 0x201F);                      /* MOVE.L (SP)+,D0 */
+                    break;
                 }
                 /* D0 = right, restore left from D2 or stack */
                 emit16(cg, use_long ? 0x2200 : 0x3200);  /* MOVE.L/W D0,D1 (right → D1) */
@@ -3958,7 +4117,7 @@ static void gen_expression(codegen_t *cg, ast_node_t *node) {
                         emit16(cg, 0xFFF2);  /* displacement = -14  (back to ADD.L D0,D0) */
                         if (cg->apple_abi) emit16(cg, 0x261F);  /* MOVE.L (SP)+,D3 */
                     } else {
-                        emit16(cg, 0x48C0);  /* EXT.L D0 */
+                        emit_ext_l_d0(cg);  /* EXT.L D0 */
                         emit16(cg, 0x81C1);  /* DIVS D1,D0 */
                     }
                     break;
@@ -3982,7 +4141,7 @@ static void gen_expression(codegen_t *cg, ast_node_t *node) {
                         if (cg->apple_abi) emit16(cg, 0x261F);  /* MOVE.L (SP)+,D3 */
                         emit16(cg, 0x2002);  /* MOVE.L D2,D0       ; result = remainder */
                     } else {
-                        emit16(cg, 0x48C0);  /* EXT.L D0 */
+                        emit_ext_l_d0(cg);  /* EXT.L D0 */
                         emit16(cg, 0x81C1);  /* DIVS D1,D0 */
                         emit16(cg, 0x4840);  /* SWAP D0 (remainder in low word) */
                     }
@@ -4019,7 +4178,7 @@ static void gen_expression(codegen_t *cg, ast_node_t *node) {
                     emit16(cg, scc); \
                     emit16(cg, 0x4400); \
                     if (cg->apple_abi) { \
-                        emit16(cg, 0x4880); emit16(cg, 0x48C0); \
+                        emit16(cg, 0x4880); emit_ext_l_d0(cg); \
                         cg->peep_scc_end = cg->code_size; cg->peep_scc_opcode = scc; \
                     } else { emit16(cg, 0x0240); emit16(cg, 0x0001); }
 
@@ -4057,7 +4216,7 @@ static void gen_expression(codegen_t *cg, ast_node_t *node) {
                     if (str_eq_nocase(fn, "ORD4")) {
                         int arg_sz = expr_size(cg, node->children[0]);
                         if (arg_sz <= 2)
-                            emit16(cg, 0x48C0);  /* EXT.L D0 */
+                            emit_ext_l_d0(cg);  /* EXT.L D0 */
                     }
                 }
                 break;
@@ -4528,15 +4687,19 @@ static void gen_expression(codegen_t *cg, ast_node_t *node) {
                     if (apple_push_small_aggregate(cg, sig, i, node->children[i])) {
                         continue;
                     } else if (is_var_arg || by_ref) {
+                        uint32_t ref_at = cg->code_size;
                         gen_lvalue_addr(cg, node->children[i]);
-                        emit16(cg, 0x2F08);  /* MOVE.L A0,-(SP) */
+                        emit_push_a0(cg, ref_at);  /* MOVE.L A0,-(SP) */
                     } else if (is_byte_param) {
+                        uint32_t arg_at = cg->code_size;
                         gen_expression(cg, node->children[i]);
-                        emit16(cg, 0x1F00);  /* MOVE.B D0,-(SP) — high byte of word slot */
+                        emit_push_d0(cg, arg_at, 0x1F00);  /* MOVE.B D0,-(SP) — high byte of word slot */
                     } else if (psize <= 2) {
+                        uint32_t arg_at = cg->code_size;
                         gen_expression(cg, node->children[i]);
-                        emit16(cg, 0x3F00);  /* MOVE.W D0,-(SP) */
+                        emit_push_d0(cg, arg_at, 0x3F00);  /* MOVE.W D0,-(SP) */
                     } else {
+                        uint32_t arg_at = cg->code_size;
                         gen_expression(cg, node->children[i]);
                         /* P108: widen narrow-typed expressions (e.g. a
                          * 2-byte integer field) before pushing as a 4-byte
@@ -4547,8 +4710,8 @@ static void gen_expression(codegen_t *cg, ast_node_t *node) {
                          * that naturally produce a full 32-bit result. */
                         if (expr_size(cg, node->children[i]) <= 2 &&
                             !rhs_has_wide_operand(cg, node->children[i]))
-                            emit16(cg, 0x48C0);  /* EXT.L D0 */
-                        emit16(cg, 0x2F00);  /* MOVE.L D0,-(SP) */
+                            emit_ext_l_d0(cg);  /* EXT.L D0 */
+                        emit_push_d0(cg, arg_at, 0x2F00);  /* MOVE.L D0,-(SP) */
                     }
                 }
             } else {
@@ -4557,8 +4720,9 @@ static void gen_expression(codegen_t *cg, ast_node_t *node) {
                     bool by_ref = ARG_BY_REF(cg, sig, i);
                     int psize = (sig && i < sig->num_params) ? sig->param_size[i] : 4;
                     if (is_var_arg || by_ref) {
+                        uint32_t ref_at = cg->code_size;
                         gen_lvalue_addr(cg, node->children[i]);
-                        emit16(cg, 0x2F08);  /* MOVE.L A0,-(SP) */
+                        emit_push_a0(cg, ref_at);  /* MOVE.L A0,-(SP) */
                     } else if (psize <= 2) {
                         gen_expression(cg, node->children[i]);
                         emit16(cg, 0x3F00);  /* MOVE.W D0,-(SP) */
@@ -4567,7 +4731,7 @@ static void gen_expression(codegen_t *cg, ast_node_t *node) {
                         /* P108: see callee-clean branch above. */
                         if (expr_size(cg, node->children[i]) <= 2 &&
                             !rhs_has_wide_operand(cg, node->children[i]))
-                            emit16(cg, 0x48C0);  /* EXT.L D0 */
+                            emit_ext_l_d0(cg);  /* EXT.L D0 */
                         emit16(cg, 0x2F00);  /* MOVE.L D0,-(SP) */
                     }
                 }
@@ -4783,7 +4947,7 @@ static void apple_emit_scc(codegen_t *cg, uint16_t scc) {
     emit16(cg, scc);
     emit16(cg, 0x4400);                                         /* NEG.B D0 */
     emit16(cg, 0x4880);                                         /* EXT.W D0 */
-    emit16(cg, 0x48C0);                                         /* EXT.L D0 */
+    emit_ext_l_d0(cg);                                         /* EXT.L D0 */
     cg->peep_scc_end = cg->code_size;
     cg->peep_scc_opcode = scc;
 }
@@ -5000,7 +5164,7 @@ static void apple_gen_write(codegen_t *cg, ast_node_t *node, bool newline) {
         if (kind == WK_INT) {
             gen_expression(cg, arg);
             if (expr_size(cg, arg) <= 2 && !rhs_has_wide_operand(cg, arg))
-                emit16(cg, 0x48C0);             /* EXT.L D0 */
+                emit_ext_l_d0(cg);             /* EXT.L D0 */
             emit16(cg, 0x2F00);                 /* MOVE.L D0,-(SP) */
             default_width = 8;
             rt = "%W_I";
@@ -5184,7 +5348,7 @@ static void apple_gen_bit_read(codegen_t *cg, ast_node_t *node, type_desc_t *at)
     emit16(cg, 0x56C0);                         /* SNE D0 */
     emit16(cg, 0x4400);                         /* NEG.B D0 */
     emit16(cg, 0x4880);                         /* EXT.W D0 */
-    emit16(cg, 0x48C0);                         /* EXT.L D0 */
+    emit_ext_l_d0(cg);                         /* EXT.L D0 */
     cg->peep_scc_end = cg->code_size;
     cg->peep_scc_opcode = 0x56C0;
 }
@@ -5322,7 +5486,7 @@ static void apple_gen_for_general(codegen_t *cg, ast_node_t *node) {
     gen_expression(cg, node->children[1]);
     if (is_long && expr_size(cg, node->children[1]) <= 2 &&
         !rhs_has_wide_operand(cg, node->children[1]))
-        emit16(cg, 0x48C0);                         /* EXT.L D0 */
+        emit_ext_l_d0(cg);                         /* EXT.L D0 */
     emit16(cg, is_long ? 0x2F00 : 0x3F00);          /* MOVE D0,-(SP) — the limit */
     cg->apple_sp_temp += tmp;
 
@@ -5584,7 +5748,7 @@ static void gen_statement(codegen_t *cg, ast_node_t *node) {
                         (wrt->fields[fld].type->kind == TK_LONGINT ||
                          wrt->fields[fld].type->kind == TK_POINTER) &&
                         !rhs_has_wide_operand(cg, node->children[1])) {
-                        emit16(cg, 0x48C0);  /* EXT.L D0 */
+                        emit_ext_l_d0(cg);  /* EXT.L D0 */
                     }
                     uint32_t push_at = cg->code_size;
                     if (fsz == 4) {
@@ -5622,7 +5786,7 @@ static void gen_statement(codegen_t *cg, ast_node_t *node) {
                         (sym->type->kind == TK_LONGINT ||
                          sym->type->kind == TK_POINTER) &&
                         !rhs_has_wide_operand(cg, node->children[1])) {
-                        emit16(cg, 0x48C0);  /* EXT.L D0 */
+                        emit_ext_l_d0(cg);  /* EXT.L D0 */
                     }
                     int depth = find_local_depth(cg, lhs->name);
                     if (depth > 0) {
@@ -5654,7 +5818,7 @@ static void gen_statement(codegen_t *cg, ast_node_t *node) {
                         (sym->type->kind == TK_LONGINT ||
                          sym->type->kind == TK_POINTER) &&
                         !rhs_has_wide_operand(cg, node->children[1])) {
-                        emit16(cg, 0x48C0);  /* EXT.L D0 */
+                        emit_ext_l_d0(cg);  /* EXT.L D0 */
                     }
                     if (depth > 0) {
                         /* Outer scope: save D0, get frame, write via A0 */
@@ -5663,6 +5827,8 @@ static void gen_statement(codegen_t *cg, ast_node_t *node) {
                         if (sz == 4)      emit16(cg, 0x2141);  /* MOVE.L D1,offset(A0) */
                         else if (sz == 1) emit16(cg, 0x1141);  /* MOVE.B D1,offset(A0) */
                         else              emit16(cg, 0x3141);  /* MOVE.W D1,offset(A0) */
+                    } else if (apple_take_zero_load(cg)) {
+                        emit16(cg, sz == 4 ? 0x42AE : sz == 1 ? 0x422E : 0x426E);  /* CLR offset(A6) */
                     } else {
                         if (sz == 4)      emit16(cg, 0x2D40);  /* MOVE.L D0,offset(A6) */
                         else if (sz == 1) emit16(cg, 0x1D40);  /* MOVE.B D0,offset(A6) */
@@ -5686,9 +5852,11 @@ static void gen_statement(codegen_t *cg, ast_node_t *node) {
                         (sym->type->kind == TK_LONGINT ||
                          sym->type->kind == TK_POINTER) &&
                         !rhs_has_wide_operand(cg, node->children[1])) {
-                        emit16(cg, 0x48C0);  /* EXT.L D0 */
+                        emit_ext_l_d0(cg);  /* EXT.L D0 */
                     }
-                    if (sz == 4) emit16(cg, 0x2B40);
+                    if (apple_take_zero_load(cg))
+                        emit16(cg, sz == 4 ? 0x42AD : sz == 1 ? 0x422D : 0x426D);  /* CLR offset(A5) */
+                    else if (sz == 4) emit16(cg, 0x2B40);
                     else if (sz == 1) emit16(cg, 0x1B40);
                     else emit16(cg, 0x3B40);  /* MOVE.W D0,offset(A5) */
                     emit16(cg, (uint16_t)(int16_t)sym->offset);
@@ -5738,9 +5906,26 @@ static void gen_statement(codegen_t *cg, ast_node_t *node) {
                 }
                 if (sz == 4 && rhs_sz < 4 && !rhs_has_funcall &&
                     !rhs_has_wide_operand(cg, node->children[1])) {
-                    emit16(cg, 0x48C0);  /* EXT.L D0 */
+                    emit_ext_l_d0(cg);  /* EXT.L D0 */
                 }
-                if (sz == 4) {
+                uint8_t const_load[6];
+                uint32_t const_len = 0;
+                if (cg->apple_abi && cg->const_load_end != 0 && cg->const_load_end == cg->code_size &&
+                    cg->code_size - cg->const_load_at <= sizeof(const_load)) {
+                    /* A constant needs no saving: load it after the address. */
+                    const_len = cg->code_size - cg->const_load_at;
+                    memcpy(const_load, &cg->code[cg->const_load_at], const_len);
+                    cg->code_size = cg->const_load_at;
+                    cg->const_load_end = 0; cg->ext_l_end = 0;
+                    cg->peep_read_end = 0;
+                    cg->peep_adda_end = 0;
+                    cg->peep_scc_end = 0;
+                }
+                if (const_len > 0) {
+                    gen_lvalue_addr(cg, lhs);
+                    for (uint32_t k = 0; k < const_len; k += 2)
+                        emit16(cg, (uint16_t)((const_load[k] << 8) | const_load[k + 1]));
+                } else if (sz == 4) {
                     uint32_t push_at = cg->code_size;
                     emit16(cg, 0x2F00);  /* MOVE.L D0,-(SP) */
                     gen_lvalue_addr(cg, lhs);
@@ -5842,21 +6027,25 @@ static void gen_statement(codegen_t *cg, ast_node_t *node) {
                         if (apple_push_small_aggregate(cg, call_sig, a, node->children[a])) {
                             continue;
                         } else if (is_var_arg || by_ref) {
+                            uint32_t ref_at = cg->code_size;
                             gen_lvalue_addr(cg, node->children[a]);
-                            emit16(cg, 0x2F08);
+                            emit_push_a0(cg, ref_at);
                         } else if (is_byte_param) {
+                            uint32_t arg_at = cg->code_size;
                             gen_expression(cg, node->children[a]);
-                            emit16(cg, 0x1F00);  /* MOVE.B D0,-(SP) */
+                            emit_push_d0(cg, arg_at, 0x1F00);  /* MOVE.B D0,-(SP) */
                         } else if (psize <= 2) {
+                            uint32_t arg_at = cg->code_size;
                             gen_expression(cg, node->children[a]);
-                            emit16(cg, 0x3F00);
+                            emit_push_d0(cg, arg_at, 0x3F00);
                         } else {
+                            uint32_t arg_at = cg->code_size;
                             gen_expression(cg, node->children[a]);
                             /* Same widening as the P108 fix at the function-call site. */
                             if (cg->apple_abi && expr_size(cg, node->children[a]) <= 2 &&
                                 !rhs_has_wide_operand(cg, node->children[a]))
-                                emit16(cg, 0x48C0);  /* EXT.L D0 */
-                            emit16(cg, 0x2F00);
+                                emit_ext_l_d0(cg);  /* EXT.L D0 */
+                            emit_push_d0(cg, arg_at, 0x2F00);
                         }
                     }
                 } else {
@@ -5865,8 +6054,9 @@ static void gen_statement(codegen_t *cg, ast_node_t *node) {
                         bool by_ref = ARG_BY_REF(cg, call_sig, a);
                         int psize = (call_sig && a < call_sig->num_params) ? call_sig->param_size[a] : 4;
                         if (is_var_arg || by_ref) {
+                            uint32_t ref_at = cg->code_size;
                             gen_lvalue_addr(cg, node->children[a]);
-                            emit16(cg, 0x2F08);
+                            emit_push_a0(cg, ref_at);
                         } else if (psize <= 2) {
                             gen_expression(cg, node->children[a]);
                             emit16(cg, 0x3F00);

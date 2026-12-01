@@ -576,17 +576,18 @@ static void test_asm_pc_relative_references(void) {
         "        .REF    OUTSIDE\n"
         "ABSVEC  .EQU    $210\n"
         "        JSR     OUTSIDE\n"          /* 0: 4EBA + 16-bit PC-relative reloc */
-        "        LEA     LOCAL,A0\n"         /* 4: 41FA 0008 */
-        "        MOVE.L  ABSVEC,A0\n"        /* 8: constants stay absolute */
-        "LOCAL   RTS\n"                      /* 14 */
+        "        LEA     LOCAL,A0\n"         /* 4: 41FA 0006 */
+        "        MOVE.L  ABSVEC,A0\n"        /* 8: 2078 0210, constants stay absolute */
+        "LOCAL   RTS\n"                      /* 12 */
         "        .END\n";
     asm68k_t *as = assemble(src, true);
     CHECK(word_at(as, 0) == 0x4EBA, "JSR external = %04X, want 4EBA (d16(PC))", word_at(as, 0));
     CHECK(as->num_relocs == 1 && as->relocs[0].offset == 2 && as->relocs[0].size == 2 &&
           as->relocs[0].pc_relative, "JSR external needs one 16-bit PC-relative relocation at 2");
-    CHECK(word_at(as, 4) == 0x41FA && word_at(as, 6) == 0x0008,
-          "LEA LOCAL,A0 = %04X %04X, want 41FA 0008", word_at(as, 4), word_at(as, 6));
-    CHECK(word_at(as, 8) == 0x2079, "MOVE.L of an EQU address must stay absolute (%04X)", word_at(as, 8));
+    CHECK(word_at(as, 4) == 0x41FA && word_at(as, 6) == 0x0006,
+          "LEA LOCAL,A0 = %04X %04X, want 41FA 0006", word_at(as, 4), word_at(as, 6));
+    CHECK(word_at(as, 8) == 0x2078 && word_at(as, 10) == 0x0210,
+          "MOVE.L of an EQU address must stay absolute, short form (%04X %04X)", word_at(as, 8), word_at(as, 10));
     asm68k_free(as);
     free(as);
 
@@ -1232,7 +1233,7 @@ static void test_operand_encodings(void) {
     CHECK(cg->num_errors == 0, "%d codegen errors", cg->num_errors);
     static const uint8_t addq[] = { 0x5A, 0x40 };                           /* ADDQ.W #5,D0 */
     static const uint8_t moveq_add[] = { 0x72, 0x64, 0xD0, 0x81 };          /* MOVEQ #100,D1 ; ADD.L D1,D0 */
-    static const uint8_t div_call[] = { 0x2F, 0x00, 0x2F, 0x01, 0x4E, 0xBA };   /* push both ; JSR */
+    static const uint8_t div_call[] = { 0x2F, 0x02, 0x2F, 0x00, 0x4E, 0xBA };   /* push D2, D0 ; JSR */
     CHECK(code_has(cg, addq, sizeof(addq)), "x + 5 is not ADDQ.W #5,D0");
     CHECK(code_has(cg, moveq_add, sizeof(moveq_add)), "l + 100 is not MOVEQ #100,D1 ; ADD.L D1,D0");
     CHECK(code_has(cg, div_call, sizeof(div_call)), "l div 3 does not push both operands and call");
@@ -1576,7 +1577,7 @@ static void test_asm_boot_fixes(void) {
         "        CMP.L   #1,24(A6)\n"        /* 0: 0CAE 0000 0001 0018 */
         "        MOVE.L  A2,A7_FIELD(SP)\n"  /* 8: 2F4A 0042 */
         "        MOVEM.L (SP)+,A0\n"         /* 12: 4CDF 0100 */
-        "        ADD.W   #4,(A0)\n"          /* 16: 0650 0004 */
+        "        ADD.W   #400,(A0)\n"        /* 16: 0650 0190 */
         "        RTS\n"
         "        .END\n", true);
     CHECK(word_at(as, 0) == 0x0CAE && word_at(as, 4) == 0x0001 && word_at(as, 6) == 0x0018,
@@ -1587,8 +1588,8 @@ static void test_asm_boot_fixes(void) {
           word_at(as, 8), word_at(as, 10));
     CHECK(word_at(as, 12) == 0x4CDF && word_at(as, 14) == 0x0100,
           "MOVEM.L (SP)+,A0 = %04X %04X, want 4CDF 0100", word_at(as, 12), word_at(as, 14));
-    CHECK(word_at(as, 16) == 0x0650 && word_at(as, 18) == 0x0004,
-          "ADD.W #4,(A0) = %04X %04X, want ADDI.W", word_at(as, 16), word_at(as, 18));
+    CHECK(word_at(as, 16) == 0x0650 && word_at(as, 18) == 0x0190,
+          "ADD.W #400,(A0) = %04X %04X, want ADDI.W", word_at(as, 16), word_at(as, 18));
     asm68k_free(as);
     free(as);
 
@@ -1604,7 +1605,269 @@ static void test_asm_boot_fixes(void) {
     free(as);
 }
 
+/* Apple's assembler: `0(An)` is `(An)` and `MOVE #0` is `CLR`, when the
+ * zero is known where it is used (drivers' assembly, byte for byte). */
+static void test_asm_zero_folds(void) {
+    printf("test_asm_zero_folds\n");
+    asm68k_t *as = assemble(
+        "STATUS  .EQU    0\n"
+        "IDLING  .EQU    0\n"
+        "        .PROC   A\n"
+        "        MOVE.B  #9,STATUS(A2)\n"   /* 0: 14BC 0009 */
+        "        MOVE.B  #IDLING,25(A3)\n"  /* 4: 422B 0019 */
+        "        MOVE.B  #0,D2\n"           /* 8: 4202 */
+        "        MOVEP.W 0(A0),D1\n"        /* 10: 0308 0000 */
+        "        MOVE.W  #LATER,D0\n"       /* 14: 303C 0000 */
+        "        TST.B   LATER(A1)\n"       /* 18: 4A29 0000 */
+        "        MOVE.L  #0,A1\n"           /* 22: 227C 0000 0000 */
+        "        RTS\n"                     /* 28 */
+        "LATER   .EQU    0\n"
+        "        .END\n", true);
+    CHECK(word_at(as, 0) == 0x14BC && word_at(as, 2) == 0x0009,
+          "MOVE.B #9,0(A2) = %04X %04X, want 14BC 0009", word_at(as, 0), word_at(as, 2));
+    CHECK(word_at(as, 4) == 0x422B && word_at(as, 6) == 0x0019,
+          "MOVE.B #0,25(A3) = %04X %04X, want CLR.B 422B 0019", word_at(as, 4), word_at(as, 6));
+    CHECK(word_at(as, 8) == 0x4202, "MOVE.B #0,D2 = %04X, want CLR.B D2 4202", word_at(as, 8));
+    CHECK(word_at(as, 10) == 0x0308 && word_at(as, 12) == 0x0000,
+          "MOVEP.W 0(A0),D1 = %04X %04X, want 0308 0000 (no (An) form)", word_at(as, 10), word_at(as, 12));
+    CHECK(word_at(as, 14) == 0x303C && word_at(as, 16) == 0x0000,
+          "MOVE.W #LATER,D0 = %04X, a zero defined further down keeps the long form", word_at(as, 14));
+    CHECK(word_at(as, 18) == 0x4A29 && word_at(as, 20) == 0x0000,
+          "TST.B LATER(A1) = %04X, a zero defined further down keeps d16(An)", word_at(as, 18));
+    CHECK(word_at(as, 22) == 0x227C, "MOVE.L #0,A1 = %04X, want MOVEA (CLR has no An form)", word_at(as, 22));
+    CHECK(word_at(as, 28) == 0x4E75, "RTS at 28, got %04X: the two passes disagreed on sizes", word_at(as, 28));
+    asm68k_free(as);
+    free(as);
+
+    /* The legacy targets keep their old encodings. */
+    as = assemble(
+        "        .PROC   A\n"
+        "        MOVE.B  #0,0(A2)\n"
+        "        .END\n", false);
+    CHECK(word_at(as, 0) == 0x157C, "legacy MOVE.B #0,0(A2) = %04X, want 157C unchanged", word_at(as, 0));
+    asm68k_free(as);
+    free(as);
+}
+
+/* What Apple's assembler makes of LIBHW's DRIVERS (our output is byte for
+ * byte the code in Apple's system.lld): expressions left to right with
+ * `|` and `<...>`, quick and short forms, `*+n` branches, nested .IF. */
+static void test_asm_apple_assembler_rules(void) {
+    printf("test_asm_apple_assembler_rules\n");
+    asm68k_t *as = assemble(
+        "ALARMS  .EQU    3\n"
+        "BASE    .EQU    $CC0000\n"
+        "ODD     .EQU    BASE+5\n"
+        "EVEN    .EQU    ODD|1+1\n"              /* (ODD|1)+1 = $CC0006 */
+        "AFTER   .EQU    EVEN+<ALARMS+1*4>\n"    /* +(3+1)*4 = $CC0016 */
+        "VEC     .EQU    $64\n"
+        "        .MACRO  TAIL\n"
+        "        .IF     %1 = 0\n"
+        "        RTS\n"
+        "        .ELSE\n"
+        "          .IF   %1 = 4\n"
+        "          NOP\n"
+        "          .ELSE\n"
+        "          TRAP  #1\n"
+        "          .ENDC\n"
+        "        .ENDC\n"
+        "        .ENDM\n"
+        "        .PROC   A\n"
+        "        ADD.L   #1,AFTER\n"        /* 0: 52B9 00CC 0016 */
+        "        MOVE.L  A0,VEC\n"          /* 6: 21C8 0064 */
+        "        CMP.B   #$80,D0\n"         /* 10: 0C00 0080 */
+        "        MOVE.L  #50,D1\n"          /* 14: 7232 */
+        "        SUB.W   #2,D0\n"           /* 16: 5540 */
+        "        BNE.S   *+6\n"             /* 18: 6604 */
+        "        JSR     TABLE\n"           /* 20: 4EBA .... */
+        "        LEA     TABLE-2,A0\n"      /* 24: 41FA 0004 */
+        "        TAIL    0\n"               /* 28: 4E75 only */
+        "TABLE   .WORD   7\n"               /* 30 */
+        "        BLO.S   TABLE\n"           /* 32: 6500 FFFC */
+        "        .END\n", true);
+    CHECK(word_at(as, 0) == 0x52B9 && word_at(as, 2) == 0x00CC && word_at(as, 4) == 0x0016,
+          "ADD.L #1,AFTER = %04X %04X %04X, want ADDQ.L to $CC0016 (left-to-right, | and <>)",
+          word_at(as, 0), word_at(as, 2), word_at(as, 4));
+    CHECK(word_at(as, 6) == 0x21C8 && word_at(as, 8) == 0x0064,
+          "MOVE.L A0,VEC = %04X %04X, want 21C8 0064 (absolute short)", word_at(as, 6), word_at(as, 8));
+    CHECK(word_at(as, 10) == 0x0C00 && word_at(as, 12) == 0x0080,
+          "CMP.B #$80,D0 = %04X, want CMPI 0C00 0080", word_at(as, 10));
+    CHECK(word_at(as, 14) == 0x7232, "MOVE.L #50,D1 = %04X, want MOVEQ 7232", word_at(as, 14));
+    CHECK(word_at(as, 16) == 0x5540, "SUB.W #2,D0 = %04X, want SUBQ 5540", word_at(as, 16));
+    CHECK(word_at(as, 18) == 0x6604, "BNE.S *+6 = %04X, want 6604", word_at(as, 18));
+    CHECK(word_at(as, 24) == 0x41FA && word_at(as, 26) == 0x0002,
+          "LEA TABLE-2,A0 = %04X %04X, want 41FA 0002 (d16(PC) to TABLE-2)", word_at(as, 24), word_at(as, 26));
+    CHECK(word_at(as, 28) == 0x4E75 && word_at(as, 30) == 0x0007,
+          "TAIL 0 = %04X then %04X, want RTS alone: a nested .ELSE in a skipped region stays skipped",
+          word_at(as, 28), word_at(as, 30));
+    CHECK(word_at(as, 32) == 0x6500 && word_at(as, 34) == 0xFFFC,
+          "BLO.S TABLE = %04X %04X, want the word form 6500 FFFC", word_at(as, 32), word_at(as, 34));
+    asm68k_free(as);
+    free(as);
+}
+
+/* Apple's linker treats each .PROC as a module: a driver gets only the
+ * library routines it calls (system.cd_Modem A has %_RCHCK-free OSINTPASLIB). */
+static void test_pic_link_drops_unreferenced_procedures(void) {
+    printf("test_pic_link_drops_unreferenced_procedures\n");
+    const char *entry =
+        "        .PROC   ENTRY\n"
+        "        .REF    USED\n"
+        "        JSR     USED\n"
+        "        RTS\n"
+        "        .END\n";
+    /* DEAD needs a symbol nobody defines; linking it would be an error. */
+    const char *lib =
+        "        .PROC   DEAD\n"            /* 0..6 */
+        "        .REF    MISSING\n"
+        "        JSR     MISSING\n"
+        "        RTS\n"
+        "        .PROC   USED\n"            /* 6..10 */
+        "        MOVEQ   #7,D0\n"
+        "        RTS\n"
+        "        .PROC   DEAD2\n"           /* 10.. */
+        "        NOP\n"
+        "        NOP\n"
+        "        RTS\n"
+        "        .END\n";
+    const char *prog = "program main;\nbegin\nend.\n";
+    linker_t *lk = calloc(1, sizeof(linker_t));
+    linker_init(lk);
+    lk->position_independent = true;
+    bool ok = load_asm(lk, "entry", entry, true) && load_asm(lk, "lib", lib, true) &&
+              load_pascal(lk, "main", prog);
+    link_piece_t pieces[3] = { { .start = 0, .end = 6 }, { .start = 6, .end = 10 }, { .start = 10, .end = 16 } };
+    ok = ok && linker_set_module_pieces(lk, 1, pieces, 3) && linker_link(lk);
+    CHECK(ok, "link failed (%d errors): an unreferenced procedure's externals must not matter",
+          linker_get_error_count(lk));
+    if (ok) {
+        uint32_t size = 0;
+        const uint8_t *out = linker_get_output(lk, &size);
+        int16_t disp = (int16_t)(out[2] << 8 | out[3]);
+        CHECK(2 + disp == 6 && out[6] == 0x70 && out[7] == 0x07,
+              "JSR USED lands at %d, want 6 (USED moved up over DEAD)", 2 + disp);
+        bool has_dead2 = false;
+        for (uint32_t i = 0; i + 3 < size; i += 2)
+            if (out[i] == 0x4E && out[i + 1] == 0x71 && out[i + 2] == 0x4E && out[i + 3] == 0x71)
+                has_dead2 = true;
+        CHECK(!has_dead2, "unreferenced procedure DEAD2 must not be linked");
+    }
+    linker_free(lk);
+    free(lk);
+
+    /* An empty module (OSINTPASLIB's %_TERM in the OS configuration) gives
+     * its entry an address and links nothing: the call lands right after
+     * the last code before it, not in the module that follows. */
+    lk = calloc(1, sizeof(linker_t));
+    linker_init(lk);
+    lk->position_independent = true;
+    cg_symbol_t term;
+    memset(&term, 0, sizeof(term));
+    strcpy(term.name, "USED");
+    term.is_global = true;
+    const char *follower = "        .PROC   FOLLOWER\n        NOP\n        NOP\n        RTS\n        .END\n";
+    ok = load_asm(lk, "entry", entry, true) && linker_load_codegen(lk, "lib#USED", NULL, 0, &term, 1, NULL, 0) &&
+         load_asm(lk, "follower", follower, true) && load_pascal(lk, "main", prog) && linker_link(lk);
+    CHECK(ok, "link with an empty module failed (%d errors)", linker_get_error_count(lk));
+    if (ok) {
+        uint32_t size = 0;
+        const uint8_t *out = linker_get_output(lk, &size);
+        int16_t disp = (int16_t)(out[2] << 8 | out[3]);
+        CHECK(2 + disp == 6, "JSR to the empty module's entry lands at %d, want 6 (end of ENTRY)", 2 + disp);
+        bool has_follower = false;
+        for (uint32_t i = 0; i + 3 < size; i += 2)
+            if (out[i] == 0x4E && out[i + 1] == 0x71 && out[i + 2] == 0x4E && out[i + 3] == 0x71)
+                has_follower = true;
+        CHECK(!has_follower, "the module after an empty one must not be linked for it");
+    }
+    linker_free(lk);
+    free(lk);
+
+    /* Without the split the module is one piece and DEAD's reference counts. */
+    lk = calloc(1, sizeof(linker_t));
+    linker_init(lk);
+    lk->position_independent = true;
+    ok = load_asm(lk, "entry", entry, true) && load_asm(lk, "lib", lib, true) &&
+         load_pascal(lk, "main", prog);
+    CHECK(ok, "loading modules failed");
+    CHECK(!linker_link(lk) && linker_get_error_count(lk) > 0,
+          "an unresolved external in linked code must fail the link");
+    linker_free(lk);
+    free(lk);
+}
+
+/* Loader FINDMAINENTRY: `aseg[numbsegs+1]` with a longint index and a
+ * 12-byte element is MULS #12 on the index's low word in Apple's loader. */
+static void test_longint_index_odd_element(void) {
+    printf("test_longint_index_odd_element\n");
+    parser_t p;
+    codegen_t *cg = compile_only(
+        "unit t; interface implementation\n"
+        "type seg = record a, b, c: longint end;\n"
+        "     tab = array[1..48] of seg;\n"
+        "function F(var t: tab; n: longint): longint; begin F := t[n+1].c end;\n"
+        "end.\n", &p);
+    static const uint8_t muls[] = { 0xC1, 0xFC, 0x00, 0x0C };
+    CHECK(cg->num_errors == 0, "%d codegen errors", cg->num_errors);
+    CHECK(code_has(cg, muls, sizeof(muls)), "a longint index into 12-byte elements must use MULS #12");
+    codegen_free(cg);
+    free(cg);
+    parser_free(&p);
+}
+
+/* Size: operands go straight from memory to where they are needed, the
+ * way Apple's compiler writes them (the boot loader has to fit 29 blocks). */
+static void test_size_peepholes(void) {
+    printf("test_size_peepholes\n");
+    parser_t p;
+    codegen_t *cg = compile_only(
+        "unit t; interface implementation\n"
+        "type arr = array[0..9] of integer;\n"
+        "procedure Q(a: longint; b: integer; var c: integer; d: boolean); external;\n"
+        "function B(x: integer): boolean; external;\n"
+        "procedure P(n: longint);\n"
+        "var l: longint; w, i: integer; flag: boolean; t: arr;\n"
+        "begin\n"
+        "  Q(l, 0, w, flag);\n"
+        "  w := 0;\n"
+        "  l := 300;\n"
+        "  t[i] := 5;\n"
+        "  if B(w) then w := t[i];\n"
+        "  l := n * l;\n"
+        "end;\n"
+        "end.\n", &p);
+    CHECK(cg->num_errors == 0, "%d codegen errors", cg->num_errors);
+    static const uint8_t push_long[] = { 0x2F, 0x2E, 0xFF, 0xFC };       /* MOVE.L -4(A6),-(SP) */
+    static const uint8_t push_zero[] = { 0x42, 0x67 };                   /* CLR.W -(SP) */
+    static const uint8_t pea_var[] = { 0x48, 0x6E, 0xFF, 0xF8 };         /* PEA -8(A6): `w, i` puts w lower */
+    static const uint8_t push_byte[] = { 0x1F, 0x2E, 0xFF, 0xF7 };       /* MOVE.B -9(A6),-(SP) */
+    static const uint8_t clr_w[] = { 0x42, 0x6E, 0xFF, 0xF8 };           /* CLR.W -8(A6) */
+    static const uint8_t long_const[] = { 0x20, 0x3C, 0x00, 0x00, 0x01, 0x2C, 0x2D, 0x40 };  /* MOVE.L #300,D0; MOVE.L D0,d(A6) */
+    static const uint8_t save_a0[] = { 0x2F, 0x08 };                     /* MOVE.L A0,-(SP) */
+    static const uint8_t save_w[] = { 0x3F, 0x00 };                      /* MOVE.W D0,-(SP) */
+    static const uint8_t pop_test[] = { 0x10, 0x1F, 0x67 };              /* MOVE.B (SP)+,D0; BEQ */
+    static const uint8_t mul_args[] = { 0x2F, 0x02, 0x2F, 0x00, 0x4E, 0xBA };  /* MOVE.L D2,-(SP); MOVE.L D0,-(SP); JSR */
+    CHECK(code_has(cg, push_long, sizeof(push_long)), "a long local argument is not pushed straight from the frame");
+    CHECK(code_has(cg, push_zero, sizeof(push_zero)), "a zero word argument is not CLR.W -(SP)");
+    CHECK(code_has(cg, pea_var, sizeof(pea_var)), "a VAR argument that is a local is not PEA d(A6)");
+    CHECK(code_has(cg, push_byte, sizeof(push_byte)), "a boolean local argument is not MOVE.B d(A6),-(SP)");
+    CHECK(code_has(cg, clr_w, sizeof(clr_w)), "w := 0 is not CLR.W d(A6)");
+    CHECK(code_has(cg, long_const, sizeof(long_const)), "l := 300 has an EXT.L after the constant");
+    CHECK(!code_has(cg, save_a0, sizeof(save_a0)), "A0 is saved around an index that is one frame load");
+    CHECK(!code_has(cg, save_w, sizeof(save_w)), "a constant is saved on the stack while the address is computed");
+    CHECK(code_has(cg, pop_test, sizeof(pop_test)), "a boolean function result is not tested by its pop");
+    CHECK(code_has(cg, mul_args, sizeof(mul_args)), "n * l does not push D2 and D0 for %%I_MUL4");
+    codegen_free(cg);
+    free(cg);
+    parser_free(&p);
+}
+
 int main(void) {
+    test_asm_apple_assembler_rules();
+    test_size_peepholes();
+    test_longint_index_odd_element();
+    test_asm_zero_folds();
+    test_pic_link_drops_unreferenced_procedures();
     test_calling_convention();
     test_records_and_expressions();
     test_nested_procedures();

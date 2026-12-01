@@ -358,6 +358,10 @@ typedef struct {
     /* Apple ABI size peepholes. Each is the code offset just past a
      * specific instruction pattern; it only applies while it still equals
      * code_size, i.e. nothing (and no branch target) came after it. */
+    uint32_t const_load_at;     /* where that load starts */
+    uint32_t const_load_end;    /* MOVEQ/MOVE.L #literal,D0 */
+    uint32_t ext_l_end;         /* EXT.L D0 */
+    uint32_t peep_bytepop_end;  /* MOVEQ #0,D0; MOVE.B (SP)+,D0 (function result) */
     uint32_t peep_adda_end;     /* ADDA.W #off,A0 */
     uint32_t peep_read_end;     /* MOVE.L (A0),D0 / d16(A0),D0 / d16(A6),D0 */
     int peep_read_len;          /* that instruction's length: 2 or 4 bytes */

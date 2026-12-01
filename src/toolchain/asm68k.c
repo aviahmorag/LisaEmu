@@ -206,6 +206,8 @@ static int add_symbol(asm68k_t *as, const char *name, sym_type_t type, int32_t v
         }
         as->symbols[idx].value = value;
         as->symbols[idx].defined = true;
+        if (as->pass == 1 && (type == SYM_LABEL || type == SYM_PROC || type == SYM_FUNC))
+            as->symbols[idx].proc_index = as->num_proc_starts - 1;
         if (type != SYM_REF) {
             as->symbols[idx].type = type;
             /* When upgrading from REF to PROC/FUNC/DEF, fix the flags.
@@ -233,15 +235,18 @@ static int add_symbol(asm68k_t *as, const char *name, sym_type_t type, int32_t v
     as->symbols[idx].exported = (type == SYM_DEF || type == SYM_PROC || type == SYM_FUNC);
     as->symbols[idx].external = (type == SYM_REF);
     as->symbols[idx].section = as->current_section;
+    as->symbols[idx].proc_index = as->pass == 1 ? as->num_proc_starts - 1 : -1;
     return idx;
 }
 
 static int32_t get_symbol_value(asm68k_t *as, const char *name) {
     int idx = find_symbol(as, name);
     if (idx < 0) {
+        as->expr_unknown++;
         if (as->pass == 2) asm_error(as, "undefined symbol '%s'", name);
         return 0;
     }
+    if (!as->symbols[idx].defined) as->expr_unknown++;
     /* For multiply-defined labels (e.g., UNPNRM in multiple .include files),
      * resolve to the nearest definition to the current PC. This handles
      * duplicate label names across included files in the FP library. */
@@ -303,6 +308,7 @@ typedef struct {
 } expr_ctx_t;
 
 static int32_t parse_expr(expr_ctx_t *ctx);
+static int32_t parse_add(expr_ctx_t *ctx);
 
 static void skip_spaces(expr_ctx_t *ctx) {
     while (*ctx->p == ' ' || *ctx->p == '\t') ctx->p++;
@@ -420,6 +426,15 @@ static int32_t parse_unary(expr_ctx_t *ctx) {
         if (*ctx->p == ')') ctx->p++;
         return val;
     }
+    /* Apple's assembler groups with angle brackets: `Queue+<QueueSize*12>`. */
+    if (*ctx->p == '<' && ctx->as->pc_relative_refs) {
+        ctx->p++;
+        int32_t val = parse_add(ctx);
+        skip_spaces(ctx);
+        if (*ctx->p == '>') ctx->p++;
+        else asm_error(ctx->as, "missing '>' in expression");
+        return val;
+    }
     return parse_number(ctx);
 }
 
@@ -436,7 +451,37 @@ static int32_t parse_mul(expr_ctx_t *ctx) {
     return val;
 }
 
+/* Apple's assembler has no operator precedence: an expression is taken
+ * left to right, and `|`, `&`, `^` are operators too. LIBHW lays out its
+ * data area this way: `AlarmSetting+<Alarms+1*4>` is (Alarms+1)*4 bytes on,
+ * `ToggleCode|1+1` the next even address (Apple's system.lld has GlobalsEnd
+ * at $CC0868). */
+static int32_t parse_left_to_right(expr_ctx_t *ctx) {
+    int32_t val = parse_unary(ctx);
+    for (;;) {
+        skip_spaces(ctx);
+        char op = *ctx->p;
+        if (op != '+' && op != '-' && op != '*' && op != '/' && op != '|' && op != '&' && op != '^')
+            return val;
+        ctx->p++;
+        int32_t right = parse_unary(ctx);
+        switch (op) {
+            case '+': val += right; break;
+            case '-': val -= right; break;
+            case '*': val *= right; break;
+            case '|': val |= right; break;
+            case '&': val &= right; break;
+            case '^': val ^= right; break;
+            default:
+                if (right == 0) { if (ctx->as->pass == 2) asm_error(ctx->as, "division by zero"); }
+                else val /= right;
+                break;
+        }
+    }
+}
+
 static int32_t parse_add(expr_ctx_t *ctx) {
+    if (ctx->as->pc_relative_refs) return parse_left_to_right(ctx);
     int32_t val = parse_mul(ctx);
     skip_spaces(ctx);
     while (*ctx->p == '+' || *ctx->p == '-') {
@@ -1056,6 +1101,17 @@ static void make_pc_relative(asm68k_t *as, operand_t *op) {
     strncpy(name, op->expr, ASM_MAX_LABEL - 1);
     name[ASM_MAX_LABEL - 1] = '\0';
     str_trim(name);
+    /* `label+n` / `label-n` (LIBHW's `LEA DKDTable-3,A0`): the label decides,
+     * the whole expression is the target. */
+    int32_t offset = 0;
+    char *tail = name[0] ? name + 1 + strcspn(name + 1, "+-") : name;
+    if (*tail) {
+        char tail_expr[ASM_MAX_LABEL + 2];
+        snprintf(tail_expr, sizeof(tail_expr), "0%s", tail);
+        *tail = '\0';
+        str_trim(name);
+        offset = eval_expr(as, tail_expr);
+    }
     if (!is_bare_symbol(name)) return;
 
     int si = find_symbol(as, name);
@@ -1065,6 +1121,10 @@ static void make_pc_relative(asm68k_t *as, operand_t *op) {
             return;
         }
     } else if (as->symbols[si].external) {
+        if (offset != 0) {
+            asm_error(as, "an offset from the external symbol '%s' is not supported", name);
+            return;
+        }
         op->pcrel_sym_idx = si;
     } else if (as->symbols[si].type == SYM_EQU) {
         return;
@@ -1072,7 +1132,7 @@ static void make_pc_relative(asm68k_t *as, operand_t *op) {
     op->type = OP_DISP_PC;
     op->ref_sym_idx = -1;
     if (si >= 0 && !as->symbols[si].external) {
-        int32_t disp = as->symbols[si].value - (int32_t)(as->pc + 2);
+        int32_t disp = as->symbols[si].value + offset - (int32_t)(as->pc + 2);
         note_local_ref(as, as->symbols[si].value);
         if (as->pass == 2 && (disp < -32768 || disp > 32767))
             asm_error(as, "'%s' is out of 16-bit PC-relative range", name);
@@ -1173,6 +1233,29 @@ static void split_operands(const char *ops, char *op1, char *op2) {
 }
 
 /* Assemble one instruction */
+/* Next zero-fold candidate: pass 1 records whether the value is a zero
+ * built only from symbols already defined, pass 2 replays the answer. */
+static bool zero_fold_decide(asm68k_t *as, bool known_zero) {
+    int seq = as->zero_fold_seq++;
+    if (as->pass == 1) {
+        if (seq >= as->zero_fold_capacity) {
+            int cap = as->zero_fold_capacity ? as->zero_fold_capacity * 2 : 1024;
+            uint8_t *grown = realloc(as->zero_fold, (size_t)cap);
+            if (!grown) { asm_error(as, "out of memory"); return false; }
+            memset(grown + as->zero_fold_capacity, 0, (size_t)(cap - as->zero_fold_capacity));
+            as->zero_fold = grown;
+            as->zero_fold_capacity = cap;
+        }
+        as->zero_fold[seq] = known_zero;
+        return known_zero;
+    }
+    if (seq >= as->zero_fold_capacity) {
+        asm_error(as, "internal: pass 2 saw an operand pass 1 did not");
+        return false;
+    }
+    return as->zero_fold[seq];
+}
+
 static bool assemble_instruction(asm68k_t *as, const char *mnemonic, const char *operands) {
     char base[64];
     int size = parse_size_suffix(mnemonic, base);
@@ -1182,8 +1265,44 @@ static bool assemble_instruction(asm68k_t *as, const char *mnemonic, const char 
     split_operands(operands, op1_str, op2_str);
 
     operand_t op1, op2;
+    int unknown0 = as->expr_unknown;
     parse_operand(as, op1_str, &op1);
+    int unknown1 = as->expr_unknown;
     parse_operand(as, op2_str, &op2);
+    int unknown2 = as->expr_unknown;
+
+    if (as->pc_relative_refs) {
+        /* MOVEP has no (An) form. */
+        bool movep = strncasecmp(mnemonic, "MOVEP", 5) == 0;
+        if (op1.type == OP_DISP_AN && !movep &&
+            zero_fold_decide(as, op1.disp == 0 && unknown1 == unknown0))
+            op1.type = OP_ADDR_IND;
+        if (op2.type == OP_DISP_AN && !movep &&
+            zero_fold_decide(as, op2.disp == 0 && unknown2 == unknown1))
+            op2.type = OP_ADDR_IND;
+        if (strcmp(base, "MOVE") == 0 && op1.type == OP_IMMEDIATE &&
+            op2.type != OP_ADDR_REG && op2.type != OP_SR && op2.type != OP_CCR &&
+            op2.type != OP_USP && op2.type != OP_NONE &&
+            zero_fold_decide(as, op1.imm == 0 && unknown1 == unknown0)) {
+            op1 = op2;
+            memset(&op2, 0, sizeof(op2));
+            op2_str[0] = '\0';
+            strcpy(base, "CLR");
+        }
+        /* `MOVE.L #n,Dn` with a byte-sized n is MOVEQ (system.lld). */
+        if (strcmp(base, "MOVE") == 0 && size == 4 && op1.type == OP_IMMEDIATE &&
+            op2.type == OP_DATA_REG &&
+            zero_fold_decide(as, op1.imm >= -128 && op1.imm <= 127 && unknown1 == unknown0))
+            strcpy(base, "MOVEQ");
+        /* `ADD #1..8` / `SUB #1..8` are the quick forms (system.lld:
+         * `ADD.L #1,MsTimer` is ADDQ.L). */
+        bool add = strcmp(base, "ADD") == 0 || strcmp(base, "ADDI") == 0;
+        bool sub = strcmp(base, "SUB") == 0 || strcmp(base, "SUBI") == 0;
+        if ((add || sub) && op1.type == OP_IMMEDIATE && op2.type != OP_NONE &&
+            op2.type != OP_SR && op2.type != OP_CCR &&
+            zero_fold_decide(as, op1.imm >= 1 && op1.imm <= 8 && unknown1 == unknown0))
+            strcpy(base, add ? "ADDQ" : "SUBQ");
+    }
 
     if (as->pc_relative_refs &&
         (strcmp(base, "JSR") == 0 || strcmp(base, "JMP") == 0 ||
@@ -1194,6 +1313,21 @@ static bool assemble_instruction(asm68k_t *as, const char *mnemonic, const char 
      * source operand can be: d16(PC) is not a writable mode. */
     else if (as->pc_relative_refs && op2_str[0] && is_pc_readable_source(base))
         make_pc_relative_data(as, &op1);
+
+    /* An absolute address known to fit 16 bits is the short form
+     * (system.lld: `MOVE.L A0,$64` is 21C8 0064). */
+    if (as->pc_relative_refs) {
+        /* Every absolute operand is a candidate in both passes: whether it
+         * names a label is only known once the label has been seen. */
+        if (op1.type == OP_ABS_LONG &&
+            zero_fold_decide(as, op1.ref_sym_idx < 0 && op1.pcrel_sym_idx < 0 &&
+                                 op1.disp >= -32768 && op1.disp <= 32767 && unknown1 == unknown0))
+            op1.type = OP_ABS_SHORT;
+        if (op2.type == OP_ABS_LONG &&
+            zero_fold_decide(as, op2.ref_sym_idx < 0 && op2.pcrel_sym_idx < 0 &&
+                                 op2.disp >= -32768 && op2.disp <= 32767 && unknown2 == unknown1))
+            op2.type = OP_ABS_SHORT;
+    }
 
     int src_mode, src_reg, dst_mode, dst_reg;
 
@@ -1432,7 +1566,10 @@ static bool assemble_instruction(asm68k_t *as, const char *mnemonic, const char 
 
             /* `CMP.L #1,24(A6)` (UNPACK.TEXT) is CMPI: there is no register
              * operand. Apple-ABI only; the legacy targets keep their output. */
-            if (as->pc_relative_refs && op2.type != OP_DATA_REG && op2.type != OP_ADDR_REG) {
+            /* Apple's assembler also uses the immediate form for a data
+             * register (`CMP.B #$80,D0` is 0C00 0080 in system.lld). */
+            if (as->pc_relative_refs && op2.type != OP_ADDR_REG &&
+                (op2.type != OP_DATA_REG || op1.type == OP_IMMEDIATE)) {
                 if (op1.type == OP_IMMEDIATE) {
                     static const int imm_form[] = { 0x0600, 0x0400, 0x0C00, 0x0200, 0x0000 };
                     encode_ea(&op2, &dst_mode, &dst_reg);
@@ -1636,13 +1773,19 @@ static bool assemble_instruction(asm68k_t *as, const char *mnemonic, const char 
 
         if (cc >= 0) {
             int32_t target = op1.disp;
-            if (op1.type == OP_ABS_LONG) target = op1.disp;
+            /* `BNE.S *+6`: the operand parser already made a `*` expression
+             * relative to the extension word. */
+            if (as->pc_relative_refs && op1.type == OP_DISP_PC) target = op1.disp + (int32_t)(as->pc + 2);
             int32_t disp = target - (as->pc + 2);
             note_local_ref(as, target);
 
             /* Check for .S suffix (byte displacement) */
             bool force_short = (mnemonic[strlen(mnemonic) - 1] == 'S' || mnemonic[strlen(mnemonic) - 1] == 's')
                                && mnemonic[strlen(mnemonic) - 2] == '.';
+
+            /* Apple's assembler gives BLO the word form even with `.S`
+             * (system.lld, KEYBD's `BLO.S @3` is 6500 xxxx). */
+            if (as->pc_relative_refs && strcmp(base, "BLO") == 0) force_short = false;
 
             if (force_short) {
                 int site = as->short_branch_seq++;
@@ -1692,6 +1835,7 @@ static bool assemble_instruction(asm68k_t *as, const char *mnemonic, const char 
                        str_eq_nocase(base + 2, "F"))) cc = 1;
         if (cc >= 0) {
             int32_t target = op2.disp;
+            if (as->pc_relative_refs && op2.type == OP_DISP_PC) target = op2.disp + (int32_t)(as->pc + 2);
             int32_t disp = target - (as->pc + 2);
             note_local_ref(as, target);
             emit16(as, 0x50C8 | (cc << 8) | op1.reg);
@@ -2156,9 +2300,15 @@ static bool handle_directive(asm68k_t *as, const char *directive, const char *ar
     if (strcmp(dir, ".IF") == 0) {
         int32_t val = eval_expr(as, args);
         if (as->cond_depth < ASM_MAX_COND_DEPTH) {
-            as->cond_stack[as->cond_depth].active = (val != 0);
-            as->cond_stack[as->cond_depth].had_true = (val != 0);
+            /* Inside a skipped region nothing assembles, whatever this
+             * condition or its .ELSE says (LIBHW's TAIL macro nests them). */
+            bool enclosing = !as->pc_relative_refs || as->cond_depth == 0 ||
+                             as->cond_stack[as->cond_depth - 1].active;
+            as->cond_stack[as->cond_depth].active = enclosing && (val != 0);
+            as->cond_stack[as->cond_depth].had_true = !enclosing || (val != 0);
             as->cond_depth++;
+        } else if (as->pc_relative_refs) {
+            asm_error(as, ".IF nested deeper than %d", ASM_MAX_COND_DEPTH);
         }
         return true;
     }
@@ -2598,6 +2748,7 @@ void asm68k_free(asm68k_t *as) {
     free(as->long_branch);
     free(as->data_ref_is_label);
     free(as->local_refs);
+    free(as->zero_fold);
     memset(as, 0, sizeof(asm68k_t));
 }
 
@@ -2649,6 +2800,7 @@ bool asm68k_assemble_string(asm68k_t *as, const char *source, const char *filena
         as->local_scope = 0;
         as->short_branch_seq = 0;
         as->data_ref_seq = 0;
+        as->zero_fold_seq = 0;
         as->branch_overflow = false;
         as->data_ref_retry = false;
         assemble_pass(as, source);
@@ -2659,6 +2811,7 @@ bool asm68k_assemble_string(asm68k_t *as, const char *source, const char *filena
         as->num_errors = 0;
         as->short_branch_seq = 0;
         as->data_ref_seq = 0;
+        as->zero_fold_seq = 0;
         as->num_local_refs = 0;
         as->num_seg_marks = 0;
         assemble_pass(as, source);

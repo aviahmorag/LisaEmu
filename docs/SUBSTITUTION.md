@@ -1,0 +1,526 @@
+# Substitution scoreboard
+
+The goal is a Lisa system built entirely from `Lisa_Source` with our own
+toolchain. The route is to replace Apple's binaries on a copy of the
+reference disk (`prebuilt/los_compilation_base.image`, Apple's Lisa OS 3.0,
+never modified) one file at a time, booting to the Office System desktop
+after each. This file is the scoreboard. Keep it accurate and plain.
+
+## Build it
+
+```bash
+make substituted-image      # builds every target, writes build/substituted.image
+```
+
+That runs the toolchain over `Lisa_Source` and then
+`scripts/make_substituted_image.py`, which puts each file we build onto a
+copy of the reference image, writes our boot loader into the boot blocks,
+and prints what is ours and what is still Apple's. A target that fails to
+build stops the whole thing.
+
+Boot it headless and compare the screen with Apple's:
+
+```bash
+LISA_KEYS="300:6A,320:48,800:6A,820:48" \
+LISA_MOUSE="1700:m118/143,1800:d,1806:u,1850:m321/80,1950:d,1956:u" \
+LISA_DUMP_RAM=.claude-tmp/ram.bin ./build/lisaemu --headless --image build/substituted.image 6000
+python3 -I scripts/render_screen.py .claude-tmp/ram.bin 1F8000 .claude-tmp/check.png
+```
+
+## Totals (2026-12-01)
+
+The reference disk has 389 files (3,871,068 bytes) plus the boot blocks.
+
+| | Files | Bytes (Apple's versions) |
+|---|---|---|
+| Ours | 15 + the boot blocks | 273,408 + 11,512 |
+| Apple's | 374 | 3,597,660 |
+
+A boot to the desktop reads 31 files (1,279,626 bytes) and the boot blocks.
+Of those, 5 files (209,920 bytes) and the boot blocks are ours: the loader,
+the kernel, the low-level drivers and the three configurable drivers the
+boot loads. Everything after the kernel is up (shell, libraries, Desktop
+Manager, fonts, data) is still Apple's.
+
+Which files a boot reads is measured, not guessed: `LISA_DISKTRACE=<file>`
+records every block the guest reads and `scripts/lisafs.py usage <image>
+<file>` maps the blocks to files.
+
+## What is ours
+
+"Boot runs it" means the file is read during the boot to the desktop.
+"RAM" evidence: 32-byte windows of our linked code are found in the RAM dump
+at the end of the run and Apple's are not (windows the two share, mostly
+identical assembly, show up for both). "Screen" means the main screen at
+6000 frames is byte-identical to the one Apple's file gives, and also at
+9000 frames. A matching screen proves nothing for a file the boot never
+reads; for those the evidence is the comparison with Apple's binary only.
+
+| File | Target | Our bytes of code (Apple's) | Boot runs it | Evidence |
+|---|---|---|---|---|
+| boot blocks (loader) | `SYSTEM.BT_PROFILE.REAL` | 14,720 (11,512) | yes | Screen. RAM at frame 150: 153/153 windows of ours, 41/119 of Apple's. `lisafs.py bootwrite` given Apple's `system.bt_Profile` reproduces Apple's boot blocks byte for byte. |
+| `system.os` | `SYSTEM.OS.REAL` | 301,602 (181 K) | yes | Screen. RAM: 3132/3141 windows of ours, 105/1881 of Apple's. |
+| `system.lld` | `SYSTEM.LLD.REAL` | 9,506 (9,506) | yes | Screen. The 9,454 bytes of LIBHW DRIVERS are byte-identical to Apple's file, so RAM cannot tell them apart; the only window that differs (the tail) is ours in RAM, and the trace shows the 19 pages of our file read (Apple's has 20). See the deviation below. |
+| `system.cd_Profile` | `SYSTEM.CD_PROFILE.REAL` | 6,608 (5,422) | yes | Screen. RAM: 68/68 ours, 33/56 Apple's. |
+| `system.cd_Console` | `SYSTEM.CD_CONSOLE.REAL` | 6,046 (4,646) | yes | Screen. RAM: 61/61 ours, 22/43 Apple's. |
+| `system.cd_Sony` | `SYSTEM.CD_SONY.REAL` | 4,788 (3,314) | yes | Screen. RAM: 49/49 ours, 8/34 Apple's. |
+| `system.bt_Profile` (file) | `SYSTEM.BT_PROFILE.REAL` | as the boot blocks | no | The file is what the OS copies into the boot blocks; the boot blocks themselves are verified above. |
+| `system.bt_Sony` | `SYSTEM.BT_SONY.REAL` | 14,630 (11,442) | no | Not run. Assembly matches Apple's: LDMICRO 248/249 instructions, LDASM 651/652, OSINTPASLIB 244/244, PASMATH 89/90, SERNUM 161/162. The Pascal (LOADER, LDLFS) is the same code that boots from the ProFile. |
+| `system.bt_Priam Disk` | `SYSTEM.BT_PRIAM.REAL` | 14,070 (10,954) | no | Not run. LDPRAM 120/120, LDASM 652/652, the rest as above. |
+| `system.cd_2 Port Card` | `SYSTEM.CD_2PORT.REAL` | 1,334 (834) | no | Not run. DRIVERASM 76/76; the Pascal unit is not comparable instruction by instruction. |
+| `system.cd_Archive Tape` | `SYSTEM.CD_ARCHIVE.REAL` | 5,242 (3,558) | no | Not run. ARCHIVEASM 311/352 (see the note on versions). |
+| `system.cd_Modem A` | `SYSTEM.CD_MODEMA.REAL` | 15,222 (7,684) | no | Not run. MODEMASM 453/453, OSINTPASLIB 103/104. |
+| `system.cd_Parallel Cable` | `SYSTEM.CD_PARALLEL.REAL` | 3,582 (2,286) | no | Not run. PRINTASM 90/90. |
+| `system.cd_Priam Card` | `SYSTEM.CD_PRIAMCARD.REAL` | 1,774 (1,380) | no | Not run. PRIAMCARDASM 159/159. |
+| `system.cd_Priam Disk` | `SYSTEM.CD_PRIAMDISK.REAL` | 3,948 (3,154) | no | Not run. PRIAMASM 414/446 (see the note on versions). |
+| `system.cd_Serial Cable` | `SYSTEM.CD_SERIAL.REAL` | 13,950 (7,008) | no | Not run. RSASM 463/463, OSINTPASLIB 103/104. |
+
+Notes:
+
+- **Not run means not proven.** The seven drivers and two loaders the boot
+  does not read have never executed. Their assembly agrees with Apple's and
+  their Pascal comes from the compiler that builds the kernel and the
+  drivers that do run, but nothing has exercised their logic.
+- **Versions.** The disk is Lisa OS 3.0, the source is 3.1. Where an
+  assembly file matches less than fully (ARCHIVEASM, PRIAMASM, PROFILEASM's
+  tables) the unmatched instructions are data tables or lines that differ
+  between the two releases, as far as was checked; this was read, not
+  proven line by line.
+- **Deviation in `system.lld`.** Apple links the dummy program DRVRMAIN
+  against the intrinsic library IOSPASLIB, so its four runtime calls are
+  intrinsic references (`A022 xxxx` words) and the file carries the
+  intrinsic unit tables. Ours takes the same four entries from OSINTPASLIB
+  and has no such tables. The loader enters the file at its first byte and
+  never runs that program, with Apple's file or ours. This goes away when
+  we build intrinsic libraries.
+- **Size.** Our Pascal code is about 1.5 times Apple's. The boot loader
+  must fit 29 boot blocks (14,848 bytes) and has 128 bytes to spare.
+- **Globals.** Our loader asks for 12,122 bytes of globals where Apple's
+  asks for 8,778: we allocate the variables of every unit on the USES
+  lists, Apple only those of linked units.
+
+How the "instructions matched" numbers are made: both files are
+disassembled, encodings that mean the same are normalized, and an
+instruction counts as matched when it lies in a run of four or more that
+also occurs in Apple's file (`.claude-tmp/tools/drvdiff.py`, developer
+tool, needs capstone).
+
+## What is still Apple's on the boot path, in the order to take it
+
+| File | Bytes | What it is | Source | What it needs |
+|---|---|---|---|---|
+| `iospaslib.obj` | 47,616 | Pascal runtime, intrinsic library | LIBS/LIBPL | Intrinsic linking: the `+I` link, unit and segment tables ($92, $9A, $9B, $9C blocks), `Intrinsic.Lib`. First library to do; `system.lld`'s deviation and every program below depend on it. |
+| `Intrinsic.Lib` | 5,120 | Directory of the intrinsic libraries | generated by IUManager | To be regenerated from our libraries. |
+| `system.shell` | 7,680 | Environments window | APPS/APEW | Links against IOSPASLIB and SYS1LIB; packed code ($A0 blocks, `SYSTEM.UNPACK`). |
+| `Sys1Lib.Obj` | 275,968 | QuickDraw, fonts, windows, storage, alerts | LIBS (LIBSM, LIBQD, LIBFM, LIBWM, LIBAM, ...) | Intrinsic linking; the largest library the boot reads. |
+| `Sys2Lib.Obj` | 134,656 | More system units | LIBS (LIBPM, LIBTE, LIBFE, ...) | As above. |
+| `PRLib.Obj`, `System.Print` | 52,224 | Printing | LIBS/LIBPR | As above. |
+| `shell.Office System` | 120,832 | Desktop Manager | APPS/APDM | Links against the libraries. |
+| `SYSTEM.UNPACK` | 1,024 | Word table for packed code | generated by the packing tool | Regenerate, or ship unpacked code. |
+| `system.cdd` | 1,536 | Device configuration | generated | Data, not code. |
+| `system.debug`, `system.debug2` | 49,152 | LisaBug | not in `Lisa_Source` | No source: stays Apple's, or the system is built without the debugger. |
+| `font.lib`, `font.heur`, phrase and button files | about 320,000 | Fonts and resources | data | Data; origin of each not determined yet. |
+| `{!DmHeap}`, `{!CATALOG}`, `{!DBBUFFER}`, `{!SaveDesktop}`, `UTDSeg`, `ScrapOne`, `ScrapTwo`, `System.PrData` | about 51,000 | State the running system wrote | none | Written by the system itself. |
+
+## Every file on the reference disk
+
+Columns: file ID, name, bytes, format, pages a boot to the desktop reads,
+whether `Lisa_Source` has its source, whose it is on `build/substituted.image`.
+"not determined" means nobody has checked yet. The `ALEX/`, `BUILD/`, `LIBFP/`,
+`LIBPL/` and `tmp/` text files are build scripts someone added to this disk;
+they are not part of Apple's system.
+
+The boot blocks are outside the filesystem: block 0 and the 28 blocks after
+the mount table hold the boot loader (ours on the substituted image).
+
+| ID | File | Bytes | Format | Boot reads | Source | Status |
+|---|---|---|---|---|---|---|
+| 5 | `system.bt_Priam Disk` | 11264 | executable object file | no | yes (LISA_OS/OS, LIBHW) | **ours** |
+| 6 | `system.bt_Profile` | 11776 | executable object file | no | yes (LISA_OS/OS, LIBHW) | **ours** |
+| 7 | `system.cdd` | 1536 | data | 3/3 pages | generated (configuration data) | Apple's |
+| 8 | `system.cd_2 Port Card` | 1024 | executable object file | no | yes (LISA_OS/OS, LIBHW) | **ours** |
+| 9 | `system.cd_Archive Tape` | 4096 | executable object file | no | yes (LISA_OS/OS, LIBHW) | **ours** |
+| 10 | `system.cd_Console` | 5120 | executable object file | 10/10 pages | yes (LISA_OS/OS, LIBHW) | **ours** |
+| 11 | `system.cd_Priam Card` | 2048 | executable object file | no | yes (LISA_OS/OS, LIBHW) | **ours** |
+| 12 | `system.cd_Priam Disk` | 3584 | executable object file | no | yes (LISA_OS/OS, LIBHW) | **ours** |
+| 13 | `system.cd_Profile` | 5632 | executable object file | 11/11 pages | yes (LISA_OS/OS, LIBHW) | **ours** |
+| 14 | `system.cd_Sony` | 3584 | executable object file | 7/7 pages | yes (LISA_OS/OS, LIBHW) | **ours** |
+| 15 | `system.IUDirectory` | 0 | data | no | generated at run time | Apple's |
+| 16 | `system.lld` | 10240 | executable object file | 20/20 pages | yes (LISA_OS/OS, LIBHW) | **ours** |
+| 17 | `system.os` | 185344 | executable object file | 333/362 pages | yes (LISA_OS/OS, LIBHW) | **ours** |
+| 18 | `SYSTEM.UNPACK` | 1024 | unpacking table | 2/2 pages | generated (PACKSEG word table) | Apple's |
+| 19 | `iospaslib.obj` | 47616 | library / intrinsic library | 52/93 pages | yes (LISA_OS/LIBS/LIBPL) | Apple's |
+| 20 | `IOSFPLIB.Obj` | 66048 | library / intrinsic library | no | yes (LISA_OS/LIBS/LIBFP) | Apple's |
+| 21 | `LCORBGLIB.OBJ` | 123392 | library / intrinsic library | no | not determined | Apple's |
+| 22 | `ObjIOLib.Obj` | 59392 | library / intrinsic library | no | not determined | Apple's |
+| 23 | `PRLib.Obj` | 43520 | library / intrinsic library | 48/85 pages | yes (LISA_OS/LIBS/LIBPR) | Apple's |
+| 24 | `StartUpdate.TEXT` | 3072 | text | no | no (Workshop support file) | Apple's |
+| 25 | `Sys1Lib.Obj` | 275968 | library / intrinsic library | 288/539 pages | yes (LIBS: LIBSM, LIBQD, LIBFM, LIBWM, LIBAM, LIBSB, LIBUT, ...) | Apple's |
+| 26 | `System.PR_Daisy Wheel Printer` | 15872 | executable, packed code, intrinsic references | no | yes (LISA_OS/LIBS/LIBPR) | Apple's |
+| 27 | `tmp/ContinueOrAbort.text` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 28 | `tmp/DoUpdate.text` | 5120 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 29 | `tmp/GetDisk.text` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 30 | `tmp/yesnofunc.text` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 31 | `QPLIB.OBJ` | 60416 | library / intrinsic library | no | yes (LISA_OS/LIBS/LIBQP) | Apple's |
+| 32 | `SUlib.Obj` | 27648 | library / intrinsic library | no | yes (LISA_OS/LIBS/LIBSU) | Apple's |
+| 33 | `Sys2Lib.Obj` | 134656 | library / intrinsic library | 69/263 pages | yes (LIBS: LIBPM, LIBTE, LIBFE, LIBDB, ...) | Apple's |
+| 34 | `TK2LIB.OBJ` | 155136 | library / intrinsic library | no | yes (Lisa_Toolkit, LIBS/LIBTK) | Apple's |
+| 35 | `TKLIB.OBJ` | 174592 | library / intrinsic library | no | yes (Lisa_Toolkit, LIBS/LIBTK) | Apple's |
+| 36 | `CIBTNDATA` | 3072 | data | no | data (resources; not determined) | Apple's |
+| 37 | `CNBTNDATA` | 2560 | data | no | data (resources; not determined) | Apple's |
+| 38 | `DWBTNDATA` | 3072 | data | no | data (resources; not determined) | Apple's |
+| 39 | `Intrinsic.Lib` | 5120 | object file | 10/10 pages | generated (IUManager directory of the libraries) | Apple's |
+| 40 | `PARBTNDATA` | 2560 | data | 5/5 pages | data (resources; not determined) | Apple's |
+| 41 | `shell.Office System` | 120832 | executable, packed code, intrinsic references | 146/236 pages | yes (APPS/APDM) | Apple's |
+| 42 | `SYSTEM.BADPAGEMSG.LOTUS` | 1024 | data | no | data (resources; not determined) | Apple's |
+| 43 | `system.bt_Sony` | 11776 | executable object file | no | yes (LISA_OS/OS, LIBHW) | **ours** |
+| 44 | `system.cd_Parallel Cable` | 2560 | executable object file | no | yes (LISA_OS/OS, LIBHW) | **ours** |
+| 45 | `system.cd_Serial Cable` | 7168 | executable object file | no | yes (LISA_OS/OS, LIBHW) | **ours** |
+| 46 | `SYSTEM.CIALERTS.PHRASE` | 2346 | data | no | data (resources; not determined) | Apple's |
+| 47 | `SYSTEM.CNALERTS.PHRASE` | 2114 | data | no | data (resources; not determined) | Apple's |
+| 48 | `SYSTEM.DMALERTSPHRASE` | 47012 | data | 14/92 pages | data (resources; not determined) | Apple's |
+| 49 | `SYSTEM.DW.PHRASE` | 2531 | data | no | data (resources; not determined) | Apple's |
+| 50 | `SYSTEM.PARENT.PHRASE` | 3483 | data | 2/7 pages | data (resources; not determined) | Apple's |
+| 51 | `SYSTEM.PR.PHRASE` | 2459 | data | 1/5 pages | data (resources; not determined) | Apple's |
+| 52 | `SYSTEM.PRD` | 402 | data | no | data (resources; not determined) | Apple's |
+| 53 | `System.Print` | 8704 | executable, packed code, intrinsic references | 15/17 pages | yes (LISA_OS/LIBS/LIBPR) | Apple's |
+| 54 | `system.PR_Imagewriter / \|\| DMP` | 17408 | executable, packed code, intrinsic references | no | yes (LISA_OS/LIBS/LIBPR) | Apple's |
+| 55 | `System.PR_Ink Jet Printer` | 14336 | executable, packed code, intrinsic references | no | yes (LISA_OS/LIBS/LIBPR) | Apple's |
+| 56 | `font.heur` | 1536 | data | 3/3 pages | data (LISA_OS/FONTS has font files) | Apple's |
+| 57 | `{T11}BUTTONS` | 47616 | data | no | data (resources; not determined) | Apple's |
+| 58 | `{T11}PHRASE` | 11215 | data | no | data (resources; not determined) | Apple's |
+| 59 | `{T12}PHRASE` | 4617 | data | no | data (resources; not determined) | Apple's |
+| 60 | `{T13}obj` | 11264 | executable, packed code, intrinsic references | no | application tool file (not determined) | Apple's |
+| 61 | `{T13}obj1` | 2048 | executable, packed code, intrinsic references | no | application tool file (not determined) | Apple's |
+| 62 | `{T13}PHRASE` | 2142 | data | no | data (resources; not determined) | Apple's |
+| 63 | `font.lib` | 264070 | data | 34/516 pages | data (LISA_OS/FONTS has font files) | Apple's |
+| 64 | `system.cd_Modem A` | 8192 | executable object file | no | yes (LISA_OS/OS, LIBHW) | **ours** |
+| 65 | `system.shell` | 7680 | executable, packed code, intrinsic references | 15/15 pages | yes (APPS/APEW) | Apple's |
+| 66 | `{T11}obj` | 31232 | executable, packed code, intrinsic references | no | application tool file (not determined) | Apple's |
+| 67 | `{T12}obj` | 23552 | executable, packed code, intrinsic references | no | application tool file (not determined) | Apple's |
+| 68 | `System.PrData` | 2048 | data | 4/4 pages | data (resources; not determined) | Apple's |
+| 69 | `{!DmHeap}` | 20480 | data | 40/40 pages | run-time state | Apple's |
+| 70 | `ScrapTwo` | 1024 | data | 2/4 pages | run-time state | Apple's |
+| 71 | `ScrapOne` | 1024 | data | 2/4 pages | run-time state | Apple's |
+| 72 | `UTDSeg` | 10240 | data | 20/20 pages | run-time state | Apple's |
+| 73 | `SCRAP1.LOTUS` | 0 | data | no | run-time state | Apple's |
+| 74 | `SCRAP1.FIGURES` | 0 | data | no | run-time state | Apple's |
+| 75 | `SCRAP2.LOTUS` | 0 | data | no | run-time state | Apple's |
+| 76 | `SCRAP2.FIGURES` | 0 | data | no | run-time state | Apple's |
+| 77 | `{!DBBUFFER}` | 15360 | data | 30/30 pages | run-time state | Apple's |
+| 78 | `{!CATALOG}$R` | 512 | data | no | run-time state | Apple's |
+| 79 | `{!CATALOG}` | 2560 | data | 5/5 pages | run-time state | Apple's |
+| 80 | `{!SaveDesktop}` | 42 | data | 1/1 pages | run-time state | Apple's |
+| 81 | `{F7}` | 0 | data | no | run-time state | Apple's |
+| 82 | `IUManager.Obj` | 14336 | executable, packed code, intrinsic references | no | no (Workshop program) | Apple's |
+| 83 | `system.debug` | 32768 | executable (physical link) | 64/64 pages | no (LisaBug) | Apple's |
+| 84 | `system.debug2` | 16384 | executable (physical link) | 32/32 pages | no (LisaBug) | Apple's |
+| 85 | `PortConfig.Obj` | 6144 | executable, packed code, intrinsic references | no | no (Workshop program) | Apple's |
+| 86 | `Assembler.Obj` | 42496 | executable, packed code, intrinsic references | no | no (Workshop program) | Apple's |
+| 87 | `Code.Obj` | 51712 | executable, packed code, intrinsic references | no | no (Workshop program) | Apple's |
+| 88 | `Edit.Menus.Text` | 3072 | text | no | no (Workshop support file) | Apple's |
+| 89 | `EDITOR.OBJ` | 40960 | executable, packed code, intrinsic references | no | no (Workshop program) | Apple's |
+| 90 | `N68K.ERR` | 3072 | data | no | no (Workshop support file) | Apple's |
+| 91 | `N68K.OPCODES` | 4096 | data | no | no (Workshop support file) | Apple's |
+| 92 | `OSErrs.Err` | 22528 | data | no | no (Workshop support file) | Apple's |
+| 93 | `paper.text` | 2048 | text | no | no (Workshop support file) | Apple's |
+| 94 | `Pascal.Obj` | 116736 | executable, packed code, intrinsic references | no | no (Workshop program) | Apple's |
+| 95 | `PasErrs.Err` | 7680 | data | no | no (Workshop support file) | Apple's |
+| 96 | `shell.Workshop` | 77312 | executable, packed code, intrinsic references | no | no (Workshop program) | Apple's |
+| 97 | `Workshop.Step.Help.Text` | 2048 | text | no | no (Workshop support file) | Apple's |
+| 98 | `WORKSHOPERRS.ERR` | 2048 | data | no | no (Workshop support file) | Apple's |
+| 99 | `Linker.Obj` | 37888 | executable, packed code, intrinsic references | no | no (Workshop program) | Apple's |
+| 100 | `OEMSyscall.Obj` | 4608 | library / intrinsic library | no | no (Workshop program) | Apple's |
+| 101 | `PasLibCall.Obj` | 2560 | library / intrinsic library | no | no (Workshop program) | Apple's |
+| 102 | `SysCall.Obj` | 22016 | library / intrinsic library | no | no (Workshop program) | Apple's |
+| 103 | `Transfer.Menus.Text` | 2048 | text | no | no (Workshop support file) | Apple's |
+| 104 | `Transfer.Obj` | 14848 | executable, packed code, intrinsic references | no | no (Workshop program) | Apple's |
+| 105 | `Transfer.config` | 12 | data | no | no (Workshop support file) | Apple's |
+| 106 | `Archiver.Obj` | 12288 | executable, packed code, intrinsic references | no | no (Workshop program) | Apple's |
+| 107 | `ByteDiff.Obj` | 2560 | executable, packed code, intrinsic references | no | no (Workshop program) | Apple's |
+| 108 | `ChangeSeg.Obj` | 2560 | executable, packed code, intrinsic references | no | no (Workshop program) | Apple's |
+| 109 | `CharCount.Obj` | 5120 | executable, packed code, intrinsic references | no | no (Workshop program) | Apple's |
+| 110 | `CodeSize.Obj` | 8704 | executable, packed code, intrinsic references | no | no (Workshop program) | Apple's |
+| 111 | `Comp.Text` | 2048 | text | no | no (Workshop support file) | Apple's |
+| 112 | `Compare.Help.Text` | 7168 | text | no | no (Workshop support file) | Apple's |
+| 113 | `Compare.Obj` | 12800 | executable, packed code, intrinsic references | no | no (Workshop program) | Apple's |
+| 114 | `Concat.Obj` | 5120 | executable, packed code, intrinsic references | no | no (Workshop program) | Apple's |
+| 115 | `Copy.Obj` | 6144 | executable, packed code, intrinsic references | no | no (Workshop program) | Apple's |
+| 116 | `Diff.Obj` | 9216 | executable, packed code, intrinsic references | no | no (Workshop program) | Apple's |
+| 117 | `DumpObj.Obj` | 22016 | executable, packed code, intrinsic references | no | no (Workshop program) | Apple's |
+| 118 | `DumpPatch.Obj` | 8192 | executable, packed code, intrinsic references | no | no (Workshop program) | Apple's |
+| 119 | `ErrTool.Obj` | 3072 | executable, packed code, intrinsic references | no | no (Workshop program) | Apple's |
+| 120 | `FileDiv.Obj` | 4608 | executable, packed code, intrinsic references | no | no (Workshop program) | Apple's |
+| 121 | `FileJoin.Obj` | 3584 | executable, packed code, intrinsic references | no | no (Workshop program) | Apple's |
+| 122 | `Find.Obj` | 8192 | executable, packed code, intrinsic references | no | no (Workshop program) | Apple's |
+| 123 | `FindID.Obj` | 2560 | executable, packed code, intrinsic references | no | no (Workshop program) | Apple's |
+| 124 | `FindWord.Obj` | 1536 | executable, packed code, intrinsic references | no | no (Workshop program) | Apple's |
+| 125 | `gxref.Obj` | 14848 | executable, packed code, intrinsic references | no | no (Workshop program) | Apple's |
+| 126 | `LineCount.Obj` | 5120 | executable, packed code, intrinsic references | no | no (Workshop program) | Apple's |
+| 127 | `LWCcount.Obj` | 5120 | executable, packed code, intrinsic references | no | no (Workshop program) | Apple's |
+| 128 | `PasMat.Help.Text` | 11264 | text | no | no (Workshop support file) | Apple's |
+| 129 | `PasMat.Obj` | 37376 | executable, packed code, intrinsic references | no | no (Workshop program) | Apple's |
+| 130 | `ProcNames.Help.Text` | 5120 | text | no | no (Workshop support file) | Apple's |
+| 131 | `ProcNames.Obj` | 19968 | executable, packed code, intrinsic references | no | no (Workshop program) | Apple's |
+| 132 | `Search.Obj` | 8192 | executable, packed code, intrinsic references | no | no (Workshop program) | Apple's |
+| 133 | `SegMap.Obj` | 2560 | executable, packed code, intrinsic references | no | no (Workshop program) | Apple's |
+| 134 | `ShowInterface.Help.Text` | 4096 | text | no | no (Workshop support file) | Apple's |
+| 135 | `ShowInterface.Obj` | 29696 | executable, packed code, intrinsic references | no | no (Workshop program) | Apple's |
+| 136 | `SXref.Assembly.Text` | 3072 | text | no | no (Workshop support file) | Apple's |
+| 137 | `SXref.Basic.Text` | 3072 | text | no | no (Workshop support file) | Apple's |
+| 138 | `SXref.Obj` | 15360 | executable, packed code, intrinsic references | no | no (Workshop program) | Apple's |
+| 139 | `SXref.Pascal.Text` | 2048 | text | no | no (Workshop support file) | Apple's |
+| 140 | `Tools.Help.Text` | 8192 | text | no | no (Workshop support file) | Apple's |
+| 141 | `Translit.Obj` | 7168 | executable, packed code, intrinsic references | no | no (Workshop program) | Apple's |
+| 142 | `UXref.Obj` | 14336 | executable, packed code, intrinsic references | no | no (Workshop program) | Apple's |
+| 143 | `WordCount.Obj` | 5120 | executable, packed code, intrinsic references | no | no (Workshop program) | Apple's |
+| 144 | `xref.help.text` | 5120 | text | no | no (Workshop support file) | Apple's |
+| 145 | `xref.Obj` | 25600 | executable, packed code, intrinsic references | no | no (Workshop program) | Apple's |
+| 146 | `InstallTool.Obj` | 14336 | executable, packed code, intrinsic references | no | no (Workshop program) | Apple's |
+| 147 | `ALERT` | 18432 | executable object file | no | not determined | Apple's |
+| 148 | `MAC/Mac.Boot` | 2560 | object file | no | no (Macintosh tools) | Apple's |
+| 149 | `MAC/MacCom.Obj` | 20992 | executable, packed code, intrinsic references | no | no (Macintosh tools) | Apple's |
+| 150 | `MAC/RMaker.Obj` | 24576 | executable, packed code, intrinsic references | no | no (Macintosh tools) | Apple's |
+| 151 | `ALEX/ASM/APDM.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 152 | `ALEX/ASM/APLC.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 153 | `ALEX/ASM/APLD.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 154 | `ALEX/ASM/APLL.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 155 | `ALEX/ASM/APLP.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 156 | `ALEX/ASM/APLT.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 157 | `ALEX/ASM/APLW.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 158 | `ALEX/ASM/APPW.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 159 | `ALEX/ASM/LIBAM.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 160 | `ALEX/ASM/LIBDB.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 161 | `ALEX/ASM/LIBFM.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 162 | `ALEX/ASM/LIBFP.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 163 | `ALEX/MAKE/DISK4.TEXT` | 5120 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 164 | `ALEX/ASM/LIBIN.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 165 | `ALEX/PACK/OFFICE.TEXT` | 3072 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 166 | `ALEX/ASM/LIBPR_CANON.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 167 | `ALEX/ASM/LIBPR_CITOH.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 168 | `ALEX/ASM/LIBPR_DAISY.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 169 | `ALEX/ASM/LIBPR_PRLIB.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 170 | `ALEX/ASM/LIBQD.TEXT` | 4096 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 171 | `ALEX/ASM/LIBQP.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 172 | `{T100}ICON` | 814 | data | no | data (resources; not determined) | Apple's |
+| 173 | `ALEX/ASM/LIBTE.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 174 | `ALEX/ASM/LIBTK.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 175 | `ALEX/ASM/LIBUT.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 176 | `ALEX/ASM/LIBWM.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 177 | `ALEX/ASM/PREDRIVER.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 178 | `ALEX/ASM/SYSTEMOS.TEXT` | 3072 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 179 | `ALEX/COMP/APBG.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 180 | `ALEX/COMP/APDM.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 181 | `ALEX/COMP/APIM.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 182 | `ALEX/COMP/APLC.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 183 | `ALEX/COMP/APLD.TEXT` | 3072 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 184 | `ALEX/COMP/APLL.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 185 | `ALEX/COMP/APLP.TEXT` | 3072 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 186 | `ALEX/COMP/APLT.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 187 | `ALEX/COMP/APLW.TEXT` | 4096 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 188 | `ALEX/COMP/APPW.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 189 | `ALEX/COMP/LIBAM.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 190 | `ALEX/COMP/LIBDB.TEXT` | 3072 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 191 | `ALEX/COMP/LIBFC.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 193 | `ALEX/COMP/LIBFM.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 194 | `ALEX/COMP/LIBFP.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 195 | `ALEX/COMP/LIBHW.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 196 | `ALEX/COMP/LIBIN.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 197 | `ALEX/RECEIVE.TEXT` | 5120 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 198 | `ALEX/COMP/LIBPL.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 199 | `ALEX/COMP/LIBPM.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 200 | `ALEX/COMP/LIBPR_CANON.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 201 | `ALEX/COMP/LIBPR_CITOH.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 202 | `ALEX/COMP/LIBPR_DAISY.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 203 | `ALEX/COMP/LIBPR_PRLIB.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 204 | `ALEX/COMP/LIBQD.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 205 | `ALEX/COMP/LIBQP.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 206 | `ALEX/COMP/LIBSB.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 207 | `ALEX/COMP/LIBSM.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 208 | `ALEX/COMP/LIBSU.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 209 | `ALEX/COMP/LIBTE.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 210 | `ALEX/COMP/LIBTK.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 211 | `ALEX/COMP/LIBUT.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 212 | `ALEX/COMP/LIBWM.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 213 | `ALEX/COMP/OSPROGS.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 214 | `ALEX/COMP/PREDRIVER.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 215 | `ALEX/COMP/SYSTEMOS.TEXT` | 5120 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 216 | `ALEX/LINK/SYS1LIB.TEXT` | 4096 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 217 | `ALEX/LINK/APDM.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 218 | `ALEX/LINK/APIM.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 219 | `ALEX/LINK/APLC.TEXT` | 5120 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 220 | `ALEX/LINK/APLD.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 221 | `ALEX/LINK/APLL.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 222 | `ALEX/LINK/APLP.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 223 | `ALEX/LINK/APLT.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 224 | `ALEX/LINK/APLW.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 225 | `ALEX/LINK/APPW.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 226 | `ALEX/LINK/APPWEXTRA.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 227 | `ALEX/LINK/LIBAM.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 228 | `ALEX/LINK/LIBFM.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 229 | `ALEX/LINK/LIBFP.TEXT` | 3072 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 230 | `ALEX/LINK/LIBHW.TEXT` | 3072 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 231 | `ALEX/LINK/LIBOS.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 232 | `ALEX/LINK/LIBPL.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 233 | `ALEX/LINK/LIBPR_CANON.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 234 | `ALEX/LINK/LIBPR_CITOH.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 235 | `ALEX/LINK/LIBPR_DAISY.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 236 | `ALEX/LINK/LIBPR_PRLIB.TEXT` | 3072 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 237 | `ALEX/LINK/LIBQP.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 238 | `ALEX/LINK/LIBTK.TEXT` | 3072 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 239 | `ALEX/LINK/OSPROGS.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 240 | `ALEX/MAKE/APPS.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 241 | `ALEX/LINK/SYS2LIB.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 242 | `ALEX/LINK/SYSTEMOS.TEXT` | 3072 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 243 | `ALEX/PACKSEG.TEXT` | 55296 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 244 | `ALEX/LINK/APBG.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 245 | `ALEX/MAKE/APBG.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 246 | `ALEX/MAKE/APIM.TEXT` | 3072 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 247 | `ALEX/MAKE/APDM.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 248 | `ALEX/MAKE/APEW.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 249 | `ALEX/MAKE/DISK1.TEXT` | 4096 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 250 | `ALEX/MAKE/APIMDISK.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 251 | `ALEX/MAKE/ALL_NODISKS.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 252 | `ALEX/MAKE/APIN.TEXT` | 9216 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 253 | `ALEX/MAKE/APLC.TEXT` | 3072 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 254 | `ALEX/MAKE/APLD.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 255 | `ALEX/MAKE/APLL.TEXT` | 3072 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 256 | `ALEX/MAKE/APLP.TEXT` | 3072 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 257 | `ALEX/MAKE/APLT.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 258 | `ALEX/MAKE/APLW.TEXT` | 3072 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 259 | `ALEX/MAKE/OSPROGS.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 260 | `ALEX/MAKE/DISK5.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 261 | `ALEX/MAKE/BTDRIVERS.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 262 | `ALEX/MAKE/BTPRIAM.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 263 | `ALEX/MAKE/BTPROFILE.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 264 | `ALEX/MAKE/BTSONY.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 265 | `ALEX/MAKE/BTTWIG.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 266 | `ALEX/MAKE/CD2PORT.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 267 | `ALEX/MAKE/CDARCHIVE.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 268 | `ALEX/MAKE/CDCONSOLE.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 269 | `ALEX/MAKE/CDDRIVERS.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 270 | `ALEX/MAKE/CDMODEMA.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 271 | `ALEX/MAKE/CDPARALLEL.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 272 | `ALEX/MAKE/CDPRIAMCARD.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 273 | `ALEX/MAKE/CDPRIAMDISK.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 274 | `ALEX/MAKE/CDPROFILE.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 275 | `ALEX/MAKE/CDSERIAL.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 276 | `ALEX/MAKE/CDSONY.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 277 | `ALEX/MAKE/CDTWIG.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 279 | `ALEX/ASM/LIBHW.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 280 | `ALEX/MAKE/PACKSEG.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 281 | `ALEX/MAKE/ALL.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 282 | `BUILD/PACKSEG.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 283 | `ALEX/PACKSEG.OBJ` | 8192 | executable object file | no | no (build tool added to this disk) | Apple's |
+| 284 | `ALEX/MAKE/FULLOS.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 285 | `ALEX/MAKE/INSTALLER.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 286 | `ALEX/MAKE/LIBAM.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 287 | `ALEX/MAKE/LIBDB.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 288 | `ALEX/MAKE/LIBFC.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 289 | `ALEX/MAKE/LIBFE.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 290 | `ALEX/MAKE/LIBFM.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 291 | `ALEX/MAKE/LIBFP.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 292 | `ALEX/MAKE/LIBHW.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 293 | `ALEX/MAKE/LIBIN.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 294 | `ALEX/MAKE/LIBOS.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 295 | `ALEX/MAKE/LIBPL.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 296 | `ALEX/MAKE/LIBPM.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 297 | `ALEX/MAKE/LIBPR.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 298 | `ALEX/MAKE/LIBPR_CANON.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 299 | `ALEX/MAKE/LIBPR_CITOH.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 300 | `ALEX/MAKE/LIBPR_DAISY.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 301 | `ALEX/MAKE/LIBPR_PRLIB.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 302 | `ALEX/MAKE/LIBQD.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 303 | `ALEX/MAKE/LIBQP.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 304 | `ALEX/MAKE/LIBS.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 305 | `ALEX/MAKE/LIBSB.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 306 | `ALEX/MAKE/LIBSM.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 307 | `ALEX/MAKE/LIBSU.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 308 | `ALEX/MAKE/LIBTE.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 309 | `ALEX/MAKE/LIBTK.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 310 | `ALEX/MAKE/LIBUT.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 311 | `ALEX/MAKE/LIBWM.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 312 | `ALEX/MAKE/LISAOS.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 313 | `{T101}ICON` | 814 | data | no | data (resources; not determined) | Apple's |
+| 314 | `ALEX/MAKE/PREDRIVER.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 315 | `ALEX/MAKE/SYSTEMOS.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 316 | `ALEX/MAKE/TKALERT.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 317 | `ALEX/MAKE/TKIN.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 318 | `ALLCHARS.TEXT` | 2048 | text | no | no (Workshop support file) | Apple's |
+| 319 | `APLC/CIRCLEBOX` | 512 | data | no | application data (not determined) | Apple's |
+| 320 | `APLC/FINDBOX` | 512 | data | no | application data (not determined) | Apple's |
+| 321 | `APLC/FUNCHINTS` | 10240 | data | no | application data (not determined) | Apple's |
+| 322 | `APLC/PRINTBOX` | 512 | data | no | application data (not determined) | Apple's |
+| 323 | `APLC/STATUSBOX` | 512 | data | no | application data (not determined) | Apple's |
+| 324 | `APLC/TABLES` | 18432 | data | no | application data (not determined) | Apple's |
+| 325 | `APLW/SEARCH.LOTUS` | 1024 | data | no | application data (not determined) | Apple's |
+| 326 | `ICONEDIT.OBJ` | 10752 | executable object file | no | data (resources; not determined) | Apple's |
+| 327 | `LIBFP/STR2DEC.TEXT` | 3072 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 328 | `LIBPL/PASLIB.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 329 | `LIBPL/PASMEM.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 330 | `LIBPL/PWRII.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 331 | `ALEX/TRANSFER.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 332 | `ALEX/MAKE/RECEIVE.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 333 | `ALEX/MAKE/LIBS_PARTIAL.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 334 | `ALEX/RECEIVE.OBJ` | 2560 | executable object file | no | no (build tool added to this disk) | Apple's |
+| 335 | `ALEX/COMP/LIBOS.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 336 | `ALEX/ASM/LIBSM.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 337 | `TEXT.TEXT` | 1024 | text | no | no (Workshop support file) | Apple's |
+| 338 | `ALEX/COMP/LIBFE.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 339 | `{T102}ICON` | 814 | data | no | data (resources; not determined) | Apple's |
+| 340 | `{T103}ICON` | 814 | data | no | data (resources; not determined) | Apple's |
+| 341 | `{T104}ICON` | 814 | data | no | data (resources; not determined) | Apple's |
+| 342 | `{T105}ICON` | 814 | data | no | data (resources; not determined) | Apple's |
+| 343 | `{T106}ICON` | 814 | data | no | data (resources; not determined) | Apple's |
+| 344 | `{T107}ICON` | 814 | data | no | data (resources; not determined) | Apple's |
+| 345 | `{T108}ICON` | 814 | data | no | data (resources; not determined) | Apple's |
+| 346 | `{T109}ICON` | 814 | data | no | data (resources; not determined) | Apple's |
+| 347 | `ALEX/MAKE/DISK3.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 348 | `ALEX/MAKE/APHP.TEXT` | 3072 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 349 | `ALEX/MAKE/APCL.TEXT` | 3072 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 350 | `ALEX/ASM/LIBPL.TEXT` | 4096 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 351 | `ALEX/MAKE/DISK2.TEXT` | 3072 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 352 | `ALEX/MAKE/DISKS.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |
+| 353 | `APIN/FONT.HEUR` | 1536 | data | no | data (LISA_OS/FONTS has font files) | Apple's |
+| 354 | `APIN/FONT.LIB` | 5746 | data | no | data (LISA_OS/FONTS has font files) | Apple's |
+| 355 | `APIM/{T7}LDIR.TEXT` | 2048 | text | no | data (LisaGuide scripts) | Apple's |
+| 356 | `APIM/{T7}LGCSCRIPT.TEXT` | 115712 | text | no | data (LisaGuide scripts) | Apple's |
+| 357 | `APIM/{T7}LGCSCRIPTMAP` | 12044 | data | no | data (LisaGuide scripts) | Apple's |
+| 358 | `APIM/{T7}LGCSCRIPTWORDS` | 9793 | data | no | data (LisaGuide scripts) | Apple's |
+| 359 | `APIM/{T7}SimArrow.jrnl` | 1536 | data | no | data (LisaGuide scripts) | Apple's |
+| 360 | `APIM/{T7}SimButt.jrnl` | 2048 | data | no | data (LisaGuide scripts) | Apple's |
+| 361 | `APIM/{T7}SimClip.jrnl` | 512 | data | no | data (LisaGuide scripts) | Apple's |
+| 362 | `APIM/{T7}SimCopy.jrnl` | 2048 | data | no | data (LisaGuide scripts) | Apple's |
+| 363 | `APIM/{T7}SimCut.jrnl` | 1536 | data | no | data (LisaGuide scripts) | Apple's |
+| 364 | `APIM/{T7}SimDoc.jrnl` | 1024 | data | no | data (LisaGuide scripts) | Apple's |
+| 365 | `APIM/{T7}SimDupD.jrnl` | 1536 | data | no | data (LisaGuide scripts) | Apple's |
+| 366 | `APIM/{T7}SimElev.jrnl` | 1024 | data | no | data (LisaGuide scripts) | Apple's |
+| 367 | `APIM/{T7}SimFile.jrnl` | 1024 | data | no | data (LisaGuide scripts) | Apple's |
+| 368 | `APIM/{T7}SimFold.jrnl` | 1536 | data | no | data (LisaGuide scripts) | Apple's |
+| 369 | `APIM/{T7}SIMINS1.jrnl` | 2560 | data | no | data (LisaGuide scripts) | Apple's |
+| 370 | `APIM/{T7}SimIns2.jrnl` | 1536 | data | no | data (LisaGuide scripts) | Apple's |
+| 371 | `APIM/{T7}SimM1.jrnl` | 1024 | data | no | data (LisaGuide scripts) | Apple's |
+| 372 | `APIM/{T7}SimM2.jrnl` | 1024 | data | no | data (LisaGuide scripts) | Apple's |
+| 373 | `APIM/{T7}SimM3.jrnl` | 1024 | data | no | data (LisaGuide scripts) | Apple's |
+| 374 | `APIM/{T7}SimM4.jrnl` | 1024 | data | no | data (LisaGuide scripts) | Apple's |
+| 375 | `APIM/{T7}SimMenu.jrnl` | 1024 | data | no | data (LisaGuide scripts) | Apple's |
+| 376 | `APIM/{T7}SIMMOVE.jrnl` | 548 | data | no | data (LisaGuide scripts) | Apple's |
+| 377 | `APIM/{T7}SimMoveT.jrnl` | 2560 | data | no | data (LisaGuide scripts) | Apple's |
+| 378 | `APIM/{T7}SimMovSiz.jrnl` | 1536 | data | no | data (LisaGuide scripts) | Apple's |
+| 379 | `APIM/{T7}SimO1.jrnl` | 1024 | data | no | data (LisaGuide scripts) | Apple's |
+| 380 | `APIM/{T7}SimO2.jrnl` | 1024 | data | no | data (LisaGuide scripts) | Apple's |
+| 381 | `APIM/{T7}SimO3.jrnl` | 1024 | data | no | data (LisaGuide scripts) | Apple's |
+| 382 | `APIM/{T7}SimOpe.jrnl` | 1024 | data | no | data (LisaGuide scripts) | Apple's |
+| 383 | `APIM/{T7}SimPad.jrnl` | 1536 | data | no | data (LisaGuide scripts) | Apple's |
+| 384 | `APIM/{T7}SimPut.jrnl` | 512 | data | no | data (LisaGuide scripts) | Apple's |
+| 385 | `APIM/{T7}SimRen.jrnl` | 1024 | data | no | data (LisaGuide scripts) | Apple's |
+| 386 | `APIM/{T7}SimRen2.jrnl` | 2048 | data | no | data (LisaGuide scripts) | Apple's |
+| 387 | `APIM/{T7}SimRep.jrnl` | 1536 | data | no | data (LisaGuide scripts) | Apple's |
+| 388 | `APIM/{T7}SimShad.jrnl` | 1024 | data | no | data (LisaGuide scripts) | Apple's |
+| 389 | `APIM/{T7}SimSize.jrnl` | 1536 | data | no | data (LisaGuide scripts) | Apple's |
+| 390 | `APIM/{T7}SimSpa.jrnl` | 1024 | data | no | data (LisaGuide scripts) | Apple's |
+| 391 | `APIM/{T7}SimSpa2.jrnl` | 1536 | data | no | data (LisaGuide scripts) | Apple's |
+| 392 | `APIM/{T7}SimWB1.jrnl` | 1024 | data | no | data (LisaGuide scripts) | Apple's |
+| 393 | `APIM/{T7}SimWB2.jrnl` | 1024 | data | no | data (LisaGuide scripts) | Apple's |
+| 394 | `APIM/{T7}SimWord.jrnl` | 1024 | data | no | data (LisaGuide scripts) | Apple's |
+| 395 | `ALEX/MAKE/APPW.TEXT` | 2048 | text | no | no (build scripts added to this disk, not Apple's) | Apple's |

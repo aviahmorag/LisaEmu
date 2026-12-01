@@ -249,10 +249,74 @@ file (extract Apple's with `scripts/lisafs.py`) and LOADER.TEXT
 - **Limits.** A segment is at most 32,759 bytes of code: the loader keeps
   the size in a 16-bit signed integer, and `d16(PC)` reaches no further.
 
+### Single-segment programs: drivers, low-level drivers, boot loaders
+
+Targets without `segment_order` link as one position-independent segment
+and are written as an executable object file with one CodeBlock. What was
+taken from Apple's files and build scripts (ALEX-MAKE-CD*, -BT*,
+ALEX-LINK-LIBHW):
+
+- **Per-procedure linking.** Apple's linker treats every `.PROC`/`.FUNC`
+  of an assembly file as a module and leaves out the ones nothing
+  references, so a driver gets only the OSINTPASLIB routines it calls
+  (`system.cd_Modem A` could not link otherwise: the unused `%_RCHCK` needs
+  the kernel's `rangeerror`). Procedures the assembler joined with a
+  reference it resolved itself stay together. A `.PROC` with no code
+  (OSINTPASLIB's `%_TERM` in the OS configuration) is an empty module: its
+  entry gets an address and brings in nothing.
+- **Main program.** Every program has the real preamble (`JSR %_BEGIN;
+  LINK A6,#0; ...`), as Apple's drivers do, and the Executable block's
+  jump-table entry is MemLoc + 8 + the main program's code offset, MemLoc
+  $220000 (Apple's `system.cd_Sony`: main program at $4D0, entry $2204D8).
+  DataSize is the size of all unit-level and program variables.
+- **Boot loader.** `system.bt_Profile` is LDPROF (the boot block), LDASM,
+  PROF, SERNUM, LDUTIL, LOADER, LDLFS, PASMATH and OSINTPASLIB. The kernel
+  units on LOADER's USES list are compiled for their declarations; none of
+  their code is referenced or linked. `scripts/lisafs.py bootwrite` installs
+  it the way the OS's write-boot-tracks call does (PWBT, SOURCE-FSINIT1):
+  block 0 plus the blocks after the mount table, tagged $AAAA/$BBBB, with
+  the global size, code size, entry offset and first filesystem block
+  patched into the boot block header. Given Apple's `system.bt_Profile` it
+  reproduces the reference disk's boot blocks byte for byte. The code must
+  fit 29 blocks (14,848 bytes); ours is 14,720.
+- **`system.lld`.** LIBHW's DRIVERS plus the dummy program DRVRMAIN. Our
+  DRIVERS is byte-identical to the code in Apple's file. Apple links
+  DRVRMAIN against the intrinsic IOSPASLIB; ours uses OSINTPASLIB until
+  intrinsic libraries exist (the program is never executed).
+- **A target names its sources.** A module on an Apple-ABI target's list
+  is compiled even when the general file filter calls it a utility
+  (DRVRMAIN).
+
+`make substituted-image` builds everything and writes
+`build/substituted.image`; `docs/SUBSTITUTION.md` is the scoreboard.
+
+### Apple's assembler, as observed
+
+All of these apply to Apple-ABI targets only; the legacy targets keep their
+old output. With them our LIBHW DRIVERS (9,454 bytes) equals the code in
+Apple's `system.lld` byte for byte.
+
+- Expressions are evaluated left to right with no precedence; `|`, `&`
+  and `^` are operators and `<...>` groups (`AlarmSetting+<Alarms+1*4>`,
+  `ToggleCode|1+1`). LIBHW's data area ends at $CC0868 in Apple's file and
+  in ours.
+- `0(An)` is `(An)` (not for MOVEP); `MOVE #0,<ea>` is `CLR <ea>`;
+  `MOVE.L #n,Dn` with a byte-sized n is MOVEQ; `ADD`/`SUB #1..8` are
+  ADDQ/SUBQ; an absolute address that fits 16 bits is the short form;
+  `ADD/SUB/CMP/AND/OR #imm,Dn` use the immediate opcodes. Each holds only
+  when the value is known where it is used (a symbol defined further down
+  keeps the long form); pass 1 decides and pass 2 repeats the decision.
+- `label+n` and `label-n` operands of JSR/JMP/LEA/PEA are `d16(PC)`
+  (`LEA DKDTable-3,A0`).
+- `BNE.S *+6` branches relative to the instruction.
+- A `.IF` or `.ELSE` inside a skipped region assembles nothing (LIBHW's
+  TAIL macro nests them).
+- `BLO.S` gets the word form (one observation, KEYBD's `BLO.S @3`).
+
 ### Kernel in Apple ABI (`SYSTEM.OS.REAL`)
 
 ```bash
-LISAEMU_BUILD_SYSTEM_OS_REAL=1 ./build/lisaemu --headless Lisa_Source 1
+./build/lisaemu --headless Lisa_Source 1
 python3 scripts/lisafs.py replace prebuilt/los_compilation_base.image system.os \
     build/LisaOS.lisa/SYSTEM.OS.REAL/system.os .claude-tmp/kwork.image
 LISA_KMAP=build/LisaOS.lisa/SYSTEM.OS.REAL/segments.map LISA_KTRACE=.claude-tmp/kw.trace \
@@ -260,9 +324,9 @@ LISA_KEYS="300:6A,320:48,800:6A,820:48" LISA_DUMP_RAM=.claude-tmp/kw.ram \
     ./build/lisaemu --headless --image .claude-tmp/kwork.image 3000
 ```
 
-The target is still opt-in. It links (24 segments, same names and order as
-Apple's, 472 jump-table entries, 319 KB of code against Apple's 181 KB),
-Apple's LOS 3.0 loader loads it, and it **boots the reference disk copy to
+The target is part of the default build. It links (24 segments, same names
+and order as Apple's, 302 KB of code against Apple's 181 KB), Apple's LOS
+3.0 loader and ours both load it, and it **boots the reference disk copy to
 the Office System desktop**: with the scripted keys and mouse the main
 screen at 6000 frames is byte-identical to the one Apple's kernel gives
 (also at 9000 frames, and with our ProFile driver on the same disk). That
@@ -281,6 +345,9 @@ Debugging aids (developer-only, observers; `src/main_sdl.c`):
   kernel and ours, so the two logs can be diffed without symbols.
 - `LISAEMU_DUMP_SEGMENTS=1` (build) writes each segment's code next to
   `segments.map` for disassembly.
+- `LISA_DISKTRACE=<file>` lists the ProFile blocks the guest read;
+  `python3 scripts/lisafs.py usage <image> <file>` says which files those
+  were. This is how "the boot uses this file" is established.
 
 - `LISA_KARGS` records, for each named routine, the 16 bytes above the
   return address and what each of those four longs points at (hex and text).
@@ -322,11 +389,31 @@ Miscompiles found by booting (each has a test in `test_apple_abi.c`):
   was read as A7); `MOVEM` accepts a single register.
 
 Code size: constant operands, operands read straight from memory, the
-PASMATH calls and shifted array indexes keep the `init` segment at 30.6 KB
-of its 32,759-byte limit. The code generator still keeps every value in D0
-and uses word branches everywhere; it is 1.76 times Apple's size.
+PASMATH calls and shifted array indexes keep the `init` segment inside its
+32,759-byte limit. Further size rules, each as Apple's compiler writes it
+and each with a test (`test_size_peepholes`): an argument that is one load
+is pushed straight from memory (`MOVE.L d(A6),-(SP)`), a zero argument is
+`CLR -(SP)`, a VAR argument is `PEA`; `x := 0` is `CLR`; A0 is not saved
+around an index that is one frame or global load; a constant is loaded
+after the address it is stored to instead of being saved on the stack; no
+`EXT.L` after a constant or after another `EXT.L`; long `*`, `div`, `mod`
+push D2 and D0 straight into PASMATH's argument slots; a boolean function
+result is tested by its pop (`MOVE.B (SP)+,D0; BEQ`); a longint index into
+elements whose size is not a power of two multiplies the low word (`MULS`,
+as in Apple's loader). The code generator still keeps every value in D0
+and uses word branches everywhere; it is about 1.5 times Apple's size.
 
-Known defects (not fixed): a FOR loop whose variable is a global, a byte
+The constant rules look at the last instruction emitted. They assume no
+branch lands between a literal load and the instruction that uses it; no
+construct of the code generator does that today, and the boot and the
+execution tests pass with them, but it is an assumption, not a proof.
+
+Known defects (not fixed): the legacy assembler path still takes a nested
+`.ELSE` in a skipped region as live, sends `B<cc> *+n` to the wrong place
+and has no `|` or `<...>` in expressions (the fixes are Apple-ABI only so
+the legacy output does not change). An absolute reference to a `.DEF`'d
+code label in a destination operand is assembled as a plain absolute
+address with no relocation; no driver source does this. A FOR loop whose variable is a global, a byte
 or a variable of an enclosing procedure takes the general path, which is
 correct at the type's limit but larger. Two enum constants of one name and
 the same ordinal in one unit are accepted. A by-value aggregate is copied

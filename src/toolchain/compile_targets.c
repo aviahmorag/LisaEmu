@@ -255,6 +255,92 @@ static const compile_target_t TARGET_CD_PROFILE_REAL = {
     .apple_abi = true,
 };
 
+/* The other configurable drivers (ALEX-MAKE-CD*.TEXT): each links DRIVERASM,
+ * its own assembly (if any), DRIVERMAIN, its Pascal unit and OSINTPASLIB. */
+#define CD_REAL_TARGET(ident, target_name, file_name, ...)                 \
+    static const char *const ident##_MODULES[] = {                          \
+        "DRIVERDEFS", "DRIVERSUBS", "OSINTPASLIB", __VA_ARGS__,             \
+        "DRIVERMAIN", "DRIVERASM", NULL                                     \
+    };                                                                      \
+    static const compile_target_t ident = {                                 \
+        .name = target_name,                                                \
+        .out_path = file_name,                                              \
+        .modules = ident##_MODULES,                                         \
+        .search_dirs = SYSTEM_OS_DIRS,                                      \
+        .strict = true,                                                     \
+        .boot_entry = "DRIVERASM",                                          \
+        .apple_abi = true,                                                  \
+    }
+
+CD_REAL_TARGET(TARGET_CD_CONSOLE_REAL, "SYSTEM.CD_CONSOLE.REAL", "system.cd_Console",
+               "CONSOLE", "CONSOLEASM");
+CD_REAL_TARGET(TARGET_CD_SONY_REAL, "SYSTEM.CD_SONY.REAL", "system.cd_Sony",
+               "SONY", "SONYASM");
+CD_REAL_TARGET(TARGET_CD_2PORT_REAL, "SYSTEM.CD_2PORT.REAL", "system.cd_2 Port Card",
+               "2PORTCARD");
+CD_REAL_TARGET(TARGET_CD_ARCHIVE_REAL, "SYSTEM.CD_ARCHIVE.REAL", "system.cd_Archive Tape",
+               "ARCHIVE", "ARCHIVEASM");
+CD_REAL_TARGET(TARGET_CD_MODEMA_REAL, "SYSTEM.CD_MODEMA.REAL", "system.cd_Modem A",
+               "MODEMA", "MODEMASM");
+CD_REAL_TARGET(TARGET_CD_PARALLEL_REAL, "SYSTEM.CD_PARALLEL.REAL", "system.cd_Parallel Cable",
+               "PARALLELCABLE", "PRINTASM");
+CD_REAL_TARGET(TARGET_CD_PRIAMCARD_REAL, "SYSTEM.CD_PRIAMCARD.REAL", "system.cd_Priam Card",
+               "PRIAMCARD", "PRIAMCARDASM");
+CD_REAL_TARGET(TARGET_CD_PRIAMDISK_REAL, "SYSTEM.CD_PRIAMDISK.REAL", "system.cd_Priam Disk",
+               "PRIAM", "PRIAMASM");
+CD_REAL_TARGET(TARGET_CD_SERIAL_REAL, "SYSTEM.CD_SERIAL.REAL", "system.cd_Serial Cable",
+               "RS232", "RSASM");
+
+/* ---- system.bt_Profile: boot block + OS loader (ALEX-MAKE-BTPROFILE.TEXT) ----
+ *
+ * The kernel units after OSINTPASLIB are on LOADER's and LDLFS's USES lists
+ * for their declarations only; nothing in them is referenced, so the
+ * linker leaves their code out. */
+/* The boot ROM enters block 0 at its first byte: the loader-loader's
+ * `jmp over_ldr_data`. The loaders differ only in that assembly file and
+ * in the boot device's Pascal unit (`lddrivers`). */
+#define BT_REAL_TARGET(ident, target_name, file_name, ldrldr, lddrivers)   \
+    static const char *const ident##_MODULES[] = {                          \
+        "LDASM", lddrivers, "SERNUM", "LDUTIL", "LOADER", "LDLFS",          \
+        "PASMATH", "OSINTPASLIB",                                           \
+        "DRIVERDEFS", "SYSGLOBAL", "PROCPRIMS", "ASYNCTR", "GENIO",         \
+        "TWIGGY", "VMSTUFF", "SFILEIO", "FSDIR", "FSPRIM", "HWINT",         \
+        "MMPRIM", ldrldr, NULL                                              \
+    };                                                                      \
+    static const compile_target_t ident = {                                 \
+        .name = target_name,                                                \
+        .out_path = file_name,                                              \
+        .modules = ident##_MODULES,                                         \
+        .search_dirs = SYSTEM_OS_DIRS,                                      \
+        .strict = true,                                                     \
+        .boot_entry = ldrldr,                                               \
+        .apple_abi = true,                                                  \
+    }
+
+BT_REAL_TARGET(TARGET_BT_PROFILE_REAL, "SYSTEM.BT_PROFILE.REAL", "system.bt_Profile", "LDPROF", "PROF");
+BT_REAL_TARGET(TARGET_BT_SONY_REAL, "SYSTEM.BT_SONY.REAL", "system.bt_Sony", "LDMICRO", "MICRO");
+BT_REAL_TARGET(TARGET_BT_PRIAM_REAL, "SYSTEM.BT_PRIAM.REAL", "system.bt_Priam Disk", "LDPRAM", "PRAM");
+
+/* ---- system.lld: the low-level drivers (ALEX-LINK-LIBHW.TEXT) ----
+ *
+ * LIBHW/DRIVERS (assembly; the loader enters its first byte) and the dummy
+ * program DRVRMAIN. Apple links DRVRMAIN's never-executed body against the
+ * intrinsic library IOSPASLIB; until we build intrinsic libraries it gets
+ * the same four runtime entries from OSINTPASLIB (docs/SUBSTITUTION.md). */
+static const char *const LLD_REAL_MODULES[] = {
+    "OSINTPASLIB", "DRVRMAIN", "DRIVERS", NULL
+};
+
+static const compile_target_t TARGET_LLD_REAL = {
+    .name = "SYSTEM.LLD.REAL",
+    .out_path = "system.lld",
+    .modules = LLD_REAL_MODULES,
+    .search_dirs = SYSTEM_OS_DIRS,
+    .strict = true,
+    .boot_entry = "DRIVERS",
+    .apple_abi = true,
+};
+
 /* ---- system.os for an Apple-built system ----
  *
  * The kernel sources on Apple's link line (ALEX-LINK-SYSTEMOS.TEXT), built
@@ -309,8 +395,6 @@ static const compile_target_t TARGET_SYSTEM_OS_REAL = {
     .apple_abi = true,
     .segment_order = SYSTEM_OS_REAL_SEGMENTS,
     .asm_segments = SYSTEM_OS_REAL_ASM_SEGMENTS,
-    /* Not complete yet: see docs/TOOLCHAIN.md, "Kernel in Apple ABI". */
-    .opt_in_env = "LISAEMU_BUILD_SYSTEM_OS_REAL",
 };
 
 /* Registry. New targets (SYS1LIB, LIBQD, Shell, apps...) go here as
@@ -320,6 +404,19 @@ static const compile_target_t *const ALL_TARGETS[] = {
     &TARGET_BT_PROFILE,
     &TARGET_CD_PROFILE,
     &TARGET_CD_PROFILE_REAL,
+    &TARGET_CD_CONSOLE_REAL,
+    &TARGET_CD_SONY_REAL,
+    &TARGET_CD_2PORT_REAL,
+    &TARGET_CD_ARCHIVE_REAL,
+    &TARGET_CD_MODEMA_REAL,
+    &TARGET_CD_PARALLEL_REAL,
+    &TARGET_CD_PRIAMCARD_REAL,
+    &TARGET_CD_PRIAMDISK_REAL,
+    &TARGET_CD_SERIAL_REAL,
+    &TARGET_BT_PROFILE_REAL,
+    &TARGET_BT_SONY_REAL,
+    &TARGET_BT_PRIAM_REAL,
+    &TARGET_LLD_REAL,
     &TARGET_SYSTEM_OS_REAL,
     /* TODO: SYS1LIB, SYS2LIB, LIBQD, LIBTK, LIBPL, LIBHW (as
      * standalone), LIBOS, APBG, APDM, APIM, APLC, APLD, APLL,

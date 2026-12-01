@@ -112,4 +112,7 @@ bool profile_bsy(const profile_t *p);
 
 bool profile_check_irq(profile_t *p);
 
+/* Diagnostic observer: called with each block number the host reads. */
+extern void (*profile_read_hook)(uint32_t block);
+
 #endif /* PROFILE_H */
