@@ -7,8 +7,8 @@ output/
 *.dylib
 
 # Xcode
-lisaOS/lisaOS.xcodeproj/xcuserdata/
-lisaOS/lisaOS.xcodeproj/project.xcworkspace/xcuserdata/
+lisaOS.xcodeproj/xcuserdata/
+lisaOS.xcodeproj/project.xcworkspace/xcuserdata/
 DerivedData/
 *.xcuserstate
 *.xcscmblueprint

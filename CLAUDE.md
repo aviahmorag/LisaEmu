@@ -68,8 +68,10 @@ for a reason — don't ask to relax them.
 │   └── toolchain/         # pascal_lexer/parser/codegen, asm68k, linker,
 │                          # bootrom, diskimage, compile_targets,
 │                          # toolchain_bridge, audit_toolchain, test_*.c
-├── lisaOS/                # Xcode macOS app (SwiftUI, Swift 6)
-│   └── lisaOS/Emulator/   # SYMLINKS to src/ (never copy!)
+├── lisaOS.xcodeproj       # Xcode project for the macOS app
+├── App/                   # macOS app sources (SwiftUI, Swift 6)
+│   └── Emulator/          # SYMLINKS to src/ (never copy!)
+├── AppTests/, AppUITests/ # Xcode test targets
 ├── docs/                  # Reference (source map, hardware specs, HLE inventory)
 ├── _inspiration/          # Reference projects (LisaSourceCompilation, lisaem-master)
 ├── .claude-handoffs/      # Archived NEXT_SESSION.md files — full project history
@@ -87,7 +89,7 @@ make test               # Toolchain unit tests (test_nested_recover)
 python3 -m unittest discover -s scripts/tests   # Disk-image tool tests
 python3 scripts/lisafs.py ls <image>            # List/extract files from a ProFile image
 ./build/lisaemu --headless Lisa_Source 1000   # Headless boot test (frames)
-cd lisaOS && xcodebuild -scheme lisaOS -destination 'generic/platform=macOS' build 2>&1 | grep -E "(error:|BUILD)"
+xcodebuild -scheme lisaOS -destination 'generic/platform=macOS' build 2>&1 | grep -E "(error:|BUILD)"
 ```
 
 ## Bootloader Chain (real target)
@@ -326,5 +328,5 @@ ProFile blocks: 512 data + 20-byte tag + 4 bytes driver-added padding =
 - **C**: C17, `-Wall -Wextra`, no external dependencies beyond SDL2
   (standalone) or AppKit (Xcode)
 - **Target**: Apple Silicon (arm64-apple-darwin), macOS 15+
-- **`lisaOS/lisaOS/Emulator/` files are SYMLINKS** to `src/`. Edit `src/`.
+- **`App/Emulator/` files are SYMLINKS** to `src/`. Edit `src/`.
 - `Lisa_Source/` is gitignored (Apple license prohibits redistribution).

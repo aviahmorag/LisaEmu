@@ -25,10 +25,10 @@ No Apple ROM is needed. The emulator generates its own boot ROM.
 ### In the app
 
 ```bash
-cd lisaOS && xcodebuild -scheme lisaOS -destination 'generic/platform=macOS' build
+xcodebuild -scheme lisaOS -destination 'generic/platform=macOS' build
 ```
 
-Open the built `lisaOS.app`, click **Open Disk Image**, choose your image,
+Or open `lisaOS.xcodeproj` in Xcode and press Run. In the app, click **Open Disk Image**, choose your image,
 then click **Power On**.
 
 Developer disk images stop in the LisaBug debugger during startup. Type `g`
@@ -57,7 +57,8 @@ make audit                                       # toolchain report (needs Lisa_
 |---|---|
 | `src/` | Emulator core (CPU, memory, disk, video, input) |
 | `src/toolchain/` | Assembler, Pascal compiler, linker, disk-image builder |
-| `lisaOS/` | The macOS app (SwiftUI); it uses the code in `src/` |
+| `lisaOS.xcodeproj` | The Xcode project for the macOS app |
+| `App/` | The macOS app (SwiftUI); it uses the code in `src/` |
 | `scripts/` | Tools: read files from disk images, render screenshots, make the icon |
 | `docs/` | Reference notes on the Lisa hardware and Apple's source |
 
