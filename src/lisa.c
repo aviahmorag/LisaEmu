@@ -943,28 +943,34 @@ void lisa_hle_prog_mmu(uint32_t domain, uint32_t index,
     }
 }
 
+/* The MMU picks its register set from the CPU's S bit on every bus cycle. */
+static lisa_mem_t *cpu_mem(void) {
+    lisa_mem_set_supervisor(&g_lisa->mem, (g_lisa->cpu.sr & SR_SUPERVISOR) != 0);
+    return &g_lisa->mem;
+}
+
 static uint8_t mem_read8_cb(uint32_t addr) {
-    return lisa_mem_read8(&g_lisa->mem, addr);
+    return lisa_mem_read8(cpu_mem(), addr);
 }
 
 static uint16_t mem_read16_cb(uint32_t addr) {
-    return lisa_mem_read16(&g_lisa->mem, addr);
+    return lisa_mem_read16(cpu_mem(), addr);
 }
 
 static uint32_t mem_read32_cb(uint32_t addr) {
-    return lisa_mem_read32(&g_lisa->mem, addr);
+    return lisa_mem_read32(cpu_mem(), addr);
 }
 
 static void mem_write8_cb(uint32_t addr, uint8_t val) {
-    lisa_mem_write8(&g_lisa->mem, addr, val);
+    lisa_mem_write8(cpu_mem(), addr, val);
 }
 
 static void mem_write16_cb(uint32_t addr, uint16_t val) {
-    lisa_mem_write16(&g_lisa->mem, addr, val);
+    lisa_mem_write16(cpu_mem(), addr, val);
 }
 
 static void mem_write32_cb(uint32_t addr, uint32_t val) {
-    lisa_mem_write32(&g_lisa->mem, addr, val);
+    lisa_mem_write32(cpu_mem(), addr, val);
 }
 
 /* ========================================================================

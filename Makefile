@@ -124,6 +124,12 @@ TEST_PROFILE = $(BUILDDIR)/test_profile
 $(TEST_PROFILE): $(SRCDIR)/test_profile.c $(SRCDIR)/profile.c $(SRCDIR)/via6522.c $(SRCDIR)/profile.h $(SRCDIR)/via6522.h | $(BUILDDIR)
 	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
 
-test: $(TEST_NESTED_RECOVER) $(TEST_PROFILE)
+TEST_MMU = $(BUILDDIR)/test_mmu
+
+$(TEST_MMU): $(SRCDIR)/test_mmu.c $(SRCDIR)/lisa_mmu.c $(SRCDIR)/lisa_mmu.h | $(BUILDDIR)
+	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
+
+test: $(TEST_NESTED_RECOVER) $(TEST_PROFILE) $(TEST_MMU)
 	@./$(TEST_NESTED_RECOVER)
 	@./$(TEST_PROFILE)
+	@./$(TEST_MMU)

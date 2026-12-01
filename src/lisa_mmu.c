@@ -117,6 +117,7 @@ void lisa_mem_init(lisa_mem_t *mem) {
     mem->current_context = 0;
     mem->segment1 = 0;
     mem->segment2 = 0;
+    mem->supervisor = true;
 
     /* Default video address (primary screen) */
     mem->video_addr = 2 * 1024 * 1024 - 0x8000;  /* Top of reported 2MB ($1F8000) */
@@ -131,8 +132,30 @@ void lisa_mem_load_rom(lisa_mem_t *mem, const uint8_t *data, size_t size) {
 
 /* Compute current MMU context from segment1/segment2/start flags */
 static int compute_context(lisa_mem_t *mem) {
+    /* Real hardware ignores SEG1/SEG2 while the CPU is in supervisor state, and
+     * setup mode changes address decoding, not which register set translates. */
+    if (mem->faithful_hw)
+        return 1 + (mem->supervisor ? 0 : (mem->segment1 | mem->segment2));
     if (mem->setup_mode) return 0;  /* Start mode = context 0 */
     return 1 + (mem->segment1 | mem->segment2);
+}
+
+void lisa_mem_set_supervisor(lisa_mem_t *mem, bool supervisor) {
+    mem->supervisor = supervisor;
+    if (mem->faithful_hw) mem->current_context = compute_context(mem);
+}
+
+/* Setup-mode decode of address bits 15:14, which applies in every segment. */
+typedef enum { SETUP_ROM, SETUP_MMU_REG, SETUP_NORMAL } setup_decode_t;
+
+static setup_decode_t setup_decode(const lisa_mem_t *mem, uint32_t addr) {
+    if (!mem->faithful_hw || !mem->setup_mode || (addr & 0x4000)) return SETUP_NORMAL;
+    return (addr & 0x8000) ? SETUP_MMU_REG : SETUP_ROM;
+}
+
+/* Register accesses address the SEG1/SEG2 register set even in supervisor state. */
+static mmu_segment_t *setup_reg_segment(lisa_mem_t *mem, uint32_t addr) {
+    return &mem->segments[1 + (mem->segment1 | mem->segment2)][(addr >> 17) & 0x7F];
 }
 
 /* Handle MMU register write (SOR/SLR).
@@ -174,12 +197,13 @@ static void mmu_reg_write(lisa_mem_t *mem, uint32_t addr, uint16_t data) {
      * context. The mmucodemmu segment (84) and I/O segment (126) must be
      * accessible in ALL contexts, or DO_AN_MMU crashes when it switches
      * to an empty context.
-     * Also mirror context 1 to context 0 for setup mode access. */
-    if (context == 1) {
+     * Also mirror context 1 to context 0 for setup mode access.
+     * Real hardware keeps each context's registers separate. */
+    if (!mem->faithful_hw && context == 1) {
         mem->segments[0][seg] = mem->segments[1][seg];
     }
     /* Mirror mmucodemmu (84) and I/O segments (126,127) to all contexts */
-    if (seg == 84 || seg == 126 || seg == 127) {
+    if (!mem->faithful_hw && (seg == 84 || seg == 126 || seg == 127)) {
         for (int c = 0; c < MMU_NUM_CONTEXTS; c++) {
             if (c != context) {
                 mem->segments[c][seg] = mem->segments[context][seg];
@@ -390,6 +414,18 @@ static inline int addr_region(uint32_t addr) {
 uint8_t lisa_mem_read8(lisa_mem_t *mem, uint32_t addr) {
     addr &= 0xFFFFFF;
 
+    switch (setup_decode(mem, addr)) {
+        case SETUP_ROM:
+            return mem->rom[addr % LISA_ROM_SIZE];
+        case SETUP_MMU_REG: {
+            mmu_segment_t *s = setup_reg_segment(mem, addr);
+            uint16_t reg = (addr & 8) ? s->sor : s->slr;
+            return (addr & 1) ? (reg & 0xFF) : (reg >> 8);
+        }
+        case SETUP_NORMAL:
+            break;
+    }
+
     /* In setup mode, ROM appears at address 0 */
     if (mem->setup_mode && addr < LISA_ROM_SIZE) {
         return mem->rom[addr];
@@ -500,6 +536,21 @@ void lisa_mem_write8(lisa_mem_t *mem, uint32_t addr, uint8_t val) {
     }
 
     addr &= 0xFFFFFF;
+
+    switch (setup_decode(mem, addr)) {
+        case SETUP_ROM:
+            return;
+        case SETUP_MMU_REG: {
+            mmu_segment_t *s = setup_reg_segment(mem, addr);
+            uint16_t *reg = (addr & 8) ? &s->sor : &s->slr;
+            *reg = (addr & 1) ? ((*reg & 0x0F00) | val)
+                              : ((*reg & 0x00FF) | ((uint16_t)(val & 0x0F) << 8));
+            s->changed |= (addr & 8) ? 2 : 1;
+            return;
+        }
+        case SETUP_NORMAL:
+            break;
+    }
 
     switch (addr_region(addr)) {
         case 0: { /* RAM */
@@ -876,6 +927,10 @@ void lisa_mem_write16(lisa_mem_t *mem, uint32_t addr, uint16_t val) {
      * During setup mode, writes to addresses $8000-$FFFFFF with
      * the pattern (addr & 0x7FF0) == 0x0 or 0x8 are MMU registers.
      * The segment index is in bits [23:17]. */
+    if (setup_decode(mem, addr) == SETUP_MMU_REG) {
+        mmu_reg_write(mem, addr, val);
+        return;
+    }
     {
         uint32_t low17 = addr & 0x1FFFF;
         if (mem->setup_mode && (low17 == 0x8000 || low17 == 0x8008)) {

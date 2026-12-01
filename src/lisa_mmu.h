@@ -75,6 +75,7 @@ typedef struct {
     bool setup_mode;        /* When true, ROM is mapped to low memory */
     int segment1;           /* Context selector bit 0 (0 or 1) */
     int segment2;           /* Context selector bit 1 (0 or 2) */
+    bool supervisor;        /* CPU S bit; faithful_hw translates supervisor accesses through context 1 */
 
     /* Video */
     uint32_t video_addr;    /* Base address of video RAM */
@@ -106,6 +107,9 @@ uint32_t lisa_mem_read32(lisa_mem_t *mem, uint32_t addr);
 void lisa_mem_write8(lisa_mem_t *mem, uint32_t addr, uint8_t val);
 void lisa_mem_write16(lisa_mem_t *mem, uint32_t addr, uint16_t val);
 void lisa_mem_write32(lisa_mem_t *mem, uint32_t addr, uint32_t val);
+
+/* Tell the MMU the CPU's privilege level for the accesses that follow. */
+void lisa_mem_set_supervisor(lisa_mem_t *mem, bool supervisor);
 
 /* Get pointer to video RAM for display rendering */
 const uint8_t *lisa_mem_get_video(lisa_mem_t *mem);
